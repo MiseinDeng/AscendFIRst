@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-engine-diagnostics"
+description = "Enables the desktop_engine_diagnostics command without any pre-configured scope."
+commands.allow = ["desktop_engine_diagnostics"]
+
+[[permission]]
+identifier = "deny-desktop-engine-diagnostics"
+description = "Denies the desktop_engine_diagnostics command without any pre-configured scope."
+commands.deny = ["desktop_engine_diagnostics"]

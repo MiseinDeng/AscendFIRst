@@ -1,0 +1,9 @@
+{
+  "schema": "cann.project-context/v1",
+  "target_id": "a3-cann-9.0.0",
+  "target": {
+    "product": "Ascend 910C / Atlas A3",
+    "cann": "9.0.0",
+    "arch": "dav-2201"
+  }
+}

@@ -1,0 +1,1081 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="steel" data-ui-mode="classic">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#040507">
+  <title>任务工作台 · AscendFIRst</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+  <script src="./project-intake.js" defer></script>
+</head>
+<body>
+  <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="ico-brand" viewBox="0 0 20 20">
+        <path d="M10 2 16.5 6.8 10 10.2 3.5 6.8Z"/>
+        <path fill-opacity="0.62" d="M3.2 7.8 9.4 11.2V17.8L3.2 13.4Z"/>
+        <path fill-opacity="0.34" d="M16.8 7.8 10.6 11.2V17.8L16.8 13.4Z"/>
+      </symbol>
+      <symbol id="ico-workbench" viewBox="0 0 20 20">
+        <path fill-opacity="0.5" d="M2.6 3.6H6.6V16.4H2.6Z"/>
+        <path d="M7.9 3.6H17.4V11H7.9Z"/>
+        <path fill-opacity="0.72" d="M7.9 12.4H17.4V16.4H7.9Z"/>
+      </symbol>
+      <symbol id="ico-project" viewBox="0 0 20 20">
+        <path fill-opacity="0.44" d="M2.6 5.4 4 4H8.6L10.4 5.8H16.4L17.4 6.8V7.9H2.6Z"/>
+        <path fill-rule="evenodd" d="M2.6 8.8H17.4V14.8L16 16.2H4L2.6 14.8ZM6.5 11.4H13.5V12.8H6.5Z"/>
+      </symbol>
+      <symbol id="ico-plus" viewBox="0 0 20 20">
+        <path d="M9.1 4H10.9V9.1H16V10.9H10.9V16H9.1V10.9H4V9.1H9.1Z"/>
+      </symbol>
+      <symbol id="ico-model" viewBox="0 0 20 20">
+        <path d="M10 2.5 16.2 6.1 10 9.6 3.8 6.1Z"/>
+        <path fill-opacity="0.62" d="M3.4 7.1 9.4 10.6V17.5L3.4 14Z"/>
+        <path fill-opacity="0.35" d="M16.6 7.1 10.6 10.6V17.5L16.6 14Z"/>
+      </symbol>
+      <symbol id="ico-npu" viewBox="0 0 20 20">
+        <path fill-opacity="0.48" d="M7.2 2.2H8.8V4.2H7.2ZM11.2 2.2H12.8V4.2H11.2ZM7.2 15.8H8.8V17.8H7.2ZM11.2 15.8H12.8V17.8H11.2ZM2.2 7.2H4.2V8.8H2.2ZM2.2 11.2H4.2V12.8H2.2ZM15.8 7.2H17.8V8.8H15.8ZM15.8 11.2H17.8V12.8H15.8Z"/>
+        <path fill-rule="evenodd" d="M5.6 4.8H14.4L15.2 5.6V14.4L14.4 15.2H5.6L4.8 14.4V5.6ZM7.4 13V7H8.8L11.2 10.6V7H12.6V13H11.2L8.8 9.4V13Z"/>
+      </symbol>
+      <symbol id="ico-ssh" viewBox="0 0 20 20">
+        <path fill-opacity="0.42" d="M2.8 4.2H17.2V6.6H2.8Z"/>
+        <path fill-rule="evenodd" d="M2.8 7.4H17.2V15.8H2.8ZM5.5 9.2 8.8 11.6 5.5 14 4.7 13 6.8 11.6 4.7 10.2ZM10 12.6H14.5V13.9H10Z"/>
+      </symbol>
+      <symbol id="ico-assistant" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" d="M3.6 3.8H16.4L17.4 4.8V12.8L16.4 13.8H9.2L5.4 16.8V13.8H3.6L2.6 12.8V4.8ZM6 7H14V8.4H6ZM6 9.8H11.6V11.2H6Z"/>
+      </symbol>
+      <symbol id="ico-champion" viewBox="0 0 20 20">
+        <path fill-opacity="0.45" d="M5.6 4H14.4L17.4 8.2H2.6Z"/>
+        <path d="M7.2 4H12.8L13.8 8.2H6.2Z"/>
+        <path fill-opacity="0.45" d="M2.8 9.1H7.2L10 16.8Z"/>
+        <path d="M7.7 9.1H12.3L10 16.8Z"/>
+        <path fill-opacity="0.62" d="M12.8 9.1H17.2L10 16.8Z"/>
+      </symbol>
+      <symbol id="ico-baseline" viewBox="0 0 20 20">
+        <path fill-opacity="0.45" d="M2.8 14.4H17.2V16.2H2.8Z"/>
+        <path fill-opacity="0.6" d="M9.3 11.4H10.7V14.4H9.3Z"/>
+        <path fill-rule="evenodd" d="M6.4 4.2H13.6V11.4H6.4ZM8.6 6.4V9.2H11.4V6.4Z"/>
+      </symbol>
+      <symbol id="ico-cold" viewBox="0 0 20 20">
+        <path fill-opacity="0.5" d="M9.2 2.5H10.8V17.5H9.2ZM3.1 6.9 3.9 5.5 16.9 13.1 16.1 14.5ZM16.1 5.5 16.9 6.9 3.9 14.5 3.1 13.1Z"/>
+        <path fill-rule="evenodd" d="M10 5.8 13.6 7.9V12.1L10 14.2 6.4 12.1V7.9ZM10 8.2 8.4 9.1V10.9L10 11.8 11.6 10.9V9.1Z"/>
+      </symbol>
+      <symbol id="ico-hot" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" d="M10.4 2.4C11.4 5.5 15.6 7.6 15.6 11.8 15.6 15 13.1 17.4 10 17.4 6.9 17.4 4.4 15 4.4 11.8 4.4 8.8 6.8 6.8 8.3 4.8 8.3 6.5 9.1 7.6 9.8 8.1 9.5 6 9.8 3.9 10.4 2.4ZM10 10.4C8.9 11.6 8.2 12.6 8.2 13.7 8.2 14.7 9 15.5 10 15.5 11 15.5 11.8 14.7 11.8 13.7 11.8 12.6 11.1 11.6 10 10.4Z"/>
+      </symbol>
+      <symbol id="ico-warning" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" d="M10 2.8 17.6 16.4H2.4ZM9.1 7.6V11.8H10.9V7.6ZM9.1 13.1V14.8H10.9V13.1Z"/>
+      </symbol>
+      <symbol id="ico-pair" viewBox="0 0 20 20">
+        <path d="M3 6.4H12.5V4.2L17 7.4 12.5 10.6V8.4H3Z"/>
+        <path fill-opacity="0.5" d="M17 11.6H7.5V9.4L3 12.6 7.5 15.8V13.6H17Z"/>
+      </symbol>
+      <symbol id="ico-shield" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" d="M10 2.6 16.5 5.2V9.8C16.5 13.4 13.9 16.1 10 17.5 6.1 16.1 3.5 13.4 3.5 9.8V5.2ZM9.1 11.1 7.3 9.3 6.2 10.4 9.1 13.3 14 8.4 12.9 7.3Z"/>
+      </symbol>
+      <symbol id="ico-coding" viewBox="0 0 20 20">
+        <path d="M6.8 5.6 2.2 10 6.8 14.4 7.9 13.2 4.6 10 7.9 6.8ZM13.2 5.6 12.1 6.8 15.4 10 12.1 13.2 13.2 14.4 17.8 10Z"/>
+        <path fill-opacity="0.52" d="M11 4.2H12.6L9 15.8H7.4Z"/>
+      </symbol>
+      <symbol id="ico-cpu" viewBox="0 0 20 20">
+        <path fill-opacity="0.48" d="M7.2 2.2H8.8V4.2H7.2ZM11.2 2.2H12.8V4.2H11.2ZM7.2 15.8H8.8V17.8H7.2ZM11.2 15.8H12.8V17.8H11.2ZM2.2 7.2H4.2V8.8H2.2ZM2.2 11.2H4.2V12.8H2.2ZM15.8 7.2H17.8V8.8H15.8ZM15.8 11.2H17.8V12.8H15.8Z"/>
+        <path fill-rule="evenodd" d="M5.4 4.8H14.6L15.2 5.4V14.6L14.6 15.2H5.4L4.8 14.6V5.4ZM7.2 7.2V12.8H12.8V7.2Z"/>
+        <rect x="8.3" y="8.3" width="3.4" height="3.4" fill-opacity="0.82"/>
+      </symbol>
+      <symbol id="ico-download" viewBox="0 0 20 20">
+        <path d="M9 3H11V9.6H13.8L10 13.6 6.2 9.6H9Z"/>
+        <path fill-opacity="0.5" d="M3.5 12.6H5.2V15.2H14.8V12.6H16.5V16.8H3.5Z"/>
+      </symbol>
+      <symbol id="ico-state-active" viewBox="0 0 20 20">
+        <path fill-opacity="0.42" d="M3.2 4.2H6.4V5.6H4.6V14.4H6.4V15.8H3.2ZM16.8 4.2H13.6V5.6H15.4V14.4H13.6V15.8H16.8Z"/>
+        <path d="M7.6 6.6 13.8 10 7.6 13.4Z"/>
+      </symbol>
+      <symbol id="ico-state-done" viewBox="0 0 20 20">
+        <path fill-opacity="0.42" d="M3.2 4.2H6.4V5.6H4.6V14.4H6.4V15.8H3.2ZM16.8 4.2H13.6V5.6H15.4V14.4H13.6V15.8H16.8Z"/>
+        <path d="M6.8 10.2 8.9 12.3 13.6 7.4 14.7 8.5 8.9 14.5 5.7 11.3Z"/>
+      </symbol>
+      <symbol id="ico-state-paused" viewBox="0 0 20 20">
+        <path fill-opacity="0.42" d="M3.2 4.2H6.4V5.6H4.6V14.4H6.4V15.8H3.2ZM16.8 4.2H13.6V5.6H15.4V14.4H13.6V15.8H16.8Z"/>
+        <path d="M7.2 6.8H9.2V13.2H7.2ZM10.8 6.8H12.8V13.2H10.8Z"/>
+      </symbol>
+      <symbol id="ico-state-waiting" viewBox="0 0 20 20">
+        <path fill-opacity="0.42" d="M3.2 4.2H6.4V5.6H4.6V14.4H6.4V15.8H3.2ZM16.8 4.2H13.6V5.6H15.4V14.4H13.6V15.8H16.8Z"/>
+        <path d="M6.8 6.4H13.2L10 10Z"/>
+        <path fill-opacity="0.52" d="M6.8 13.6H13.2L10 10Z"/>
+      </symbol>
+      <symbol id="ico-state-error" viewBox="0 0 20 20">
+        <path fill-opacity="0.42" d="M3.2 4.2H6.4V5.6H4.6V14.4H6.4V15.8H3.2ZM16.8 4.2H13.6V5.6H15.4V14.4H13.6V15.8H16.8Z"/>
+        <path d="M9 6.2H11V11H9ZM9 12.2H11V14H9Z"/>
+      </symbol>
+      <symbol id="ico-state-idle" viewBox="0 0 20 20">
+        <path fill-opacity="0.42" d="M3.2 4.2H6.4V5.6H4.6V14.4H6.4V15.8H3.2ZM16.8 4.2H13.6V5.6H15.4V14.4H13.6V15.8H16.8Z"/>
+        <rect x="8" y="8" width="4" height="4" fill-opacity="0.82"/>
+      </symbol>
+      <symbol id="ico-theme" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" fill-opacity="0.5" d="M10 3A7 7 0 1 1 10 17 7 7 0 1 1 10 3ZM10 4.8A5.2 5.2 0 1 0 10 15.2 5.2 5.2 0 1 0 10 4.8Z"/>
+        <path d="M10 4.5A5.5 5.5 0 0 1 10 15.5Z"/>
+      </symbol>
+      <symbol id="ico-overview" viewBox="0 0 20 20">
+        <path d="M3.2 3.2H9.1V9.1H3.2ZM10.9 10.9H16.8V16.8H10.9Z"/>
+        <path fill-opacity="0.48" d="M10.9 3.2H16.8V9.1H10.9ZM3.2 10.9H9.1V16.8H3.2Z"/>
+      </symbol>
+      <symbol id="ico-evidence" viewBox="0 0 20 20">
+        <path fill-opacity="0.4" d="M3.6 5.4H5.2V15.4H13.6V17H3.6Z"/>
+        <path fill-rule="evenodd" d="M6.4 3H12.4L16.4 7V14.4H6.4ZM11.8 4.4V7.6H15ZM8.2 9.4H14.2V10.7H8.2ZM8.2 11.7H12.6V13H8.2Z"/>
+      </symbol>
+      <symbol id="ico-lineage" viewBox="0 0 20 20">
+        <path fill-opacity="0.48" d="M5.2 6.5H6.8V13.5H5.2ZM13.2 6.8H14.8V9.2C14.8 11.1 13.3 12.6 11.4 12.6H6.6V11H11.4C12.4 11 13.2 10.2 13.2 9.2Z"/>
+        <circle cx="6" cy="4.8" r="2.2"/>
+        <circle cx="6" cy="15.2" r="2.2"/>
+        <circle cx="14" cy="5.2" r="2.2"/>
+      </symbol>
+      <symbol id="ico-audit" viewBox="0 0 20 20">
+        <path fill-opacity="0.54" d="M7.4 2.6H12.6V5H7.4Z"/>
+        <path fill-rule="evenodd" d="M4.5 4.2H6.6V5.8H13.4V4.2H15.5V17H4.5ZM7.2 8.2H12.8V9.5H7.2ZM7.2 10.9H12.8V12.2H7.2ZM7.2 13.6H10.8V14.9H7.2Z"/>
+      </symbol>
+      <symbol id="ico-close" viewBox="0 0 20 20">
+        <path d="M5.6 4.5 10 8.9 14.4 4.5 15.5 5.6 11.1 10 15.5 14.4 14.4 15.5 10 11.1 5.6 15.5 4.5 14.4 8.9 10 4.5 5.6Z"/>
+      </symbol>
+      <symbol id="ico-chevron" viewBox="0 0 20 20">
+        <path d="M7.6 5 13.2 10 7.6 15 6.5 13.8 10.8 10 6.5 6.2Z"/>
+      </symbol>
+      <symbol id="ico-contract" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" fill-opacity="0.56" d="M4 3H11.5L15 6.5V10.5L12.5 8 9 11.5 11.5 14V16.8H4ZM6.2 7H9.8V8.2H6.2ZM6.2 9.6H9V10.8H6.2Z"/>
+        <path d="M13 10 16.5 13.5 13 17 9.5 13.5Z"/>
+      </symbol>
+      <symbol id="ico-clock" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" d="M10 3A7 7 0 1 1 10 17 7 7 0 1 1 10 3ZM9.2 6V10.6L12.8 12.6 13.6 11.2 10.8 9.6V6Z"/>
+      </symbol>
+      <symbol id="ico-win-min" viewBox="0 0 20 20">
+        <rect x="4.5" y="9.4" width="11" height="1.4"/>
+      </symbol>
+      <symbol id="ico-win-max" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" d="M4.8 4.8H15.2V15.2H4.8ZM6.2 6.2V13.8H13.8V6.2Z"/>
+      </symbol>
+      <symbol id="ico-win-restore" viewBox="0 0 20 20">
+        <path fill-opacity="0.52" d="M7.2 4.4H15.6V12.8H14.2V5.8H7.2Z"/>
+        <path fill-rule="evenodd" d="M4.4 7.2H12.8V15.6H4.4ZM5.8 8.6V14.2H11.4V8.6Z"/>
+      </symbol>
+      <symbol id="ico-queue" viewBox="0 0 20 20">
+        <path d="M3.2 4.2H5.4V6.4H3.2ZM3.2 8.9H5.4V11.1H3.2ZM3.2 13.6H5.4V15.8H3.2Z"/>
+        <path fill-opacity="0.72" d="M7 4.4H16.8V6.2H7ZM7 9.1H15.2V10.9H7ZM7 13.8H16.8V15.6H7Z"/>
+      </symbol>
+      <symbol id="ico-win-align" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" fill-opacity="0.65" d="M3.8 3.8H16.2V16.2H3.8ZM5.3 5.3V14.7H14.7V5.3Z"/>
+        <rect x="7" y="7" width="6" height="6"/>
+      </symbol>
+      <symbol id="ico-align-full" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" fill-opacity="0.55" d="M3.4 3.4H16.6V16.6H3.4ZM4.9 4.9V15.1H15.1V4.9Z"/>
+        <rect x="6.2" y="6.2" width="7.6" height="7.6"/>
+      </symbol>
+      <symbol id="ico-align-left" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" fill-opacity="0.55" d="M3.4 3.4H16.6V16.6H3.4ZM4.9 4.9V15.1H15.1V4.9Z"/>
+        <rect x="5.6" y="5.6" width="4.4" height="8.8"/>
+      </symbol>
+      <symbol id="ico-align-right" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" fill-opacity="0.55" d="M3.4 3.4H16.6V16.6H3.4ZM4.9 4.9V15.1H15.1V4.9Z"/>
+        <rect x="10" y="5.6" width="4.4" height="8.8"/>
+      </symbol>
+      <symbol id="ico-align-center" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" fill-opacity="0.55" d="M3.4 3.4H16.6V16.6H3.4ZM4.9 4.9V15.1H15.1V4.9Z"/>
+        <rect x="7.2" y="7.2" width="5.6" height="5.6"/>
+      </symbol>
+      <symbol id="ico-stage-clear" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" fill-opacity="0.52" d="M3.2 4H16.8V16H3.2ZM4.8 5.6V14.4H15.2V5.6Z"/>
+        <path d="M5.6 12H14.4V13.6H5.6Z"/>
+      </symbol>
+      <symbol id="ico-wallpaper" viewBox="0 0 20 20">
+        <path fill-rule="evenodd" fill-opacity="0.55" d="M3 4.2H17V15.8H3ZM4.5 5.7V14.3H15.5V5.7Z"/>
+        <path d="M5.5 13.4 8.6 9.6 11.2 12.2 13 10.4 14.8 13.4Z"/>
+        <circle cx="12.6" cy="8.1" r="1.1"/>
+      </symbol>
+      <symbol id="ico-notif" viewBox="0 0 20 20">
+        <circle cx="5.2" cy="14.8" r="1.7"/>
+        <path fill-opacity="0.72" d="M5 9.2A5.8 5.8 0 0 1 10.8 15H9A4 4 0 0 0 5 11Z"/>
+        <path d="M5 4.8A10.2 10.2 0 0 1 15.2 15H13.3A8.3 8.3 0 0 0 5 6.7Z"/>
+      </symbol>
+      <symbol id="ico-thread" viewBox="0 0 20 20">
+        <path fill-opacity="0.46" d="M2.8 4H12.4L13.2 4.8V10.6L12.4 11.4H6.8L4 13.6V11.4H2.8L2 10.6V4.8Z"/>
+        <path fill-rule="evenodd" d="M7.6 7.4H16.6L17.4 8.2V14.2L16.6 15H14.8V17.4L11.8 15H7.6L6.8 14.2V8.2ZM9.4 10.1H14.8V11.4H9.4ZM9.4 12.2H13.2V13.4H9.4Z"/>
+      </symbol>
+      <symbol id="ico-pin" viewBox="0 0 20 20">
+        <path d="M7.2 3.2H12.8L12.1 8.4L14.8 11.2V12.6H5.2V11.2L7.9 8.4Z"/>
+        <path fill-opacity="0.65" d="M9.2 12.6H10.8V17.2L10 18L9.2 17.2Z"/>
+      </symbol>
+    </defs>
+  </svg>
+  <img id="stage-wallpaper" class="stage-wallpaper" alt="" hidden>
+  <div id="desktop-drop-overlay" class="desktop-drop-overlay" popover="manual" hidden>
+    <div class="desktop-drop-card" role="status">
+      <svg class="icon" aria-hidden="true"><use id="desktop-drop-icon" href="#ico-project"/></svg>
+      <strong id="desktop-drop-title"></strong>
+      <span id="desktop-drop-detail"></span>
+    </div>
+  </div>
+  <a class="skip-link" href="#task-detail">跳到任务详情</a>
+  <nav class="neocom" aria-label="窗口与工作台导航">
+    <div class="rail-main">
+      <button id="rail-tasks" class="rail-button" type="button" data-rail-window="tasks" data-win-state="active" data-tooltip="任务" aria-label="任务" title="任务" aria-controls="workbench-view" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#ico-workbench"/></svg></button>
+      <button id="assistant-toggle" class="rail-button" type="button" data-rail-window="assistant" data-win-state="open" data-tooltip="助手" aria-label="助手" title="助手" aria-controls="task-dialogue" aria-expanded="true"><svg class="icon" aria-hidden="true"><use href="#ico-assistant"/></svg></button>
+      <button id="rail-projects" class="rail-button" type="button" data-rail-window="project" data-win-state="closed" data-tooltip="工程" aria-label="工程" title="工程" aria-controls="project-view" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#ico-project"/></svg></button>
+    </div>
+    <div class="rail-bottom">
+      <button id="rail-stage" class="rail-button" type="button" data-tooltip="显示桌面 (Alt+M)" aria-label="显示桌面" title="显示桌面 (Alt+M)" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#ico-stage-clear"/></svg></button>
+      <button id="rail-theme" class="rail-button" type="button" data-tooltip="工作台设置" aria-label="工作台设置" title="工作台设置（外观 / 背景 / 模型 / 切换极简工作台）" aria-controls="theme-menu" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#ico-theme"/></svg></button>
+      <time id="neocom-clock" class="neocom-clock" aria-label="当前时间">--:--</time>
+    </div>
+  </nav>
+  <header class="masthead">
+    <div class="masthead-inner" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <svg class="icon brand-mark" aria-hidden="true"><use href="#ico-brand"/></svg>
+        <span>ASCENDFIRST</span>
+        <span class="brand-version">3.0</span>
+      </div>
+      <div class="masthead-status">
+        <span id="mast-ssh" class="masthead-ssh" role="status" data-tauri-drag-region>910C SSH</span>
+        <button id="connection" class="connection" type="button" disabled><span id="connection-status" role="status">正在连接</span></button>
+      </div>
+      <div class="masthead-actions">
+        <button id="ui-mode-toggle" class="button secondary small" type="button" aria-pressed="false" disabled>助手优先〔试行〕</button>
+        <button id="mast-settings" class="button secondary small" type="button" aria-controls="theme-menu" aria-expanded="false">工作台设置</button>
+        <div id="notice" class="notice" role="status" hidden></div>
+        <div id="eve-notif-dock" class="eve-notif-dock" aria-label="工作台通知">
+          <button id="eve-notif-btn" class="eve-notif-btn" type="button" aria-label="通知" title="工作台通知" aria-controls="eve-notif-panel" aria-expanded="false">
+            <svg class="icon" aria-hidden="true"><use href="#ico-notif"/></svg>
+            <span id="eve-notif-badge" class="eve-notif-badge" hidden></span>
+          </button>
+          <section id="eve-notif-panel" class="eve-notif-panel" aria-labelledby="eve-notif-title" hidden>
+            <header class="eve-notif-header">
+              <h2 id="eve-notif-title" class="heading-label"><svg class="icon" aria-hidden="true"><use href="#ico-notif"/></svg><span>通知</span></h2>
+              <div class="eve-notif-actions">
+                <button id="eve-notif-read" class="eve-win-btn eve-notif-clear" type="button" title="标记全部已读">全部已读</button>
+                <button id="eve-notif-close" class="eve-win-btn" type="button" aria-label="关闭通知面板" title="关闭"><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+              </div>
+            </header>
+            <ul id="eve-notif-list" class="eve-notif-list">
+              <li class="eve-notif-empty">暂无新通知</li>
+            </ul>
+          </section>
+        </div>
+        <div id="window-controls" class="window-controls" aria-label="桌面窗口控制">
+          <button id="win-minimize" class="window-btn" type="button" aria-label="最小化" title="最小化"><svg class="icon" aria-hidden="true"><use href="#ico-win-min"/></svg></button>
+          <button id="win-maximize" class="window-btn" type="button" aria-label="最大化" title="最大化" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#ico-win-max"/></svg></button>
+          <button id="win-close" class="window-btn window-btn-close" type="button" aria-label="隐藏到系统托盘" title="隐藏到系统托盘（不中断后台任务）"><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </header>
+  <div id="eve-layout-menu" class="eve-layout-menu" role="menu" aria-label="窗口摆放方式" hidden>
+    <button type="button" role="menuitemradio" data-eve-mode="full" aria-checked="false"><svg class="icon" aria-hidden="true"><use href="#ico-align-full"/></svg><span>全屏</span></button>
+    <button type="button" role="menuitemradio" data-eve-mode="left" aria-checked="false"><svg class="icon" aria-hidden="true"><use href="#ico-align-left"/></svg><span>左侧对齐</span></button>
+    <button type="button" role="menuitemradio" data-eve-mode="right" aria-checked="false"><svg class="icon" aria-hidden="true"><use href="#ico-align-right"/></svg><span>右侧对齐</span></button>
+    <button type="button" role="menuitemradio" data-eve-mode="center" aria-checked="false"><svg class="icon" aria-hidden="true"><use href="#ico-align-center"/></svg><span>居中</span></button>
+    <button type="button" role="menuitemradio" data-eve-mode="free" aria-checked="false"><svg class="icon" aria-hidden="true"><use href="#ico-win-align"/></svg><span>自由浮窗</span></button>
+  </div>
+  <div id="theme-menu" class="theme-menu" role="group" aria-label="工作台设置" hidden>
+    <span class="theme-menu-label">外观主题</span>
+    <button type="button" data-theme-choice="steel" aria-pressed="true"><span class="theme-swatch" aria-hidden="true"></span>冷钢蓝</button>
+    <button type="button" data-theme-choice="carbon" aria-pressed="false"><span class="theme-swatch" aria-hidden="true"></span>石墨银</button>
+    <button type="button" data-theme-choice="gallente" aria-pressed="false"><span class="theme-swatch" aria-hidden="true"></span>灰松青</button>
+    <button type="button" data-theme-choice="amarr" aria-pressed="false"><span class="theme-swatch" aria-hidden="true"></span>暗黄铜</button>
+    <button type="button" data-theme-choice="light" aria-pressed="false"><span class="theme-swatch" aria-hidden="true"></span>浅色</button>
+    <div id="backdrop-group" class="theme-backdrop-group" role="group" aria-label="桌面窗口材质">
+      <span class="theme-menu-label">桌面窗口材质</span>
+      <button type="button" data-backdrop-choice="mica" aria-pressed="true">云母 Mica（推荐）</button>
+      <button type="button" data-backdrop-choice="acrylic" aria-pressed="false">亚克力 Acrylic</button>
+      <button type="button" data-backdrop-choice="solid" aria-pressed="false">深空实底</button>
+    </div>
+    <div class="theme-wallpaper-group" role="group" aria-label="背景图设置">
+      <span class="theme-menu-label">自定义背景图</span>
+      <button id="wallpaper-pick" type="button"><svg class="icon" aria-hidden="true"><use href="#ico-wallpaper"/></svg><span>选择背景图片…</span></button>
+      <button id="wallpaper-clear" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg><span>恢复默认深空底色</span></button>
+      <span id="wallpaper-hint" class="theme-menu-hint" hidden></span>
+      <input id="wallpaper-file" type="file" accept="image/*" hidden>
+    </div>
+    <div class="theme-system-group" role="group" aria-label="工作台配置">
+      <span class="theme-menu-label">系统配置</span>
+      <button id="menu-model-settings" type="button" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#ico-model"/></svg><span>全局模型配置…</span></button>
+      <button id="menu-skills" type="button" aria-haspopup="dialog"><span>扩展 Skills…</span></button>
+      <button id="menu-knowledge" type="button" aria-haspopup="dialog" aria-controls="knowledge-dialog"><span>经验记忆…</span></button>
+        <button id="menu-chat-shell" type="button"><svg class="icon" aria-hidden="true"><use href="#ico-assistant"/></svg><span>返回极简聊天工作台</span></button>
+      <span id="shell-switch-status" class="theme-menu-hint" role="status" hidden></span>
+    </div>
+  </div>
+
+  <main class="shell">
+    <section id="desktop-connection" class="desktop-connection panel" aria-label="桌面连接" hidden>
+      <div class="desktop-connection-copy" role="status">
+        <h2 id="desktop-connection-title">正在连接本地工作台…</h2>
+        <p id="desktop-connection-detail" hidden></p>
+      </div>
+      <div class="task-actions">
+        <button id="desktop-retry" class="button primary small" type="button" hidden>重试连接</button>
+        <button id="desktop-diagnostics" class="button secondary small" type="button" aria-haspopup="dialog" aria-controls="engine-diagnostics-dialog" hidden>引擎诊断</button>
+        <button id="desktop-restart" class="button secondary small" type="button" aria-haspopup="dialog" aria-controls="engine-diagnostics-dialog" hidden>重启引擎</button>
+        <button id="desktop-exit" class="button secondary small" type="button">退出</button>
+      </div>
+    </section>
+    <div id="eve-fullscreen-tab" class="eve-fullscreen-tab" hidden>
+      <span id="eve-fs-icon-slot" class="eve-fs-icon-slot" aria-hidden="true"><svg class="icon"><use href="#ico-workbench"/></svg></span>
+      <span id="eve-fs-title" class="eve-fs-title">任务</span>
+      <div class="trapezoid-controls" aria-label="全屏窗口操作">
+        <button id="eve-layout-trigger" class="trapezoid-btn" type="button" aria-label="窗口摆放方式" title="窗口摆放（全屏 / 左侧对齐 / 右侧对齐 / 居中 / 自由浮窗）" aria-controls="eve-layout-menu" aria-haspopup="menu" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#ico-align-full"/></svg></button>
+        <button id="eve-minimize-active" class="trapezoid-btn" type="button" aria-label="最小化到左侧栏" title="最小化到左侧栏"><svg class="icon" aria-hidden="true"><use href="#ico-win-min"/></svg></button>
+        <button id="eve-close-active" class="trapezoid-btn" type="button" aria-label="关闭窗口" title="关闭窗口"><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+      </div>
+    </div>
+
+    <section id="workbench-view" class="eve-window panel tasks-window" data-window="tasks" data-win-placement="left" data-win-focused="true" aria-labelledby="tasks-win-title">
+      <header class="eve-win-bar tasks-win-bar">
+        <div class="eve-win-lead"></div>
+        <h2 id="tasks-win-title" class="heading-label eve-win-title"><svg class="icon" aria-hidden="true"><use href="#ico-workbench"/></svg><span>任务</span></h2>
+        <div class="eve-win-controls">
+          <button class="eve-win-btn eve-win-layout" type="button" data-win-layout-for="tasks" aria-label="窗口摆放" title="窗口摆放（全屏 / 左侧对齐 / 右侧对齐 / 居中 / 自由浮窗）" aria-haspopup="menu" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#ico-align-left"/></svg></button>
+          <button class="eve-win-btn eve-win-min" type="button" data-win-minimize="tasks" aria-label="最小化任务窗口" title="最小化到左侧栏"><svg class="icon" aria-hidden="true"><use href="#ico-win-min"/></svg></button>
+          <button class="eve-win-btn eve-win-close" type="button" data-win-close="tasks" aria-label="关闭任务窗口" title="关闭窗口"><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+        </div>
+      </header>
+      <div class="tasks-toolbar">
+        <button id="toggle-task-queue" class="button secondary small queue-toggle-btn" type="button" aria-controls="task-queue-pane" aria-expanded="true" title="折叠或展开任务列表"><svg class="icon" aria-hidden="true"><use href="#ico-queue"/></svg><span id="queue-toggle-label" class="icon-label-text">任务列表</span><span id="task-count" class="count" aria-label="任务数量"></span></button>
+        <button id="open-create" class="button primary small" type="button" aria-label="新建任务" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#ico-plus"/></svg><span class="icon-label-text">新建任务</span></button>
+      </div>
+      <div class="tasks-body">
+        <aside id="task-queue-pane" class="queue" aria-label="任务列表">
+          <div id="filters" class="filters" aria-label="筛选任务">
+            <button type="button" data-filter="all" aria-pressed="true">全部</button>
+            <button type="button" data-filter="active" aria-pressed="false">进行中</button>
+            <button type="button" data-filter="attention" aria-pressed="false">需处理</button>
+            <button type="button" data-filter="decisions" aria-pressed="false">待决定</button>
+            <button type="button" data-filter="complete" aria-pressed="false">已完成</button>
+          </div>
+          <div id="task-list"><p class="queue-message">正在读取任务…</p></div>
+        </aside>
+        <section id="task-detail" class="detail" aria-label="任务详情" tabindex="-1">
+          <div class="empty">
+            <h2>正在读取工作台</h2>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <aside id="task-dialogue" class="eve-window panel chat-panel" data-window="assistant" data-win-placement="right" aria-label="工作台助手"></aside>
+    <aside id="chat-thread-window" class="eve-window panel chat-panel thread-panel" data-window="thread" data-win-placement="free" aria-label="深入讨论" hidden></aside>
+
+    <section id="project-view" class="eve-window panel project-view" data-window="project" data-win-placement="center" aria-labelledby="project-view-title" hidden>
+      <header class="eve-win-bar project-header">
+        <div class="eve-win-lead"></div>
+        <h1 id="project-view-title" class="heading-label eve-win-title"><svg class="icon" aria-hidden="true"><use href="#ico-project"/></svg><span>工程</span></h1>
+        <div class="eve-win-controls">
+          <button class="eve-win-btn eve-win-layout" type="button" data-win-layout-for="project" aria-label="窗口摆放" title="窗口摆放（全屏 / 左侧对齐 / 右侧对齐 / 居中 / 自由浮窗）" aria-haspopup="menu" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#ico-align-center"/></svg></button>
+          <button class="eve-win-btn eve-win-min" type="button" data-win-minimize="project" aria-label="最小化工程窗口" title="最小化到左侧栏"><svg class="icon" aria-hidden="true"><use href="#ico-win-min"/></svg></button>
+          <button class="eve-win-btn eve-win-close" type="button" data-win-close="project" aria-label="关闭工程窗口" title="关闭窗口"><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+        </div>
+      </header>
+      <div class="project-toolbar">
+        <button id="open-model-settings" class="button secondary small" type="button" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#ico-model"/></svg><span class="icon-label-text">全局模型配置</span></button>
+        <button id="demo" class="button secondary small" type="button"><svg class="icon" aria-hidden="true"><use href="#ico-overview"/></svg><span class="icon-label-text">创建示例复核任务</span></button>
+      </div>
+      <div class="project-scroll">
+        <section class="project-panel" aria-labelledby="workspace-environment-title">
+          <div class="section-heading"><h2 id="workspace-environment-title" class="heading-label"><svg class="icon" aria-hidden="true"><use href="#ico-npu"/></svg>运行环境</h2></div>
+          <dl id="workspace-environment">
+            <div class="field-pair"><dt>环境状态</dt><dd>正在读取运行环境…</dd></div>
+          </dl>
+        </section>
+        <section class="project-panel" aria-labelledby="registered-projects-title">
+          <div class="section-heading"><h2 id="registered-projects-title" class="heading-label"><svg class="icon" aria-hidden="true"><use href="#ico-project"/></svg>已接入的工程</h2></div>
+          <div id="registered-projects"><p class="muted">正在读取工程…</p></div>
+        </section>
+        <section class="project-panel engineering-overview" aria-labelledby="engineering-overview-title">
+          <div class="section-heading">
+            <h2 id="engineering-overview-title" class="heading-label"><svg class="icon" aria-hidden="true"><use href="#ico-overview"/></svg>全工作台汇总指标</h2>
+            <p id="engineering-ticket-count"></p>
+          </div>
+          <div id="engineering-overview"><p class="muted">正在读取工程指标…</p></div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="classic-intake-dialog" aria-labelledby="classic-intake-title">
+    <header class="dialog-header"><h2 id="classic-intake-title">接入材料</h2></header>
+    <div id="classic-drop-intake-slot" class="dialog-body"></div>
+    <footer class="dialog-actions"><button id="classic-intake-close" class="button secondary" type="button">关闭</button></footer>
+  </dialog>
+
+  <dialog id="create-dialog" aria-labelledby="create-title">
+    <form id="create-form">
+      <header class="dialog-header">
+        <h2 id="create-title" class="heading-label"><svg class="icon" aria-hidden="true"><use href="#ico-plus"/></svg>新建任务</h2>
+        <button id="close-dialog" class="close-button" type="button" aria-label="关闭表单"><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+      </header>
+      <div class="form-content">
+        <section class="create-section fields" aria-labelledby="create-mode-title">
+          <h3 id="create-mode-title">1. 任务模式与工程</h3>
+          <fieldset class="form-modes">
+            <legend class="sr-only">任务模式</legend>
+            <div class="mode-grid">
+              <label class="mode-option">
+                <input type="radio" name="mode" value="agent" checked>
+                <span><strong>自主研发</strong><small>委托 AscendFIRst 编写、验证并持续优化算子</small></span>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="mode" value="evidence">
+                <span><strong>复核已有证据</strong><small>读取运行清单与关联文件</small></span>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="mode" value="local">
+                <span><strong>运行已有工程</strong><small>按工程与执行器配置验证基线、研究候选</small></span>
+              </label>
+            </div>
+          </fieldset>
+          <div id="project-samples" class="task-actions" hidden>
+            <button id="ascend-sample" class="button secondary small" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#ico-npu"/></svg><span class="icon-label-text">填入昇腾运行样例</span></button>
+            <button id="research-sample" class="button secondary small" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#ico-cpu"/></svg><span class="icon-label-text">填入 CPU 候选研究样例</span></button>
+          </div>
+          <label id="registered-project-field" class="field" hidden>已接入的工程
+            <select id="registered-project"><option value="">选择已有工程…</option></select>
+          </label>
+          <div id="classic-intake-slot">
+          <details id="project-intake">
+            <summary>接入算子</summary>
+            <label class="field" data-browser-intake>选择算子源码或官方空工程
+              <input id="project-intake-file" type="file" accept=".asc,.cpp,.cc,.cxx,.c,.zip,.json">
+              <small>支持 GroupedMatmulGelu 官方空工程 ZIP。已有源码按内容匹配运行方式和参考实现。</small>
+            </label>
+            <label class="field" data-browser-intake>或选择已有工程目录
+              <input id="project-intake-folder" type="file" webkitdirectory multiple>
+            </label>
+            <div id="project-intake-local" hidden>
+              <div class="task-actions">
+                <button id="project-intake-pick-file" type="button" class="button secondary small">选择源码或题包…</button>
+                <button id="project-intake-pick-folder" type="button" class="button secondary small">选择工程目录…</button>
+              </div>
+              <small id="project-intake-local-path" class="intake-local-path path" hidden></small>
+            </div>
+            <div id="project-intake-research" class="fields" hidden>
+              <label class="field">允许自主研究改动的业务源码（可选）
+                <select id="project-intake-source"><option value="">只接入工程</option></select>
+                <small>选一个 C/C++ 或 Ascend C 文件。构建、测试、参考实现和计时入口须保留。</small>
+              </label>
+              <label id="project-intake-metric-field" class="field" hidden>计时脚本已报告的指标
+                <select id="project-intake-metric">
+                  <option value="median_us_per_call">median_us_per_call · 单次调用中位耗时（μs）</option>
+                  <option value="sum_case_medians_us">sum_case_medians_us · 各用例中位耗时之和（μs）</option>
+                  <option value="median_ms">median_ms · 中位耗时（ms）</option>
+                </select>
+                <small>工作台使用脚本报告的同名数值。接入后可核对范围、选择候选次数并授权运行。</small>
+              </label>
+            </div>
+            <button id="project-intake-submit" type="button" class="button secondary"><svg class="icon" aria-hidden="true"><use href="#ico-project"/></svg><span class="icon-label-text">接入此工程</span></button>
+            <div id="project-intake-result" role="status"></div>
+          </details>
+          <details id="operator-draft-panel">
+            <summary>从定义新建算子</summary>
+            <div class="fields operator-draft-fields">
+              <label class="field" for="operator-draft-name">算子名称
+                <input id="operator-draft-name" maxlength="63" autocomplete="off" spellcheck="false" placeholder="fused_silu_add">
+              </label>
+              <label class="field" for="operator-draft-family">算子族
+                <select id="operator-draft-family">
+                  <option value="elementwise_binary">逐元素二元操作</option>
+                  <option value="tailed_reduction">带尾块的逐行归约</option>
+                  <option value="row_softmax">逐行 Softmax</option>
+                  <option value="rms_norm">RMSNorm 归一化</option>
+                  <option value="layer_norm">LayerNorm 归一化</option>
+                  <option value="matmul">矩阵乘法（Cube Matmul）</option>
+                  <option value="custom_op">自定义多张量算子（Custom Op）</option>
+                </select>
+              </label>
+              <label class="field" id="operator-draft-workload-field" for="operator-draft-workload">用例规模
+                <select id="operator-draft-workload">
+                  <option value="standard">标准校验（快速）</option>
+                  <option value="benchmark">性能压测（1M / 512³ Cube）</option>
+                </select>
+              </label>
+              <label class="field" for="operator-draft-operation">数学运算
+                <select id="operator-draft-operation">
+                  <option value="add">add</option>
+                  <option value="sub">sub</option>
+                  <option value="mul">mul</option>
+                  <option value="silu_add">silu_add</option>
+                </select>
+              </label>
+              <fieldset class="operator-draft-dtypes">
+                <legend>数据类型</legend>
+                <label><input id="operator-draft-fp32" type="checkbox" value="fp32" checked> fp32</label>
+                <label><input id="operator-draft-fp16" type="checkbox" value="fp16" checked> fp16</label>
+                <label><input id="operator-draft-bf16" type="checkbox" value="bf16"> bf16</label>
+              </fieldset>
+              <label class="field" for="operator-draft-invocation">调用形态
+                <select id="operator-draft-invocation">
+                  <option value="direct_torch">Ascend C 直调（Torch NPU）</option>
+                  <option value="catlass_torch" disabled>CATLASS Cube 直调（Torch NPU）</option>
+                  <option value="aclnn_torch">ACLNN 注册算子（Torch NPU，可自动评测）</option>
+                  <option value="aclnn_host">ACLNN 注册算子（Host 离线计划）</option>
+                </select>
+              </label>
+              <label class="field" for="operator-draft-chip">目标芯片
+                <select id="operator-draft-chip">
+                  <option value="910C">910C</option>
+                  <option value="910B">910B</option>
+                  <option value="950PR">950PR</option>
+                  <option value="310P">310P</option>
+                </select>
+              </label>
+              <label class="field" for="operator-draft-arch">NPU 架构
+                <input id="operator-draft-arch" value="dav-2201" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="field" for="operator-draft-cann">CANN 版本
+                <input id="operator-draft-cann" value="9.1.0" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="field" for="operator-draft-ref-origin">参考实现
+                <select id="operator-draft-ref-origin">
+                  <option value="curated_template">内置公式参考</option>
+                  <option value="user_supplied">自定义 reference.py（严格 CPU Oracle 沙箱）</option>
+                </select>
+              </label>
+            </div>
+            <div class="fields" id="operator-draft-custom-fields" hidden>
+              <label class="field" for="operator-draft-semantics">算子语义
+                <textarea id="operator-draft-semantics" rows="2" aria-required="true" placeholder="例如：输出为 x 乘以固定标量 alpha，形状和数据类型与 x 相同。"></textarea>
+              </label>
+              <label class="field" for="operator-draft-inputs-json">输入张量（JSON 数组）
+                <textarea id="operator-draft-inputs-json" rows="3" spellcheck="false" aria-required="true" placeholder='[{"name":"x","rank":2}]'></textarea>
+              </label>
+              <label class="field" for="operator-draft-cases-json">用例（JSON 数组）
+                <textarea id="operator-draft-cases-json" rows="3" spellcheck="false" aria-required="true" placeholder='[{"input_shapes":[[2,3]],"output_shape":[2,3],"dtype":"fp32","seed":7}]'></textarea>
+              </label>
+              <label class="field" for="operator-draft-scalars-json">固定标量参数（可选，JSON 数组）
+                <textarea id="operator-draft-scalars-json" rows="3" spellcheck="false" placeholder='[{"name":"alpha","type":"float","value":0.5}]'></textarea>
+              </label>
+            </div>
+            <label class="field" id="operator-draft-ref-code-field" for="operator-draft-ref-code" hidden>reference.py
+              <textarea id="operator-draft-ref-code" rows="6" spellcheck="false" aria-describedby="operator-draft-ref-help" placeholder="class Model(torch.nn.Module): ..."></textarea>
+              <small id="operator-draft-ref-help">定义 Model、get_init_inputs 和输入函数。单个用例可用 get_inputs，多个用例须用 get_input_groups。</small>
+            </label>
+            <div class="task-actions">
+              <button id="operator-draft-create" type="button" class="button secondary small">生成算子草稿与预览</button>
+              <button id="operator-draft-confirm" type="button" class="button secondary small" disabled>确认冻结此摘要</button>
+              <button id="operator-draft-submit" type="button" class="button primary small" disabled>登记为可运行工程</button>
+            </div>
+            <p id="operator-draft-status" class="chat-feedback" role="status"></p>
+            <div id="operator-draft-preview" class="operator-draft-preview" hidden></div>
+          </details>
+          </div>
+          <div id="evidence-fields" class="fields" hidden>
+            <label class="field">已登记的基线运行编号（可选）
+              <input class="path" name="evidence_run_id" spellcheck="false" autocomplete="off" placeholder="已登记的运行编号">
+              <small>基线运行编号和运行清单路径选择一项。</small>
+            </label>
+            <div class="field">
+              <label for="task-manifest-path">基线运行清单路径</label>
+              <div class="path-field">
+                <input id="task-manifest-path" class="path" name="manifest_path" spellcheck="false" placeholder="manifest.json 的绝对路径">
+                <button class="button secondary small" type="button" data-desktop-path="manifest_path" aria-label="选择基线运行清单" hidden>浏览…</button>
+              </div>
+              <small>授权读取该清单及关联运行证据，并生成本地交付。</small>
+            </div>
+            <div class="field">
+              <label for="task-candidate-manifest-path">候选运行清单路径（可选）</label>
+              <div class="path-field">
+                <input id="task-candidate-manifest-path" class="path" name="candidate_manifest_path" spellcheck="false" placeholder="候选 manifest.json 的绝对路径">
+                <button class="button secondary small" type="button" data-desktop-path="candidate_manifest_path" aria-label="选择候选运行清单" hidden>浏览…</button>
+              </div>
+              <small>读取候选工件，与基线的运行条件和结果对比。</small>
+            </div>
+            <div id="paired-record-field" class="field" hidden>
+              <label for="task-paired-record-path">配对实测记录路径（可选）</label>
+              <div class="path-field">
+                <input id="task-paired-record-path" class="path" name="paired_record_path" spellcheck="false" placeholder="配对实测 JSON 的绝对路径" disabled>
+                <button class="button secondary small" type="button" data-desktop-path="paired_record_path" aria-label="选择配对实测记录" hidden>浏览…</button>
+              </div>
+              <small>配对记录 v1 核验两份源码和 8 组交替计时。候选须全部更快且配对降幅中位数至少为 5%，才在已测范围内选用。</small>
+            </div>
+          </div>
+        </section>
+        <section class="create-section fields" aria-labelledby="create-config-title">
+          <h3 id="create-config-title">2. 目标、缓存与模型配置</h3>
+          <label class="field">任务名称
+            <input name="title" maxlength="120" required placeholder="例如：核验向量加法基线" autofocus>
+          </label>
+          <label class="field">目标与验收要求
+            <textarea name="objective" rows="3" maxlength="800" required placeholder="例如：核对实际设备、覆盖的输入和原始计时，整理可复查的交付材料。"></textarea>
+          </label>
+          <div id="local-fields" class="fields" hidden>
+            <div class="field">
+              <label for="task-project-dir">工作台所在机器的源码目录</label>
+              <div class="path-field">
+                <input id="task-project-dir" class="path" name="project_dir" spellcheck="false" placeholder="例如 /home/developer/my-operator">
+                <button class="button secondary small" type="button" data-desktop-path="project_dir" aria-label="选择源码目录" hidden>浏览…</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="task-trusted-config">受信配置路径</label>
+              <div class="path-field">
+                <input id="task-trusted-config" class="path" name="trusted_config" spellcheck="false" placeholder="运行配置 JSON 的绝对路径">
+                <button class="button secondary small" type="button" data-desktop-path="trusted_config" aria-label="选择受信配置" hidden>浏览…</button>
+              </div>
+            </div>
+            <label class="field">原生 Ascend C 计时缓存
+              <select name="cache_eviction_bytes">
+                <option value="">沿用工程配置</option>
+                <option value="0">热缓存（关闭驱逐）</option>
+                <option value="536870912">冷 L2（驱逐 512 MiB）</option>
+                <option value="805306368">冷 L2（驱逐 768 MiB）</option>
+                <option value="1073741824">冷 L2（驱逐 1 GiB）</option>
+              </select>
+              <small>仅适用于原生执行器。冷 L2 会在每次计时调用前驱逐并同步，驱逐耗时在计时区间之外。</small>
+            </label>
+            <details id="local-receipt-field">
+              <summary>使用已有源码候选回执</summary>
+              <div class="field">
+                <label for="task-candidate-receipt-path">工作台上的回执路径</label>
+                <div class="path-field">
+                  <input id="task-candidate-receipt-path" class="path" name="candidate_receipt_path" spellcheck="false" placeholder="候选 JSON 的绝对路径">
+                  <button class="button secondary small" type="button" data-desktop-path="candidate_receipt_path" aria-label="选择候选回执" hidden>浏览…</button>
+                </div>
+              </div>
+            </details>
+            <fieldset id="agent-fields" class="fields" hidden>
+              <legend class="sr-only">任务模型与运行方式</legend>
+              <div class="task-model-header">
+                <h3>任务模型</h3>
+                <button id="configure-task-model" class="button small secondary" type="button" aria-haspopup="dialog">配置 Base URL / API Key</button>
+              </div>
+              <fieldset class="task-model-role">
+                <legend>规划者（Planner）</legend>
+                <div class="field">
+                  <label for="task-model-profile">模型配置</label>
+                  <select id="task-model-profile" name="model_profile" aria-describedby="model-profile-status" disabled>
+                    <option value="">工作台规划默认</option>
+                  </select>
+                  <small id="model-profile-status" role="status"></small>
+                </div>
+                <label class="field">思考模式
+                  <select name="thinking_mode" disabled>
+                    <option value="">沿用模型设置</option>
+                    <option value="auto">自动</option>
+                    <option value="enabled">开启</option>
+                    <option value="disabled">关闭</option>
+                  </select>
+                </label>
+                <label class="field">推理强度
+                  <select name="reasoning_effort" disabled>
+                    <option value="">沿用模型设置</option>
+                    <option value="auto">自动</option>
+                    <option value="none">无</option>
+                    <option value="low">低</option>
+                    <option value="medium">中</option>
+                    <option value="high">高</option>
+                    <option value="xhigh">很高</option>
+                    <option value="max">最高</option>
+                  </select>
+                </label>
+              </fieldset>
+              <fieldset class="task-model-role">
+                <legend>执行者（Coding）</legend>
+                <div class="field">
+                  <label for="task-coding-model-profile">模型配置</label>
+                  <select id="task-coding-model-profile" name="coding_model_profile" aria-describedby="coding-model-profile-status" disabled>
+                    <option value="">工作台执行默认</option>
+                    <option value="__same__">与规划者相同</option>
+                  </select>
+                  <small id="coding-model-profile-status" role="status"></small>
+                </div>
+                <label class="field">思考模式
+                  <select name="coding_thinking_mode" disabled>
+                    <option value="">沿用执行模型设置</option>
+                    <option value="auto">自动</option>
+                    <option value="enabled">开启</option>
+                    <option value="disabled">关闭</option>
+                  </select>
+                </label>
+                <label class="field">推理强度
+                  <select name="coding_reasoning_effort" disabled>
+                    <option value="">沿用执行模型设置</option>
+                    <option value="auto">自动</option>
+                    <option value="none">无</option>
+                    <option value="low">低</option>
+                    <option value="medium">中</option>
+                    <option value="high">高</option>
+                    <option value="xhigh">很高</option>
+                    <option value="max">最高</option>
+                  </select>
+                </label>
+              </fieldset>
+              <label id="agent-source-field" class="field" hidden>允许修改的业务源码
+                <select name="agent_source"></select>
+              </label>
+              <label class="check-field"><input type="checkbox" name="agent_all_sources">
+                <span>允许协同修改工程声明的其他业务源码<small>验证程序、参考输出和计时配置仍保持冻结。</small></span>
+              </label>
+              <label class="field">任务结束方式
+                <select name="agent_completion_mode">
+                  <option value="on_outcome">达成目标后自动交付</option>
+                  <option value="until_stopped">持续研究至手动结束</option>
+                </select>
+              </label>
+              <label class="field">继承已结算任务（可选）
+                <input name="agent_continue_from_ticket" type="text" pattern="T-[0-9a-f]{16}" placeholder="T-…" autocomplete="off">
+                <small>选择相同工程后填入旧任务编号。系统核验并继承基线与研究证据。</small>
+              </label>
+              <label class="field">候选晋升所需改善（%）
+                <input name="agent_improvement" type="number" min="0" max="99.9" step="0.1" value="1" required>
+              </label>
+            </fieldset>
+          </div>
+        </section>
+        <section class="create-section fields" aria-labelledby="create-authorization-title">
+          <h3 id="create-authorization-title">3. 核对运行范围与授权</h3>
+          <div id="local-preview" class="scope" hidden></div>
+          <div id="experiment-proposal" class="fields" hidden>
+            <label class="field">允许改动的源码文件<select name="research_file"></select></label>
+            <label class="check-field"><input type="checkbox" name="research_autonomous">
+              <span><strong>委托工作台自主研究</strong><small>先测基线，按已测输入和源码选择实验。每轮保留改动、实测结果和继续或收尾的原因。</small></span>
+            </label>
+            <label class="check-field" id="experiment-pairs-field" hidden><input type="checkbox" name="research_pairs">
+              <span><strong>允许用配对结果选择交付版本</strong><small id="experiment-pairing-details"></small></span>
+            </label>
+            <button id="experiment-generate" class="button secondary" type="button">先预览一个源码候选</button>
+            <p id="experiment-outcome" role="status"></p>
+          </div>
+          <label id="approval-field" class="check-field" hidden>
+            <input type="checkbox" name="allow_local">
+            <span>我信任以上源码与配置，授权工作台运行核对后的命令。</span>
+          </label>
+          <label id="agent-model-approval-field" class="check-field" hidden>
+            <input name="allow_agent_model" type="checkbox">
+            <span><strong>授权模型进行自主研究与算子编写</strong><small>模型可接收任务目标、授权源码和测试契约、公开资料与本工单实验反馈。授权模型规划实验顺序，首轮后由模型评估继续或收尾。原生编程引擎（NativeCodingHarness）只可修改所选业务文件。<span id="agent-authorization-duration">关闭此页后任务仍可继续。</span></small></span>
+          </label>
+          <div id="research-fields" class="fields" hidden>
+            <label class="check-field">
+              <input type="checkbox" name="allow_research" disabled>
+              <span><strong>授权本地候选研究</strong><small>工作台初测受信候选，运行构建、正确性和计时检查，并在需要时独立复测候选和基线。</small></span>
+            </label>
+            <label id="paired-research-field" class="check-field" hidden>
+              <input type="checkbox" name="allow_paired_research" disabled>
+              <span><strong>授权配对计时</strong><small id="paired-research-details"></small></span>
+            </label>
+            <div id="research-preview" class="scope" hidden></div>
+            <label id="integration-field" class="check-field" hidden>
+              <input type="checkbox" name="allow_integration" disabled>
+              <span><strong>整合局部候选并复验完整源码</strong><small>按工程约定的输入范围和回退门槛复验最终版本。</small></span>
+            </label>
+            <label id="incumbent-field" class="field" hidden>沿用此前的冠军（可选）
+              <input name="incumbent_ticket" spellcheck="false" pattern="T-[0-9a-f]{16}" placeholder="已完成任务的编号 T-…">
+            </label>
+          </div>
+          <label id="export-field" class="field">交付内容
+            <select name="export">
+              <option value="zip">报告、源码与运行证据（ZIP）</option>
+              <option value="report">仅报告（Markdown）</option>
+            </select>
+          </label>
+        </section>
+
+        <p id="form-message" class="form-message" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer">
+        <p id="create-blocker" class="create-blocker" role="status"></p>
+        <button id="cancel-dialog" class="button secondary" type="button">取消</button>
+        <button id="preview" class="button secondary" type="button" hidden>核对运行范围</button>
+        <button id="submit-task" class="button primary" type="submit">提交任务</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="model-settings-dialog" aria-labelledby="model-settings-title">
+    <form id="model-settings-form" autocomplete="off" novalidate>
+      <header class="dialog-header">
+        <h2 id="model-settings-title" class="heading-label"><svg class="icon" aria-hidden="true"><use href="#ico-model"/></svg>模型设置</h2>
+        <button id="close-model-settings" class="close-button" type="button" aria-label="关闭模型设置" autofocus><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+      </header>
+      <div class="form-content model-settings-content">
+        <section class="model-presets" aria-labelledby="model-presets-title">
+          <h3 id="model-presets-title">快速配置</h3>
+          <div id="model-presets" class="model-preset-grid"></div>
+        </section>
+        <div class="model-settings-columns">
+          <section class="model-settings-list" aria-labelledby="model-profiles-title">
+            <h3 id="model-profiles-title">已配置模型</h3>
+            <ul id="model-settings-profiles" class="model-profile-list"></ul>
+            <p id="model-settings-empty" class="muted">正在读取模型配置…</p>
+          </section>
+          <fieldset id="model-settings-editor" class="model-settings-editor" disabled>
+            <legend id="model-editor-title">新增模型</legend>
+            <label class="field">配置 ID
+              <input name="id" maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9_.:\-]*" spellcheck="false" autocapitalize="none" required>
+            </label>
+            <label class="field">协议
+              <select name="protocol">
+                <option value="openai_compatible">OpenAI 兼容</option>
+                <option value="anthropic">Anthropic Messages</option>
+              </select>
+            </label>
+            <label class="field">Base URL
+              <input name="base_url" type="url" maxlength="2048" placeholder="https://example.com/v1" spellcheck="false" autocapitalize="none" required>
+            </label>
+            <div class="field">
+              <label for="model-settings-model-select">模型列表</label>
+              <div class="model-list-picker">
+                <select id="model-settings-model-select" aria-label="选择模型" aria-describedby="model-list-status">
+                  <option value="__custom__">手动填写模型名</option>
+                </select>
+                <button id="fetch-model-list" class="button secondary" type="button">拉取模型列表</button>
+              </div>
+              <small id="model-list-status" role="status" hidden></small>
+            </div>
+            <label class="field">模型名
+              <input name="model" maxlength="240" spellcheck="false" autocapitalize="none" required>
+            </label>
+            <div class="model-reasoning-fields">
+              <label class="field">思考模式
+                <select name="thinking_mode">
+                  <option value="auto">自动</option>
+                  <option value="enabled">开启</option>
+                  <option value="disabled">关闭</option>
+                </select>
+              </label>
+              <label class="field">推理强度
+                <select name="reasoning_effort">
+                  <option value="auto">自动</option>
+                  <option value="none">无</option>
+                  <option value="low">低</option>
+                  <option value="medium">中</option>
+                  <option value="high">高</option>
+                  <option value="xhigh">很高</option>
+                  <option value="max">最高</option>
+                </select>
+              </label>
+            </div>
+            <div class="field">
+              <label for="model-settings-key">API Key</label>
+              <div class="model-key-field">
+                <input id="model-settings-key" name="api_key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none" aria-describedby="model-key-hint">
+                <button id="toggle-model-key" class="button secondary" type="button" aria-label="显示 API Key" aria-controls="model-settings-key" aria-pressed="false"><span class="model-key-eye" aria-hidden="true"></span></button>
+              </div>
+              <small id="model-key-hint">可留空，然后在高级设置中填写环境变量名。</small>
+            </div>
+            <label id="clear-model-key-field" class="check-field" hidden>
+              <input name="clear_api_key" type="checkbox">
+              <span>清除已保存的 API Key</span>
+            </label>
+            <details id="model-settings-advanced">
+              <summary>高级设置</summary>
+              <div class="model-advanced-fields">
+                <label class="field">API Key 环境变量名（可选）
+                  <input name="api_key_env" maxlength="128" pattern="[A-Za-z_][A-Za-z0-9_]*" spellcheck="false" autocapitalize="none">
+                </label>
+                <label class="field">请求超时（秒）
+                  <input name="timeout_seconds" type="number" min="0" max="3600" step="any" value="600" required>
+                </label>
+                <label class="field">结构化输出模式
+                  <select name="structured_output">
+                    <option value="auto">自动（优先 json_schema）</option>
+                    <option value="json_object">兼容加速模式（json_object，慢速思考网关推荐）</option>
+                  </select>
+                </label>
+                <label id="model-thinking-param-field" class="field">思考参数（OpenAI 兼容）
+                  <select name="thinking_param">
+                    <option value="auto">自动</option>
+                    <option value="thinking">thinking</option>
+                    <option value="enable_thinking">enable_thinking</option>
+                    <option value="none">不发送</option>
+                  </select>
+                </label>
+                <label class="check-field"><input name="streaming" type="checkbox"><span>使用流式响应</span></label>
+                <label class="check-field"><input name="set_default" type="checkbox"><span>同时设为规划与执行默认</span></label>
+              </div>
+            </details>
+            <button id="new-model-profile" class="button small secondary" type="button" hidden>新增配置</button>
+          </fieldset>
+        </div>
+      </div>
+      <p id="model-settings-status" class="notice model-settings-status" role="status" hidden></p>
+      <footer class="dialog-footer">
+        <button id="cancel-model-settings" class="button secondary" type="button">关闭</button>
+        <button id="test-model-settings" class="button secondary" type="button" disabled>测试连接</button>
+        <button id="save-model-settings" class="button primary" type="submit" disabled>保存配置</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="skills-dialog" aria-labelledby="skills-title">
+    <header class="dialog-header"><h2 id="skills-title">扩展 Skills</h2></header>
+    <div class="form-content">
+      <p id="skills-isolation" class="muted"></p>
+      <form id="skills-import">
+        <label class="field">本机目录或 ZIP 路径
+          <input id="skills-path" type="text" maxlength="4096" required spellcheck="false">
+        </label>
+        <button class="button secondary" type="submit">审查预览</button>
+        <button class="button primary" id="skills-install" type="button" disabled>安装并启用</button>
+        <label id="skills-stripped-option" hidden><input id="skills-accept-stripped" type="checkbox">确认仅安装审查保留的文档与工具</label>
+      </form>
+      <p id="skills-status" class="notice" role="status" hidden></p>
+      <div id="skills-preview"></div>
+      <ul id="skills-catalog" class="model-profile-list"></ul>
+      <details><summary>审查记录</summary><ul id="skills-reviews"></ul></details>
+    </div>
+    <form class="dialog-footer" method="dialog"><button class="button secondary">关闭</button></form>
+  </dialog>
+  <dialog id="knowledge-dialog" aria-labelledby="knowledge-title">
+    <header class="dialog-header">
+      <h2 id="knowledge-title">经验记忆</h2>
+      <form method="dialog">
+        <button class="close-button" aria-label="关闭经验记忆"><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+      </form>
+    </header>
+    <p id="knowledge-status" class="notice" role="status" hidden></p>
+    <div class="form-content">
+      <form id="knowledge-filter" class="knowledge-controls">
+        <label class="field">搜索经验卡<input id="knowledge-query" type="search" maxlength="256" autofocus></label>
+        <label class="field">作用域<select id="knowledge-scope">
+          <option value="">全部作用域</option><option value="project_operator">项目算子</option><option value="platform">平台</option>
+        </select></label>
+        <label class="field">启用状态<select id="knowledge-enabled">
+          <option value="">全部状态</option><option value="true">已启用</option><option value="false">已禁用</option>
+        </select></label>
+        <button class="button secondary" type="submit">筛选</button>
+      </form>
+      <details id="knowledge-map-section" class="knowledge-fold">
+        <summary>记忆地图</summary>
+        <pre id="knowledge-map" tabindex="0" aria-label="经验记忆地图"></pre>
+      </details>
+      <div class="knowledge-browser">
+        <section aria-labelledby="knowledge-cards-title">
+          <h3 id="knowledge-cards-title">经验卡</h3>
+          <p id="knowledge-empty" class="muted" hidden>没有符合条件的经验卡。</p>
+          <ul id="knowledge-cards" class="knowledge-cards"></ul>
+          <button id="knowledge-more" class="button secondary small" type="button" hidden>加载更多</button>
+        </section>
+        <section id="knowledge-card" aria-label="经验卡详情">
+          <p id="knowledge-select-card" class="muted">选择一张经验卡查看详情。</p>
+          <div id="knowledge-card-detail" hidden>
+            <h3 id="knowledge-card-title" tabindex="-1"></h3>
+            <p id="knowledge-card-summary"></p>
+            <p id="knowledge-card-meta" class="muted"></p>
+            <div class="knowledge-actions">
+              <button id="knowledge-edit" class="button secondary small" type="button" aria-controls="knowledge-edit-form" aria-expanded="false">编辑卡片</button>
+              <button id="knowledge-toggle" class="button secondary small" type="button"></button>
+            </div>
+            <pre id="knowledge-card-body" tabindex="0" aria-label="经验卡正文"></pre>
+            <form id="knowledge-edit-form" hidden>
+              <label class="field">标题<input id="knowledge-edit-title" maxlength="320" required></label>
+              <label class="field">摘要<input id="knowledge-edit-summary" maxlength="600" required></label>
+              <label class="field">Markdown 正文<textarea id="knowledge-edit-body" rows="8" maxlength="49152" required spellcheck="false"></textarea></label>
+              <button class="button primary small" type="submit">保存新修订</button>
+            </form>
+            <div id="knowledge-card-records"></div>
+          </div>
+        </section>
+      </div>
+      <details id="knowledge-operations" class="knowledge-fold">
+        <summary>整理与知识包</summary>
+        <div class="knowledge-maintenance">
+          <section aria-labelledby="knowledge-dream-title">
+            <h3 id="knowledge-dream-title">Dreaming</h3>
+            <form id="knowledge-dream-form" class="knowledge-controls">
+              <label class="field">工单编号（可选）<input id="knowledge-dream-ticket" maxlength="18" pattern="[TJ]-[0-9a-f]{16}" spellcheck="false"></label>
+              <button id="knowledge-dream" class="button secondary small" type="submit">整理记忆</button>
+              <button id="knowledge-refresh-jobs" class="button secondary small" type="button">刷新记录</button>
+            </form>
+            <p id="knowledge-dream-disabled" class="muted" hidden>Dreaming 整理已关闭。</p>
+            <ul id="knowledge-jobs" class="knowledge-records"></ul>
+            <details class="knowledge-fold"><summary>变更日志</summary><pre id="knowledge-log" tabindex="0" aria-label="经验记忆变更日志"></pre></details>
+          </section>
+          <section aria-labelledby="knowledge-package-title">
+            <h3 id="knowledge-package-title">OKF v0.2 知识包</h3>
+            <button id="knowledge-export" class="button secondary small" type="button">导出已启用卡片</button>
+            <form id="knowledge-import" class="knowledge-controls">
+              <label class="field">导入 ZIP<input id="knowledge-import-file" type="file" accept=".zip,application/zip" required></label>
+              <button class="button secondary small" type="submit">导入</button>
+            </form>
+          </section>
+          <section aria-labelledby="knowledge-operator-packs-title">
+            <h3 id="knowledge-operator-packs-title">算子资料包（Operator Packs）</h3>
+            <div class="knowledge-controls">
+              <button id="knowledge-refresh-packs" class="button secondary small" type="button">刷新资料包</button>
+            </div>
+            <p id="knowledge-packs-status" class="muted" role="status"></p>
+            <ul id="knowledge-operator-packs" class="knowledge-records"></ul>
+          </section>
+        </div>
+      </details>
+    </div>
+  </dialog>
+  <dialog id="research-instruction-dialog" aria-labelledby="research-instruction-title">
+    <form method="dialog">
+      <header class="dialog-header"><h2 id="research-instruction-title" class="heading-label"><svg class="icon" aria-hidden="true"><use href="#ico-coding"/></svg>研究指令</h2></header>
+      <div class="form-content">
+        <label class="field">指令内容
+          <textarea id="research-instruction" rows="3" maxlength="800" required autofocus></textarea>
+        </label>
+      </div>
+      <footer class="dialog-footer">
+        <button class="button secondary" value="cancel" formnovalidate>取消</button>
+        <button class="button primary" value="save">保存研究指令</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="desktop-stop-dialog" aria-labelledby="desktop-stop-title" aria-describedby="desktop-stop-summary">
+    <form method="dialog">
+      <header class="dialog-header">
+        <h2 id="desktop-stop-title" class="heading-label"><svg class="icon" aria-hidden="true"><use href="#ico-warning"/></svg>停止所有任务并退出</h2>
+      </header>
+      <div class="form-content">
+        <p id="desktop-stop-summary"></p>
+        <ul id="desktop-stop-tasks" class="fact-list" hidden></ul>
+        <p id="desktop-stop-error" class="form-message" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer">
+        <button class="button secondary" value="cancel" autofocus>返回工作台</button>
+        <button id="desktop-stop-confirm" class="button primary" type="button">停止任务并退出</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="engine-diagnostics-dialog" aria-labelledby="engine-diagnostics-title">
+    <form method="dialog">
+      <header class="dialog-header">
+        <h2 id="engine-diagnostics-title" class="heading-label"><svg class="icon" aria-hidden="true"><use href="#ico-cpu"/></svg>本地引擎诊断</h2>
+        <button class="close-button" aria-label="关闭诊断" value="close"><svg class="icon" aria-hidden="true"><use href="#ico-close"/></svg></button>
+      </header>
+      <div class="form-content engine-diagnostics-content">
+        <p id="engine-diagnostics-status" class="connection" role="status">正在读取诊断…</p>
+        <dl id="engine-diagnostics-details" class="engine-diagnostics-details"></dl>
+        <section class="engine-diagnostics-section" aria-labelledby="engine-diagnostics-tasks-title">
+          <h3 id="engine-diagnostics-tasks-title">活跃研究任务</h3>
+          <p id="engine-diagnostics-task-count">待查询</p>
+          <ul id="engine-diagnostics-tasks" class="fact-list" hidden></ul>
+        </section>
+        <section class="engine-diagnostics-section" aria-labelledby="engine-diagnostics-log-title">
+          <div class="engine-diagnostics-log-header">
+            <h3 id="engine-diagnostics-log-title">最近日志</h3>
+            <div class="task-actions">
+              <button id="engine-diagnostics-copy" class="button secondary small" type="button" disabled>复制日志</button>
+              <button id="engine-diagnostics-open-log" class="button secondary small" type="button" disabled>在资源管理器中显示日志</button>
+            </div>
+          </div>
+          <pre id="engine-diagnostics-log" tabindex="0" aria-labelledby="engine-diagnostics-log-title">待查询</pre>
+        </section>
+        <p id="engine-diagnostics-last-error" class="form-message" hidden></p>
+        <p id="engine-diagnostics-feedback" role="status" hidden></p>
+        <section id="engine-restart-confirmation" class="engine-restart-confirmation" aria-label="确认强制重启" hidden>
+          <p id="engine-restart-warning" role="alert"></p>
+          <div class="task-actions">
+            <button id="engine-restart-cancel" class="button secondary" type="button">取消重启</button>
+            <button id="engine-restart-force" class="button primary" type="button">停止任务并重启</button>
+          </div>
+        </section>
+      </div>
+      <footer class="dialog-footer">
+        <button id="engine-diagnostics-refresh" class="button secondary" type="button" autofocus>刷新</button>
+        <button id="engine-diagnostics-open-data" class="button secondary" type="button" disabled>打开数据目录</button>
+        <button id="engine-diagnostics-restart" class="button primary" type="button">重启引擎</button>
+      </footer>
+    </form>
+  </dialog>
+  <div id="eve-context-menu" class="eve-context-menu" role="menu" aria-label="工作台快捷操作" popover="manual" hidden></div>
+</body>
+</html>

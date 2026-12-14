@@ -1,0 +1,17 @@
+# Default code owner for AscendFIRst.
+# When new collaborators join the repository, add their GitHub handles
+# (e.g. `@teammate`) to the paths they own below.
+
+* @MiseinDeng
+
+# CI, release & sync workflows
+/.github/ @MiseinDeng
+
+# Core Harness subsystems (read context, skills, experience memory)
+/core/ @MiseinDeng
+/engines/ @MiseinDeng
+/providers/ @MiseinDeng
+
+# Workbench UI & Windows desktop shell
+/web/ @MiseinDeng
+/desktop/ @MiseinDeng

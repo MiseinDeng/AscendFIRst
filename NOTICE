@@ -1,0 +1,9 @@
+# AscendFIRst Web
+
+Copyright (c) 2026 AscendFIRst contributors
+
+AscendFIRst 自研代码按 MIT 许可分发，全文见 `LICENSE`。本声明适用于源码包、Python wheel 和 Windows、macOS、Linux 解压包。
+
+预构建的 Web 界面含 MIT、BSD-2-Clause 和 BSD-3-Clause 组件。Temml 的间接来源包括 KaTeX、Perseus 和早期 React 辅助函数。`ascendfirst/context.py` 内的二分查找与 openJiuwen 的一段代码相同，相关部分保留 Apache-2.0 说明。具体范围、版权和许可全文见 `UPSTREAM.md` 与 `frontend/THIRD-PARTY-NOTICES.txt`。再分发时请一并保留适用的声明。
+
+历史研究使用过的 SDK 源码、文档库、参考工程和赛事原件均不随本版本分发。

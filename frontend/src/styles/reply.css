@@ -1,0 +1,67 @@
+/* Chat typography stays independent of the empty state and work panel. */
+.web-reply { line-height: var(--reading-leading); }
+.web-plain { white-space: pre-wrap; }
+.web-prose :is(h1, h2, h3, h4, h5, h6, p, ul, ol, blockquote, hr) { margin: 0; }
+.web-prose :is(h1, h2, h3, h4, h5, h6) { font-size: 1em; line-height: 1.48; font-weight: 650; }
+.web-prose h1 { font-size: 1.32em; }
+.web-prose h2 { font-size: 1.18em; }
+.web-prose h3 { font-size: 1.07em; }
+.web-prose :is(ul, ol) { padding-inline-start: 1.58em; }
+.web-prose li { padding-inline-start: .2em; }
+.web-prose ul li::marker { color: var(--muted); }
+.web-prose li + li { margin-top: .24em; }
+.web-prose blockquote { padding-inline-start: 1em; border-inline-start: .2em solid var(--line); color: color-mix(in srgb, var(--ink) 72%, var(--muted)); }
+.web-prose hr { border: 0; border-top: 1px solid var(--line); }
+.web-prose a { color: inherit; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: .22em; }
+.web-prose a:hover { color: var(--error); text-decoration-color: currentColor; }
+.web-reply .web-prose > * + *, .web-prose blockquote > * + * { margin-top: .86em; }
+.web-reply .web-prose > * + :is(h1, h2, h3, h4, h5, h6) { margin-top: 1.42em; }
+.web-reply .web-prose > :is(h1, h2, h3, h4, h5, h6) + * { margin-top: .5em; }
+.web-prose li :is(ul, ol, p + p, .web-code, .web-table) { margin-top: .36em; }
+.web-prose code, .web-prose pre { font-family: "Cascadia Mono", Consolas, monospace; }
+.web-prose :not(pre) > code {
+  font-size: .91em; background: var(--wash); padding: .11em .33em;
+  border-radius: .35em; white-space: break-spaces; box-decoration-break: clone;
+}
+.web-code { border-radius: .9rem; background: var(--subtle); border: 1px solid var(--line); }
+.web-code-title {
+  display: flex; align-items: center; justify-content: space-between; gap: .65rem;
+  color: var(--muted); font-size: .82rem; padding: .36rem .62rem .26rem 1rem;
+}
+.web-code pre {
+  margin: 0; max-height: min(60vh, 40rem); white-space: pre; overflow-wrap: normal;
+  padding: .3rem 1rem .98rem; font-size: .91rem; line-height: 1.65; tab-size: 4;
+}
+.web-code code { font-size: inherit; }
+.web-code :is(.hljs-comment, .hljs-quote) { color: var(--muted); font-style: italic; }
+.web-code :is(.hljs-keyword, .hljs-meta, .hljs-type, .hljs-literal, .hljs-deletion) { color: var(--error); }
+.web-code :is(.hljs-title, .hljs-attr, .hljs-built_in) { font-weight: 600; }
+.web-code :is(.hljs-string, .hljs-addition) { color: color-mix(in srgb, var(--ink) 75%, var(--brand-red)); }
+.web-code .hljs-deletion { background: var(--brand-wash); }
+[data-theme="dark"] .web-code :is(.hljs-keyword, .hljs-meta, .hljs-type, .hljs-literal, .hljs-deletion) {
+  color: color-mix(in srgb, var(--brand-red) 56%, white);
+}
+.web-reply-copy { position: relative; flex: none; }
+.web-reply-copy [role="status"]:empty { display: none; }
+.web-copy { display: flex; margin: .25rem 0 calc(-1 * min(1.25rem, var(--web-gap))) -.3rem; }
+.web-copy-source { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); top: 0; right: 0; }
+.web-table, .web-code pre, .web-equation, .web-inline-math { max-width: 100%; overflow: auto; scrollbar-width: thin; }
+.web-prose :is(.web-table, pre):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.web-table table { width: 100%; border-collapse: collapse; text-align: start; font-size: .93em; line-height: 1.55; }
+.web-table :is(th, td) {
+  border-bottom: 1px solid var(--line); padding: .62em .8em; text-align: start;
+  min-width: 5em; vertical-align: top; font-variant-numeric: tabular-nums;
+}
+.web-table th { background: var(--subtle); font-weight: 600; }
+.web-table :is(th, td):first-child { min-width: 7.4em; }
+.web-table .web-cell-center { text-align: center; }
+.web-table .web-cell-right { text-align: end; }
+.web-prose math { font-family: "Cambria Math", "STIX Two Math", math; font-size: 1.07em; }
+.web-equation { display: block; padding: .45em 0; }
+.web-equation math { display: block math; width: max-content; margin: auto; }
+.web-inline-math { display: inline-block; vertical-align: middle; }
+@media (max-width: 620px) {
+  .web-table :is(th, td) { padding: .55em .6em; }
+  .web-code pre { padding-inline: .8rem; font-size: .85rem; }
+  .web-code-title { padding-inline: .8rem .5rem; }
+}

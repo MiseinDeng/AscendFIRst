@@ -1,0 +1,30 @@
+.management { display: grid; gap: 14px; padding-top: 12px; overflow-wrap: anywhere; }
+.management h3, .management h4, .management p, .management dl { margin: 0; }
+.management h3 { font-size: 15px; font-weight: 650; }
+.management h4 { font-size: 14px; font-weight: 650; }
+.management small, .management-muted { color: var(--muted); }
+.management ul { margin-block: 6px; padding-inline-start: 20px; }
+.management .management-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.management-card, .management-details { padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; }
+.management-card { display: grid; gap: 7px; min-width: 0; }
+.management-details > summary { cursor: pointer; font-size: 13px; font-weight: 650; }
+.management-details[open] > summary { margin-bottom: 8px; }
+.management fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.management-stack, .management-fields { display: grid; gap: 10px; }
+.management-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); }
+.management-fields label, .management-stack > label { display: grid; gap: 3px; font-size: 13px; min-width: 0; }
+.management .management-check { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.management input:not([type="checkbox"]), .management select, .management textarea {
+  width: 100%; min-width: 0; min-height: 34px; border: 1px solid var(--line); border-radius: 7px;
+  color: var(--ink); background: var(--surface); padding: 4px 8px; font: inherit; font-size: 13px;
+}
+.management input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.management textarea { resize: vertical; }
+.management-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.management .send { display: inline-flex; align-items: center; justify-content: center; }
+.management pre { margin: 0; padding: 9px; max-height: 240px; overflow: auto; white-space: pre-wrap; background: var(--wash); border-radius: 7px; font-size: 12px; }
+.management-facts { display: grid; grid-template-columns: minmax(65px, max-content) minmax(0, 1fr); gap: 1px 9px; font-size: 13px; }
+.management-facts dt { color: var(--muted); }
+.management-facts dd { margin: 0; }
+.management-meta { display: flex; flex-wrap: wrap; gap: 2px 9px; color: var(--muted); font-size: 13px; }
+.management-meta strong { color: var(--ink); }

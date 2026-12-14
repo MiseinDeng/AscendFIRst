@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ascendfirst"
+dynamic = ["version"]
+description = "AscendFIRst local Web workspace for operator development"
+readme = "INSTALL.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE", "UPSTREAM.md", "frontend/THIRD-PARTY-NOTICES.txt"]
+
+[project.scripts]
+ascendfirst = "ascendfirst.cli:installed_main"
+
+[tool.hatch.version]
+path = "ascendfirst/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+include = ["/ascendfirst/*.py"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"web/index.html" = "ascendfirst/web/index.html"
+"web/app.js" = "ascendfirst/web/app.js"
+"web/style.css" = "ascendfirst/web/style.css"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/ascendfirst/*.py", "/INSTALL.md", "/pyproject.toml",
+  "/web/index.html", "/web/app.js", "/web/style.css",
+  "/LICENSE", "/NOTICE", "/UPSTREAM.md", "/frontend/THIRD-PARTY-NOTICES.txt",
+]

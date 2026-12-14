@@ -1,0 +1,66 @@
+name: Sync to GitCode
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-gitcode
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check GitCode sync configuration
+        id: check
+        env:
+          GITCODE_SSH_PRIVATE_KEY: ${{ secrets.GITCODE_SSH_PRIVATE_KEY }}
+          GITCODE_REPO_URL: ${{ vars.GITCODE_REPO_URL || secrets.GITCODE_REPO_URL }}
+        run: |
+          if [ -z "$GITCODE_SSH_PRIVATE_KEY" ] || [ -z "$GITCODE_REPO_URL" ]; then
+            echo "GitCode sync is not configured (missing GITCODE_SSH_PRIVATE_KEY or GITCODE_REPO_URL); skipping."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout full history and tags
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Push main and tags to GitCode
+        if: steps.check.outputs.configured == 'true'
+        env:
+          GITCODE_SSH_PRIVATE_KEY: ${{ secrets.GITCODE_SSH_PRIVATE_KEY }}
+          GITCODE_REPO_URL: ${{ vars.GITCODE_REPO_URL || secrets.GITCODE_REPO_URL }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$GITCODE_SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/id_gitcode_sync"
+          chmod 600 "$HOME/.ssh/id_gitcode_sync"
+
+          cat > "$HOME/.ssh/known_hosts" <<'EOF'
+          gitcode.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDKab7YeXOFdPfVqCOrBaksjT3YTSk/E5FgRGEFBdA1M89ZkGt7syJnFlcdnV6L9j2vCAcHroVdY34oxWFp2AxBBxmxg1oz7JaeKLahqqr67wljfH9ky34eKWrgqnDzgSl/PMZ8vNPDTo1ZfHOwa3pAwdpZVfWUxoB8D8UmGrW49fZKiIv+JM1AbBunE4skkOb+5QZyZs12fnQ8EXTsCgBe1RseKplp7ZVMAn2p5nPcK5NpZ1vU+cu5/H5vl4XNlhCnd8QnyXDrAvhlG3Mo/959K5XDUI7m2pR3fs9Z5BF8ZNRj7uoQyzOuUThbLnIqvhlArPvhyRj+W8sjp+ZlEyxr
+          EOF
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/id_gitcode_sync -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+
+          git remote remove gitcode 2>/dev/null || true
+          git remote add gitcode "$GITCODE_REPO_URL"
+
+          git fetch origin "+refs/heads/main:refs/remotes/origin/main" --tags
+          git push gitcode "refs/remotes/origin/main:refs/heads/main"
+          git push gitcode --tags

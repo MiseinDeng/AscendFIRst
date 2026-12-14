@@ -1,0 +1,38 @@
+{
+  "name": "Ascend C 直调 FusedSiLUAdd",
+  "root": ".",
+  "writable": ["kernel.asc"],
+  "trusted_execution": ["CMakeLists.txt", "launch.asc", "measure.py", "device.py", "reference.py"],
+  "input_set": {"small": {"shape": [4104], "dtype": "float32"}, "large": {"shape": [262152], "dtype": "float32"}},
+  "measurement_protocol": "fused-silu-add/native-v2",
+  "environment_bindings": {
+    "AF_CANN_SET_ENV": "set_env",
+    "AF_CANN_VERSION": "cann_version",
+    "AF_NPU_ARCH": "npu_arch",
+    "AF_NPU_SOC": "soc"
+  },
+  "stages": {
+    "native": {
+      "command": ["{python}", "-B", "{source_dir}/measure.py", "{result_path}"],
+      "verify": true,
+      "timeout": 360,
+      "artifacts": ["native-evidence.json"]
+    }
+  },
+  "metrics": [
+    {"name": "e2e_us", "unit": "us", "direction": "min"},
+    {"name": "device_kernel_us", "unit": "us", "direction": "min"},
+    {"name": "small_e2e_us", "unit": "us", "direction": "min"},
+    {"name": "large_e2e_us", "unit": "us", "direction": "min"},
+    {"name": "small_device_kernel_us", "unit": "us", "direction": "min"},
+    {"name": "large_device_kernel_us", "unit": "us", "direction": "min"}
+  ],
+  "target": {
+    "type": "local",
+    "env": {
+      "AF_NPU_DEVICE": "0",
+      "AF_FUSED_CACHE_BYTES": "0"
+    }
+  },
+  "acceptance": {"require_verify": true, "require_comparison_context": true, "primary_metric": "e2e_us", "paired_pairs": 2}
+}

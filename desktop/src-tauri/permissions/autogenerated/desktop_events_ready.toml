@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-events-ready"
+description = "Enables the desktop_events_ready command without any pre-configured scope."
+commands.allow = ["desktop_events_ready"]
+
+[[permission]]
+identifier = "deny-desktop-events-ready"
+description = "Denies the desktop_events_ready command without any pre-configured scope."
+commands.deny = ["desktop_events_ready"]

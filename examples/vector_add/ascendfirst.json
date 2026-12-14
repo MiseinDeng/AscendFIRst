@@ -1,0 +1,15 @@
+{
+  "name": "CPU vector addition",
+  "root": ".",
+  "writable": ["vector_add.py"],
+  "stages": {
+    "measure": {
+      "command": ["{python}", "{source_dir}/measure.py", "{result_path}"],
+      "verify": true,
+      "timeout": 10
+    }
+  },
+  "metrics": [{"name": "elapsed_ns", "unit": "ns", "direction": "min"}],
+  "target": "local",
+  "acceptance": {"require_verify": true, "primary_metric": "elapsed_ns"}
+}

@@ -1,0 +1,24 @@
+#app:has(.workspace-wallpaper) { isolation: isolate; }
+
+.workspace-wallpaper {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: .23;
+  pointer-events: none;
+  user-select: none;
+}
+
+:root[data-theme="dark"] .workspace-wallpaper { opacity: .25; }
+
+.wallpaper-settings { display: grid; gap: 5px; margin: 16px 0; }
+.wallpaper-settings p { margin: 0; }
+.wallpaper-settings input[hidden] { display: none; }
+.wallpaper-settings .wallpaper-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+@media (forced-colors: active), (prefers-contrast: more) {
+  .workspace-wallpaper { display: none; }
+}
