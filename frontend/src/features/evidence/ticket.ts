@@ -51,6 +51,7 @@ export interface AssessmentCriterion {
   actual?: number;
   baseline?: number;
   baseline_basis?: 'initial_source' | 'first_qualified_repair';
+  baseline_run_id?: string;
   metric_unit?: string;
   paired_improvements?: number[];
   mixed_directions?: boolean;
@@ -65,6 +66,7 @@ export interface Assessment {
   evidence_run_id: string | null;
   initial_run_id?: string;
   performance_baseline?: { basis: 'initial_source' | 'first_qualified_repair'; run_id: string; initial_run_id?: string };
+  needs_baseline_pair?: boolean;
   measured_protocol?: string | Record<string, unknown>;
   sampling_note?: string;
   criteria: AssessmentCriterion[];
@@ -77,13 +79,20 @@ const assessmentReasons: Record<string, string> = {
   'Metric not declared in the project contract': '工程契约未声明该指标。',
   'No verified champion': '暂无已通过独立校验的冠军。',
   'Metric not measured for this source': '这版源码没有该指标的测量结果。',
-  'No comparable measurement against the original baseline': '缺少与起始基线可比的测量。',
+  'No comparable measurement against the original baseline': '缺少与原始基线可比的测量。',
+  'No comparable measurement against the performance baseline': '缺少与验收基线可比的测量。',
+  'The initial source failed verification; the first verified repair is a different source': '初始源码未通过校验，首个合格修复版的源码已发生变化。',
   'Missing or undefined relative measurement': '相对改善幅度缺数据或无法计算。',
 };
 export const assessmentReason = (reason: string) => assessmentReasons[reason] ?? reason;
 const numberFormat = new Intl.NumberFormat('zh-CN', { maximumSignificantDigits: 9 });
 export function measurement(value: number, unit?: string) {
   return numberFormat.format(value) + (unit === '%' ? '%' : unit ? ` ${unit}` : '');
+}
+export function recordedUnit(run: TicketRun | undefined, name: string, defaults?: Record<string, string>) {
+  const unit = run?.metric_units?.[name];
+  // Explicitly unknown historical units must not inherit today's contract.
+  return unit === undefined ? defaults?.[name] : unit === null ? '（单位未记录）' : unit;
 }
 export function criterionText(criterion: Partial<AssessmentCriterion>) {
   if (criterion.op === 'verified') return verificationCriterionLabel;
@@ -130,27 +139,98 @@ export interface RunDiagnostic {
   };
 }
 
+export interface RunComparison {
+  metric?: string;
+  reference?: 'baseline' | 'champion';
+  valid_pairs?: number;
+  median_improvement_percent?: number | null;
+  confidence_interval_95?: [number | null, number | null];
+  sign_p_value?: number | null;
+  paired_improvements?: number[];
+  mixed_directions?: boolean;
+  comparison_context_issues?: string[];
+}
+
 export interface TicketRun {
   id: string;
+  version_id?: string;
   attempt_no: number;
   parent_run_id?: string | null;
   ref_run_id?: string | null;
   source_hash: string;
   eval_key: string;
+  created_at?: string;
   status: string;
   verified: boolean;
   source_available?: boolean;
   probe?: { through_stage: string; temporary_files: string[] };
   units: number;
   metrics?: Record<string, number>;
+  metric_units?: Record<string, string | null>;
   stages?: { name: string; exit_code?: number; timed_out?: boolean; cancelled?: boolean }[];
-  paired?: Record<string, unknown>;
+  paired?: RunComparison;
+  promoted?: boolean;
+  measurement_issues?: string[];
+  promotion_issues?: string[];
+  comparison_context_digest?: string;
   artifacts?: StageArtifact[];
   diagnostic?: RunDiagnostic;
 }
 
+export interface TicketWorkItem {
+  id: string;
+  role: 'planner' | 'coder';
+  kind?: 'initial' | 'review' | 'delegation' | 'question' | null;
+  status: 'queued' | 'running' | 'finished' | 'suspended' | 'cancelled' | 'blocked' | 'failed' | 'waiting';
+  brief: string;
+  summary: string;
+  // Transient public tool status, separate from the assigned task and result.
+  activity?: { text: string; since?: string } | null;
+  created_at: string;
+  updated_at: string;
+  read_only: boolean;
+}
+
+export interface TicketWorkCounts {
+  running: number;
+  queued: number;
+  waiting: number;
+  planning?: number;
+  implementing?: number;
+  total: number;
+}
+
+export type TicketWaitReason =
+  'model_unavailable' | 'waiting_storage' | 'no_new_evidence' | 'environment_unavailable' | 'work_approval' | 'work_command' | 'work_dependency';
+
+/** One observation in the order recorded by the evaluation service. */
+export interface MetricPoint {
+  run_id: string;
+  ordinal: number;
+  value: number;
+  break_before?: boolean;
+  pairs?: number;
+}
+
+export interface MetricTrack {
+  view: 'value' | 'speedup';
+  metrics: string[];
+  reduce?: 'sum' | 'mean' | 'max';
+  label: string;
+  unit: string;
+  direction: 'min' | 'max';
+  baseline_run_id?: string;
+  baseline_basis?: 'initial_source' | 'first_qualified_repair';
+  points: MetricPoint[];
+  excluded: number;
+}
+
 export interface TicketDetail {
   id: string;
+  title?: string;
+  metric_track?: MetricTrack | null;
+  environment?: { name: string; type: string; method_version?: number; connection: string;
+    observed_at?: string | null; occupancy?: string; target_id: string; active: boolean } | null;
   project_id: string;
   goal: string;
   version: number;
@@ -163,6 +243,8 @@ export interface TicketDetail {
   champion_run_id?: string | null;
   baseline_status: string;
   current_phase: string;
+  work_items?: TicketWorkItem[];
+  work_counts?: TicketWorkCounts;
   blocked_reason?: string | null;
   stop_reason?: string | null;
   budget: TicketBudget & { deadline_at?: number };
@@ -170,7 +252,7 @@ export interface TicketDetail {
   comparison_budget?: { pairs: number; evals: number; physical_runs: number;
     shortfall: Partial<Pick<TicketBudget, 'max_evals' | 'max_physical_runs'>> } | null;
   retry_at?: string | null;
-  wait_reason?: 'model_unavailable' | 'waiting_storage' | 'no_new_evidence' | 'environment_unavailable' | null;
+  wait_reason?: TicketWaitReason | null;
   timing?: {
     approved_at?: string | null;
     deadline_at?: string | null;
@@ -188,7 +270,8 @@ export interface TicketDetail {
     progress?: { phase?: string; outcome?: string; model_calls?: number; repairs?: number; resume_draft?: boolean;
       handoff?: { note?: string } } }[];
   inputs?: { seq: number; kind: string; action_id: string; body: unknown }[];
-  spec?: { contract?: { target?: unknown; acceptance?: { paired_pairs?: number }; metrics?: { name: string; unit?: string }[] } };
+  spec?: { work_protocol?: number; contract?: { target?: unknown; acceptance?: { paired_pairs?: number; primary_metric?: string };
+    metrics?: { name: string; label?: string; unit?: string; direction?: string }[] } };
 }
 
 export function webResumeLabel(ticket?: TicketDetail) {
@@ -205,7 +288,7 @@ export function webResumeLabel(ticket?: TicketDetail) {
 export const budgetLabels = {
   max_cycles: '研究周期', max_evals: '逻辑评测', max_physical_runs: '物理运行',
   max_repairs_per_cycle: '单周期修复', max_model_calls_per_cycle: '单周期模型调用',
-  max_seconds: '研发时长上限', max_model_calls: '规划和编码总调用',
+  max_seconds: '研发时长上限', max_model_calls: '规划器和编排器总调用',
 } as const;
 
 export const continuousResearchLabel = '持续优化，直到叫停';
@@ -254,9 +337,10 @@ const labels: Record<string, string> = {
   stages_passed: '阶段通过', unverified: '未获独立验证', cancelled: '已取消', timed_out: '已超时',
   protected_changed: '受保护文件已变化', snapshot_changed: '快照已变化', cleanup_unknown: '清理状态未知',
   environment_unavailable: '执行环境不可用', measurement_incomplete: '测量证据不足',
-  baseline: '建立基线', planning: '制定计划', coder: '实施与评测', delivery: '冻结交付',
+  baseline: '建立基线', planning: '规划器制定计划', coder: '编排器实施与评测', work: '处理委托', delivery: '冻结交付',
+  comparison: '复测对照', recovering: '恢复本轮',
   sliced: '本轮调用已用完，保留咨询进度', succeeded: '已答复', interrupted: '已中断',
-  budget_reserved: '留出最后一次调用给编码，未取得建议', output_limit: '输出达到上限，未取得建议',
+  budget_reserved: '留出最后一次调用给编排器，未取得建议', output_limit: '输出达到上限，未取得建议',
   context_limit: '上下文容量不足，未取得建议', no_progress: '重复读取相同结果，未取得建议',
   steer: '追加目标', replan: '重新规划', budget_extension: '追加预算',
   pause_ticket: '暂停工单', resume_ticket: '恢复工单', restart_ticket: '重启工单', stop_ticket: '停止工单',

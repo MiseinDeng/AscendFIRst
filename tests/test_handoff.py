@@ -16,6 +16,8 @@ def call(name, **arguments):
 
 
 class HandoffTests(WorkspaceCase):
+    work_protocol = 1  # Replay the original serial handoff protocol.
+
     def setUp(self):
         super().setUp()
         self.example = Path(__file__).resolve().parents[1] / "examples" / "vector_add"
@@ -193,7 +195,7 @@ class HandoffTests(WorkspaceCase):
         ticket_id = created["id"]
         self.settled(ticket_id)
         self.chat(" lower it to 5 percent.\n", project=self.project,
-                  proposal=call("steer_ticket", ticket_id=ticket_id, changes=target(5)))
+                  proposal=call("steer_ticket", ticket_id=ticket_id, changes=target(5), approval_reason="Adjust target."))
         preview = self.approval()
         route = "/api/tickets/" + ticket_id + "/steer"
         self.request("POST", route, {"message": "Use 7 percent instead.", "changes": target(7)})
@@ -342,7 +344,7 @@ class HandoffTests(WorkspaceCase):
         created = self.request("POST", "/api/tickets", {"project_id": self.project, "goal": "Check correctness."})
         before = self.settled(created["id"])
         self.chat("Change the time target to ten percent.", project=self.project,
-                  proposal=call("steer_ticket", ticket_id=created["id"], changes={"criteria": {
+                  proposal=call("steer_ticket", ticket_id=created["id"], approval_reason="Accept the new target.", changes={"criteria": {
                       "speed": {"metric": "elapsed_ns", "op": "improve_percent", "value": 10}}}))
         pending = self.approval()
         self.assertEqual(pending["arguments"]["changes"]["criteria"]["speed"]["value"], 10)

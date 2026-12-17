@@ -2,10 +2,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ascendfirst.actions import ExecutionGrant
-from ascendfirst.eval import EvaluationBlocked, Evaluator, ProjectContract, VERIFIED, run_snapshot
+from ascendfirst.eval import EvaluationBlocked, Evaluator, Probe, ProjectContract, VERIFIED, run_snapshot
+from ascendfirst.evidence import ticket_run_view
 from ascendfirst.store import Store
 
 
@@ -67,6 +69,109 @@ class ComparisonContextTests(unittest.TestCase):
 
     def edit(self, draft, value):
         (draft / "kernel.txt").write_text(str(value), encoding="utf-8")
+
+    def read(self, ticket, run=None, **kwargs):
+        runtime = SimpleNamespace(store=self.store, evaluator=self.evaluator, _redact=str)
+        return ticket_run_view(runtime, ticket, run, **kwargs)
+
+    def test_measurement_and_conditions_are_frozen_and_artifacts_stay_lazy(self):
+        self.data["metrics"][0]["unit"] = "us"
+        self.data.update(input_set=[{"n": 1024}], repeat_spec={"warmups": 2, "repeats": 5})
+        observed = observation(cases="n1024")
+        observed["comparison_context"]["environment"]["password"] = "not-for-previews"
+        ticket = self.ticket([observed])
+        self.evaluator.prepare(ticket)
+        run_id = self.store.ticket(ticket)["baseline_run_id"]
+        run = self.store.run(run_id)
+        saved = self.store.state_dir / "tickets" / ticket / "runs" / run_id / "manifest.json"
+        header = run["manifest"]["measurement"]
+        self.assertEqual(header, json.loads(saved.read_text(encoding="utf-8"))["measurement"])
+        self.assertEqual(header["schema_version"], 1)
+        self.data["metrics"][0]["unit"] = "ms"
+        self.data["input_set"] = [{"n": 512}]
+        ProjectContract.from_dict(self.data, self.project).save()
+        with patch.object(self.store, "read_object", side_effect=AssertionError("loaded file bytes")):
+            index = self.read(ticket)["runs"][0]
+            detail = self.read(ticket, run_id)
+        self.assertEqual(index["metric_units"], {"latency": "us"})
+        self.assertEqual(index["metrics"], {"latency": 100})
+        self.assertEqual(detail["kind"], "formal")
+        self.assertEqual(detail["primary_metric"], "latency")
+        self.assertEqual(detail["directions"], {"latency": "min"})
+        self.assertEqual(detail["metric_units"], index["metric_units"])
+        declared = detail["conditions"]["declared"]
+        self.assertEqual(declared["input_set"], [{"n": 1024}])
+        self.assertEqual(declared["repeat_spec"], self.data["repeat_spec"])
+        self.assertEqual(detail["conditions"]["reported"]["inputs"], "n1024")
+        self.assertNotIn("not-for-previews", str(detail["conditions"]))
+        self.assertNotIn("AF_TEST_PLAN", str(detail["conditions"]))
+        raw = self.read(ticket, run_id, artifact="1/verify/files/result.json")
+        self.assertEqual(json.loads(raw["content"])["metrics"], index["metrics"])
+
+        # Legacy runs can inherit the matching grant, never the live project or an unrelated grant.
+        self.store.write("UPDATE runs SET manifest=json_remove(manifest,'$.measurement') WHERE id=?", (run_id,))
+        self.assertEqual(self.read(ticket)["runs"][0]["metric_units"], index["metric_units"])
+        self.store.write("UPDATE runs SET manifest=json_remove(manifest,'$.contract_digest') WHERE id=?", (run_id,))
+        self.assertEqual(self.read(ticket)["runs"][0]["metric_units"], {"latency": None})
+        legacy = self.read(ticket, run_id)
+        self.assertNotIn("input_set", legacy["conditions"]["declared"])
+        self.assertEqual(legacy["metric_units"], {"latency": None})
+
+    def test_interrupted_diagnostic_keeps_its_kind_and_cannot_promote(self):
+        ticket = self.ticket([observation()])
+        self.evaluator.prepare(ticket)
+        champion = self.store.ticket(ticket)["champion_run_id"]
+        with patch("ascendfirst.eval.run_snapshot", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.evaluator.evaluate(ticket, probe=Probe("verify", {}))
+        index = self.read(ticket, kind="probe")["runs"]
+        self.assertEqual(len(index), 1)
+        self.assertEqual(index[0]["status"], "failed")
+        detail = self.read(ticket, index[0]["run_id"])
+        self.assertEqual(detail["kind"], "probe")
+        self.assertFalse(detail["evidence"]["verified"])
+        self.assertEqual(self.store.ticket(ticket)["champion_run_id"], champion)
+
+    def test_unit_conflict_preserves_the_report_without_claiming_a_speedup(self):
+        self.data["metrics"][0]["unit"] = "us"
+        wrong = {**observation(), "metric_units": {"latency": "ms"}}
+        ticket = self.ticket([observation(), observation(), wrong, wrong, observation()])
+        draft = self.evaluator.prepare(ticket)
+        champion = self.store.ticket(ticket)["champion_run_id"]
+        self.edit(draft, 2)
+        result = self.evaluator.evaluate(ticket)
+        detail = self.read(ticket, result["id"])
+        self.assertTrue(detail["evidence"]["verified"])
+        self.assertEqual(detail["evidence"]["metrics"]["latency"], 2)
+        self.assertEqual(detail["metric_units"], {"latency": "ms"})
+        self.assertEqual(detail["conditions"]["declared"]["metric_units"], {"latency": "us"})
+        self.assertIn("contract specifies 'us'", str(detail["evidence"]["measurement_issues"]))
+        self.assertIsNone(detail["evidence"]["paired"]["median_improvement_percent"])
+        self.assertEqual(self.store.ticket(ticket)["champion_run_id"], champion)
+
+    def test_script_units_without_a_declared_unit_follow_the_checkpoint(self):
+        same = {**observation(), "metric_units": {"latency": "custom"}}
+        ticket = self.ticket([same] * 5)
+        draft = self.evaluator.prepare(ticket)
+        self.edit(draft, 75)
+        result = self.evaluator.evaluate(ticket)
+        self.assertTrue(result["evidence"]["promoted"])
+        self.assertEqual(self.read(ticket)["runs"][0]["metric_units"], {"latency": "custom"})
+
+    def test_mixed_candidate_units_are_retained_per_sample_but_not_averaged(self):
+        us = {**observation(), "metric_units": {"latency": "us"}}
+        ms = {**observation(), "metric_units": {"latency": "ms"}}
+        ticket = self.ticket([us, us, us, ms, ms])
+        draft = self.evaluator.prepare(ticket)
+        self.edit(draft, 1)
+        run = self.evaluator.evaluate(ticket)
+        evidence = run["evidence"]
+        self.assertTrue(evidence["verified"])
+        self.assertNotIn("latency", evidence["metrics"])
+        self.assertNotIn("missing_metrics", evidence)
+        self.assertEqual([s["b"]["unit_overrides"]["latency"] for s in evidence["paired"]["samples"]], ["us", "ms"])
+        self.assertIn("cannot aggregate latency", str(evidence["measurement_issues"]))
+        self.assertFalse(evidence["promoted"])
 
     def test_missing_environment_keeps_no_baseline_and_can_retry(self):
         unavailable = {"status": "environment_unavailable", "verified": False, "error": "missing installed SDK",
@@ -179,6 +284,9 @@ class ComparisonContextTests(unittest.TestCase):
         self.assertTrue(any("different observed comparison conditions" in issue
                             for issue in evidence["measurement_issues"]))
         self.assertEqual(evidence["paired"]["samples"][1]["a"]["comparison_context"], changed["comparison_context"])
+        conditions = self.read(ticket, result["id"])["conditions"]
+        self.assertTrue(conditions["comparison_context_unconfirmed"])
+        self.assertIsNone(conditions["reported"])
         originals = [row for row in result["manifest"]["artifacts"] if row["name"] == "files/test-evidence.json"]
         self.assertEqual(len(originals), 4)
 

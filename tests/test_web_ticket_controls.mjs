@@ -20,7 +20,7 @@ function load(source, resolve = requireFrontend) {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
   } });
   const module = { exports: {} };
-  new Function('require', 'exports', 'window', outputText)(resolve, module.exports, { setInterval, clearInterval });
+  new Function('require', 'exports', 'window', outputText)(resolve, module.exports, { setInterval, clearInterval, setTimeout, clearTimeout });
   return module.exports;
 }
 
@@ -44,6 +44,13 @@ async function mount(t, request, variant = 'web') {
   const component = load(componentScript, name => {
     if (name === 'vue') return requireFrontend(name);
     if (name === './ticket') return ticket;
+    if (name === './workActivity' || name === './ticketRuns')
+      return load(readFileSync(new URL(name + '.ts', base), 'utf-8'), dependency => {
+        if (dependency === './ticket') return ticket;
+        if (dependency === '../../api/ids') return load(readFileSync(new URL('../../api/ids.ts', base), 'utf-8'));
+        return requireFrontend(dependency);
+      });
+    if (name === '../chat/approval') return { workApprovalBlocked: () => '' };
     if (name === '../../api/ids') return { isWorkspaceId: value => /^[a-f0-9]{32}$/.test(value) };
     if (name === '../../api/workspace') return {
       WorkspaceError, messageFor: cause => cause.message,
@@ -71,7 +78,9 @@ async function mountForm(t, file, props, request, imports = {}) {
   const component = load(compileScript(descriptor, { id: 'web-budget-forms' }).content, name => {
     if (name === 'vue') return requireFrontend(name);
     if (name === '../evidence/ticket') return ticket;
-    if (name === './unsaved') return load(readFileSync(new URL('../settings/unsaved.ts', base), 'utf-8'));
+    if (name === './unsaved' || name === '../settings/unsaved') {
+      return load(readFileSync(new URL('../settings/unsaved.ts', base), 'utf-8'));
+    }
     if (name === '../../api/ids') return { isWorkspaceId: value => /^[a-f0-9]{32}$/.test(value) };
     if (name === '../../api/workspace') return { request, WorkspaceError: class extends Error {},
       messageFor: cause => cause.message };
@@ -98,6 +107,29 @@ test('a paused Web ticket uses the current queued cycle even after another cycle
   assert.equal(ticket.webResumeLabel({ ...recovering, can_resume_draft: false }), undefined);
   assert.equal(ticket.webResumeLabel({ ...recovering, status: 'stopped' }), undefined);
   assert.equal(ticket.webResumeLabel({ ...recovering, status: 'failed' }), '继续当前草稿');
+});
+
+test('the Web ticket preserves the full goal, leads with progress and prioritizes pending approvals', async t => {
+  const goal = '🧪'.repeat(77) + '\n保留原始测试步骤。';
+  const full = { ...initial, goal, summary: goal };
+  const web = await mount(t, async () => full);
+  assert.deepEqual(web.state.webGoal, { label: '🧪'.repeat(76) + '…', compact: true });
+  assert.equal(web.state.task.goal, goal);
+  assert.equal(web.state.overviewSummary, undefined);
+  // Web exposes the current assessment in the title disclosure, above progress.
+  assert.deepEqual(web.state.overviewSections, ['progress', 'delivery', 'approvals']);
+  assert.equal(web.state.requirement, '查看完整目标');
+
+  const desktop = await mount(t, async () => full, 'desktop');
+  assert.equal(desktop.state.overviewSummary, goal);
+  assert.deepEqual(desktop.state.overviewSections, ['progress', 'assessment', 'delivery']);
+
+  const short = await mount(t, async () => initial);
+  assert.deepEqual(short.state.webGoal, { label: initial.goal, compact: false });
+  const chineseGoal = '现在请把当前工程按现有的验证规则做一次正式独立验收，交付带源码、日志和验证证据的 ZIP。';
+  const chinese = await mount(t, async () => ({ ...initial, goal: chineseGoal }));
+  assert.deepEqual(chinese.state.webGoal, { label: chineseGoal.split('，')[0], compact: true });
+  assert.equal(chinese.state.task.goal, chineseGoal);
 });
 
 test('a live change replaces the old replan confirmation with a question about the current state', async t => {

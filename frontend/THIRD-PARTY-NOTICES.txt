@@ -331,8 +331,27 @@ zero lower bound and rechecks the final request in the caller. The attribution
 is included conservatively. The MoA verifier and scoring prompts are not
 included in this distribution.
 
-The following license text applies to the components identified above
-as Apache-2.0.
+openJiuwen agent-core 0.1.22
+Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+The workspace adapts FullCompactProcessor in ascendfirst/session_compact.py,
+fetch_webpage.py in ascendfirst/web_page.py, and free_search.py in
+ascendfirst/web_search.py. Source locations and changes are listed in UPSTREAM.md.
+
+openJiuwen iCode, output_capture.py (commit 02690fea48a155a5767450d125416eb376ca7a67)
+iCode (Chrys)
+Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+iCode is licensed under the Apache License, Version 2.0 (see the LICENSE
+file).
+https://github.com/openJiuwen-ai/iCode/blob/02690fea48a155a5767450d125416eb376ca7a67/NOTICE
+The head/tail allocation for command output is adapted in ascendfirst/eval.py.
+The upstream notice is linked in UPSTREAM.md.
+
+openJiuwen JiuwenSwarm (Apache-2.0)
+streamDeltaBatcher.ts, unmodified upstream source
+https://gitcode.com/openJiuwen/jiuwenswarm/blob/67d59801235d9b55aafb947ec948f6b8d6f4052a/jiuwenswarm/channels/web/frontend/src/services/streamDeltaBatcher.ts
+
+The following Apache-2.0 license text applies to the components in this section.
 
                                  Apache License
                            Version 2.0, January 2004
@@ -535,3 +554,84 @@ as Apache-2.0.
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+eventsource-parser 3.1.1 (MIT)
+
+MIT License
+
+Copyright (c) 2026 Espen Hovlandsdal <espen@hovlandsdal.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+----------------------------------------------------------------
+
+Backend event stream decoding in ascendfirst/provider_sse.py
+Adapted from httpx-sse 0.4.3 (MIT) and its HTTPX lineage (BSD-3-Clause).
+https://pypi.org/project/httpx-sse/0.4.3/
+https://github.com/encode/httpx/blob/0.28.1/LICENSE.md
+
+MIT License
+
+Copyright (c) 2022 Florimond Manca
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+HTTPX license (BSD-3-Clause)
+Copyright © 2019, Encode OSS Ltd (https://www.encode.io/).
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+* Neither the name of the copyright holder nor the names of its contributors
+  may be used to endorse or promote products derived from this software without
+  specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.

@@ -3,13 +3,23 @@
 import hashlib
 import json
 import math
+import os
+import stat
 import threading
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .budget import TOTALS, allowance, fits, remaining_budget
 from .feedback import ToolProblem
 from .store import decode, encode, new_id, now
+
+
+# None means a direct application call. An empty reason is an ordinary model
+# invocation. Only a deliberate request for the operation can create a prompt
+# in automatic modes. This context never confers permission to execute.
+MODEL_PERMISSION_REASON = ContextVar("model_permission_reason", default=None)
+MODEL_INSTRUCTIONS = ContextVar("model_instructions", default=None)
 
 
 class ActionConflict(ValueError):
@@ -27,22 +37,41 @@ def _digest(value):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _file_digest(path):
+def _file_digest(path, *, capture=None, limit=0):
     if path.resolve() != path or path.is_symlink():
         raise ValueError(f"File binding no longer resolves to the approved path: {path}")
     try:
-        with path.open("rb") as source:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("Only regular files can be bound for editing.")
+        # A FIFO must not stall a permission check, even if it replaced the file.
+        flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError("Only regular files can be bound for editing.")
             digest = hashlib.sha256()
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 digest.update(chunk)
+                if capture is not None and len(capture) < limit:
+                    capture.extend(chunk[:limit - len(capture)])
             return digest.hexdigest()
     except FileNotFoundError:
         return None
 
 
-def file_write_binding(path, target_bytes):
+def file_write_binding(path, target_bytes, *, capture=None, limit=0):
     path = Path(path).absolute()
-    return {"path": str(path), "before": _file_digest(path), "after": hashlib.sha256(target_bytes).hexdigest()}
+    return {"path": str(path), "before": _file_digest(path, capture=capture, limit=limit),
+            "after": hashlib.sha256(target_bytes).hexdigest()}
+
+
+def _file_identity(path):
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return None
+    if stat.S_ISREG(info.st_mode):
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return None
 
 
 def _root_identity(root):
@@ -82,7 +111,7 @@ class ExecutionGrant:
         identity = _root_identity(contract.root)
         if exclude is not None and Path(identity["path"]).is_relative_to(Path(exclude).resolve()):
             raise ValueError("An execution grant cannot cover private workspace state")
-        source = manifest(contract.root, exclude=exclude)
+        source = manifest(contract.root, exclude=exclude, project=True)
         trusted = {path: entry for path, entry in source.items() if not contract.allows(path)}
         specification = json.loads(encode(contract.as_dict()))
         target = specification["target"]
@@ -128,7 +157,7 @@ MEMORY_CONFIRM = {"pin_memory", "delete_memory", "overwrite_user_memory"}
 CONTROL = {"set_policy", "set_approval_mode", "set_roots", "read_secrets", "write_secrets",
            "write_state", "select_champion", "write_approval"}
 OTHER = {"save_contract", "create_ticket", "pause_ticket", "stop_ticket", "run_eval", "run_command",
-         "create_memory", "update_memory", "workspace"}
+         "create_memory", "update_memory", "create_private_skill", "workspace"}
 KINDS = READ | WRITE | RESUME | MEMORY_CONFIRM | OTHER
 ROLES = {"main_chat", "side_chat", "general_coder", "ticket_planner", "ticket_coder"}
 _POLICY = "approval_policy"
@@ -147,6 +176,10 @@ def _decision(kind, role, caller_role, scope, bindings, policy, state_dir, regis
         return "deny"
     if kind == "workspace" and role not in {"main_chat", "user"}:
         return "deny"
+    if kind == "create_private_skill":
+        source = bindings.get("source", {})
+        return "confirm" if (role == "main_chat" and source.get("turn_id") == scope.get("turn_id")
+                             and source.get("project_id") == scope.get("project_id")) else "deny"
     if role == "general_coder":
         if caller_role not in ROLES - {"general_coder"}:
             return "deny"
@@ -159,7 +192,7 @@ def _decision(kind, role, caller_role, scope, bindings, policy, state_dir, regis
     managed = (role == "main_chat" and scope.get("turn_id") and scope.get("default_workspace") is True
                and bindings.get("default_workspace") is True
                and root == state_dir / "workspaces" / "default"
-               and (kind == "write_file" or kind == "run_command" and bindings.get("workspace") == "copy"))
+               and (kind == "write_file" or kind == "run_command" and bindings.get("workspace") in ("copy", "scratch")))
     if _within(resource, state_dir) and role != "ticket_coder" and not managed:
         return "deny"
     if path and root and not _within(path, root):
@@ -227,6 +260,11 @@ def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def command_argv(value):
+    return (isinstance(value, list) and bool(value) and _text(value[0])
+            and all(isinstance(part, str) and "\0" not in part for part in value))
+
+
 def _string(value):
     return isinstance(value, str)
 
@@ -247,17 +285,25 @@ def _originals(value):
 _MEMORY_FIELDS = {"body": _string, "topic": _text, "scope": _text, "title": _text,
                   "anchors": lambda value: isinstance(value, list) and all(_text(item) for item in value),
                   "conditions": lambda value: isinstance(value, dict),
-                  "evidence_refs": lambda value: isinstance(value, list)}
+                  "evidence_refs": lambda value: isinstance(value, list),
+                  "preference_phase": lambda value: value in ("task", "selection", "usage"),
+                  "environment_id": _text, "source_quote": lambda value: isinstance(value, dict)
+                  and value.keys() == {"message_id", "text"} and _integer(value["message_id"]) and _text(value["text"]),
+                  "source_turn_id": _integer, "source_project_id": _text}
 _MEMORY_VERSION = {"card_id": _text, "expected_version": _integer}
 _FIELDS = {
     "workspace": ({"operation": _text, "params": lambda value: isinstance(value, dict)}, {}),
     "run_command": ({"root": _text, "command": _text}, {"workspace": lambda value: value in ("copy", "fresh", "project"),
+                    "terminal_op": lambda value: value in ("start", "write"), "session_id": _text,
+                    "terminal_project": _text, "wait_ms": lambda value: type(value) is int and 0 <= value <= 5000,
+                    "work": lambda value: isinstance(value, dict),
                     "timeout": lambda value: type(value) in (int, float)
                     and value > 0, "runner_path": _text, "runner_content": lambda value: isinstance(value, str)}),
     "save_contract": ({"root": _text, "contract": lambda value: isinstance(value, dict)}, {"name": _text}),
     "create_ticket": ({"goal": _text}, {"project_id": _text, "root": _text,
                       "contract": lambda value: isinstance(value, dict),
-                      "options": lambda value: isinstance(value, dict), "originals": _originals}),
+                      "options": lambda value: isinstance(value, dict), "originals": _originals,
+                      "official_document_refs": lambda value: isinstance(value, list)}),
     "steer_ticket": ({"ticket_id": _text, "message": _text},
                      {"originals": _originals, "changes": lambda value: isinstance(value, dict)}),
     "pause_ticket": ({"ticket_id": _text}, {}), "stop_ticket": ({"ticket_id": _text}, {}),
@@ -276,6 +322,7 @@ _FIELDS = {
     "overwrite_user_memory": (_MEMORY_VERSION, _MEMORY_FIELDS),
     "pin_memory": ({**_MEMORY_VERSION, "pinned": lambda value: type(value) is bool}, {}),
     "delete_memory": (_MEMORY_VERSION, {}),
+    "create_private_skill": ({"draft_id": _text, "name": _text, "digest": _text}, {}),
 }
 
 
@@ -285,12 +332,21 @@ def _validate_params(kind, arguments):
     fields = _FIELDS.get(kind)
     if fields is not None:
         required, optional = fields
+        if kind == "run_command" and "work" not in arguments and not arguments.get("terminal_op"):
+            required = {**required, "command": lambda value: _text(value) or command_argv(value)}
+            optional = {**optional, "workspace": lambda value: value in ("copy", "fresh", "project", "scratch")}
+        if kind == "run_command" and "environment_argv" in arguments and "work" in arguments and not arguments.get("terminal_op"):
+            required = {**required, "environment_argv": command_argv}
+        if kind == "run_command" and arguments.get("work") is not None and arguments.get("terminal_op") == "write":
+            required = {**required, "command": lambda value: isinstance(value, str) and bool(value)}
         if not required.keys() <= arguments.keys() <= required.keys() | optional.keys():
             raise ValueError(f"Unexpected or missing {kind} parameters")
         for key, check in (required | optional).items():
             if key in arguments and (arguments[key] is not None or key in required) and not check(arguments[key]):
                 raise ValueError(f"Invalid {kind} parameter: {key}")
     if kind == "run_command":
+        if "work" in arguments and not isinstance(arguments["work"], dict):
+            raise ValueError("Work command scope must be an object")
         if (arguments.get("runner_path") is None) != (arguments.get("runner_content") is None):
             raise ValueError("A custom runner needs both a path and content")
         arguments = {**arguments, "workspace": arguments.get("workspace") or "copy"}
@@ -304,7 +360,7 @@ def _validate_params(kind, arguments):
     if kind == "edit_file":
         anchor, start, end = (arguments.get(key) for key in ("anchor", "start_line", "end_line"))
         if not (anchor is not None and start is None and end is None or
-                anchor is None and start is not None and end is not None and start <= end):
+                anchor is None and start is not None and (end is None or start <= end)):
             raise ValueError("An edit requires an exact anchor or an ordered line range")
     if kind in {"save_contract", "create_ticket"} and "contract" in arguments:
         from .stages import contract_stages
@@ -332,20 +388,34 @@ def _same_request(action, digest):
     return action
 
 
+def _main_write_turn(origin, authority):
+    scope = authority.get("scope", {})
+    turn_id = scope.get("turn_id")
+    if (origin == "main" and authority["role"] == "main_chat"
+            and scope.get("confirm_overwrite") is True and type(turn_id) is int):
+        return turn_id
+    return None
+
+
 
 
 class ActionService:
-    def __init__(self, store, *, on_expire=None):
+    def __init__(self, store, *, on_expire=None, validate_instructions=None):
         self.store = store
         self._on_expire = on_expire
+        self._validate_instructions = validate_instructions
         self._handlers = {}
+        self._automatic_schedulers = {}
         self._closed_sides = set()
         self._side_lock = threading.RLock()
 
-    def register(self, kind, validator, handler, recovery=None):
-        if kind not in KINDS or kind in self._handlers or not callable(validator) or not callable(handler):
+    def register(self, kind, validator, handler, recovery=None, *, schedule_automatic=None):
+        if (kind not in KINDS or kind in self._handlers or not callable(validator) or not callable(handler)
+                or schedule_automatic is not None and not callable(schedule_automatic)):
             raise ValueError(f"Invalid action registration: {kind}")
         self._handlers[kind] = (validator, handler, recovery)
+        if schedule_automatic is not None:
+            self._automatic_schedulers[kind] = schedule_automatic
 
     def policy(self, db=None):
         saved = self.store.get_setting_record(_POLICY, db=db)
@@ -367,11 +437,84 @@ class ActionService:
         revision = self.store.set_setting(_POLICY, policy, expected_version=expected_version)
         if revision is None:
             raise ActionConflict("Approval policy changed")
+        self.expire_work()
         return {**policy, "revision": revision}
 
-    def _permission(self, db, kind, authority, bindings, policy, *, explain=False):
-        roots = {Path(row["root"]).resolve() for row in db.execute("SELECT root FROM projects WHERE archived=0")}
+    def expire_work(self, ticket_id=None):
+        """Clear obsolete offers, never an execution or its receipt. Notify only after commit."""
+        from .work_execution import _pending_is_current
+
+        sql = """SELECT id,origin,policy_rev,bindings FROM actions WHERE status='pending'
+                 AND kind='run_command' AND origin LIKE 'work:%' AND json_type(bindings,'$.work')='object'"""
+        args = ()
+        if ticket_id is not None:
+            sql += " AND json_extract(bindings,'$.work.ticket_id')=?"
+            args = (ticket_id,)
+        if not self.store.one(sql + " LIMIT 1", args):
+            return
+        expired = []
+        with self.store.transaction() as db:
+            policy = self.policy(db)
+            for action in db.execute(sql, args).fetchall():
+                if _pending_is_current(self.store, action, policy, db=db):
+                    continue
+                reason = ("Approval policy changed" if action["policy_rev"] != policy["revision"] else
+                          "The assignment or its authorization changed. Check the current task before requesting again.")
+                if db.execute("""UPDATE actions SET status='expired',receipt=?,updated_at=?
+                                 WHERE id=? AND status='pending'""",
+                              (encode({"error": reason, "started": False}), now(), action["id"])).rowcount:
+                    expired.append((action["id"], action["origin"]))
+        if self._on_expire:
+            for action_id, origin in expired:
+                self._on_expire(action_id, origin)
+
+    def _allows_turn_file_revision(self, db, origin, authority, bindings, policy):
+        turn_id = _main_write_turn(origin, authority)
+        if turn_id is None or not bindings.get("root_identity"):
+            return False
+        epoch = self.store.get_setting("history.epoch:router", 0, db=db)
+        turn = db.execute("""SELECT created_at FROM turns
+            WHERE id=? AND epoch=? AND status='running' AND json_extract(context,'$.scope')='router'
+              AND json_extract(context,'$.origin')='user' AND json_extract(context,'$.user_stopped') IS NULL""",
+                          (turn_id, epoch)).fetchone()
+        if turn is None:
+            return False
+        # The last write must be an automatic creation or a revision that
+        # already proved ownership. An in-flight or uncertain write cannot
+        # supply that proof.
+        prior = _row(db.execute("""SELECT * FROM actions
+            WHERE kind IN ('write_file','edit_file') AND status IN ('running','succeeded','unknown')
+              AND json_extract(bindings,'$.file_change.path')=? AND updated_at>=?
+              AND json_type(receipt,'$.changed') IS NOT 'false'
+            ORDER BY (status='running') DESC,updated_at DESC,rowid DESC LIMIT 1""",
+                                (bindings["path"], turn["created_at"])).fetchone())
+        if (prior is None or prior["kind"] != "write_file" or prior["status"] != "succeeded"
+                or prior["policy_rev"] != policy["revision"]):
+            return False
+        previous = prior["bindings"]
+        if (_main_write_turn(prior["origin"], previous["_authority"]) != turn_id
+                or previous.get("root") != bindings["root"]
+                or previous.get("root_identity") != bindings["root_identity"]
+                or previous["file_change"]["after"] != bindings["file_change"]["before"]):
+            return False
+        identity = previous["_authority"].get("turn_file_identity")
+        return identity is not None and identity == _file_identity(bindings["path"])
+
+    def _permission(self, db, kind, authority, bindings, policy, *, origin, explain=False):
+        if kind == "run_command" and "work" in bindings:
+            from .work_execution import work_command_permission
+
+            return work_command_permission(self.store, db, authority, bindings, policy)
+        # Store.save_project records the canonical path. Re-resolving every
+        # project here can wait for an unrelated network share while holding
+        # the write transaction. The requested binding is rechecked separately.
+        roots = {Path(row["root"]) for row in db.execute("SELECT root FROM projects WHERE archived=0")}
         scope = authority.get("scope", {})
+        if kind in {"create_memory", "update_memory", "overwrite_user_memory"} and bindings.get("preference"):
+            provenance = bindings["provenance"]
+            if (authority["role"] != "main_chat" or scope.get("turn_id") != provenance["source_turn_id"]
+                    or scope.get("project_id") != provenance.get("source_project_id")):
+                return "deny"
         decision = _decision(kind, authority["role"], authority.get("caller_role"), scope,
                              bindings, policy, self.store.state_dir, roots)
         if (decision == "confirm" and kind == "workspace" and authority["role"] == "main_chat"
@@ -380,10 +523,27 @@ class ActionService:
 
             if reuses_saved_execution_target(self.store, bindings, db=db):
                 return "allow"
-        if (decision == "allow" and kind == "write_file" and scope.get("confirm_overwrite")
+        if (decision == "allow" and kind == "write_file" and policy["mode"] != "unrestricted_turbo"
+                and scope.get("confirm_overwrite")
                 and bindings["file_change"]["before"] is not None):
-            return "confirm"
+            if policy["mode"] != "project_turbo" or not self._allows_turn_file_revision(
+                    db, origin, authority, bindings, policy):
+                return "confirm"
         if kind == "create_ticket" and authority["role"] == "main_chat" and decision != "deny":
+            source = db.execute("""SELECT context FROM turns WHERE id=?
+                AND json_extract(context,'$.scope')='router'""", (scope.get("turn_id"),)).fetchone()
+            turn = json.loads(source["context"]) if source else {}
+            efforts = bindings.get("model_efforts") or {}
+            if (efforts != (turn.get("model_efforts") or {})
+                    or bindings.get("model_id") != turn.get("model_id")
+                    or bindings.get("role_models") != turn.get("role_models")
+                    or bindings.get("model_revision") != turn.get("model_revision")
+                    or bindings.get("role_revisions") != turn.get("role_revisions")):
+                return "deny"
+            if efforts:
+                revisions = {**(turn.get("role_revisions") or {}), "main": turn.get("model_revision")}
+                if bindings.get("model_effort_revisions") != {role: revisions.get(role) for role in efforts}:
+                    return "deny"
             request = bindings.get("budget_grant", {})
             ceiling = bindings.get("budget_ceiling", {})
             if any(key not in request or request[key] > amount for key, amount in ceiling.items()):
@@ -439,7 +599,8 @@ class ActionService:
         epoch = self.store.get_setting("history.epoch:router", 0, db=db)
         active = db.execute("""SELECT t.id,t.status,p.id AS project_id,p.root,
             json_type(t.context,'$.effective_project_id')='null' AS unbound,
-            json_extract(t.context,'$.model_id') AS model_id FROM turns t LEFT JOIN projects p
+            json_extract(t.context,'$.model_id') AS model_id,
+            json_extract(t.context,'$.role_models') AS role_models FROM turns t LEFT JOIN projects p
             ON p.id=json_extract(t.context,'$.effective_project_id') AND p.archived=0
             WHERE t.epoch=? AND json_extract(t.context,'$.scope')='router'
             ORDER BY t.id DESC LIMIT 1""", (epoch,)).fetchone()
@@ -449,7 +610,7 @@ class ActionService:
                 or delegated and active["project_id"] != scope.get("project_id")):
             return decision
         if kind == "run_command":
-            if bindings.get("workspace") in {"copy", "fresh"}:
+            if bindings.get("workspace") in {"copy", "fresh", "scratch"}:
                 return "allow"
             reason = "In-place execution can modify the user's original files."
             available = {"copy": "current experiment", "fresh": "disposable copy of the original project"}
@@ -460,7 +621,8 @@ class ActionService:
                 reason = "The proposed ticket does not include the active project and current user message."
             elif not bindings.get("project_execution"):
                 reason = "The requested execution target or dependencies exceed this project's authorization."
-            elif bindings.get("model_id") != active["model_id"]:
+            elif (bindings.get("model_id") != active["model_id"]
+                  or bindings.get("role_models") != json.loads(active["role_models"] or "null")):
                 reason = "The ticket would use a different model than the current conversation."
             elif not fits(bindings["budget_grant"], cap, extended=bindings.get("extended", False)):
                 reason = "The requested ticket budget exceeds the current allowance."
@@ -508,6 +670,9 @@ class ActionService:
         return self.propose(kind, arguments, require_confirmation=True, **authority)
 
     def _propose(self, kind, arguments, request_key, origin, subject, require_confirmation, authority):
+        reason = MODEL_PERMISSION_REASON.get() if authority.get("role") in {"main_chat", "general_coder"} else None
+        if reason and not subject:
+            subject = reason
         if kind not in self._handlers:
             raise PermissionError(f"Action is unavailable: {kind}")
         if not isinstance(subject, str) or not _text(origin) or request_key is not None and not _text(request_key):
@@ -535,22 +700,45 @@ class ActionService:
             if origin in self._closed_sides:
                 raise ActionConflict("The side chat has closed")
             policy = self.policy(db)
-            permission = self._permission(db, kind, authority, bindings, policy,
+            permission = self._permission(db, kind, authority, bindings, policy, origin=origin,
                                           explain=not require_confirmation and not subject.strip())
             if permission == "deny":
+                if reason is not None:
+                    raise ToolProblem("permission_denied", "This operation cannot be requested in this context.",
+                                      "Use the allowed tools or return the missing dependency. Do not retry "
+                                      "with approval_reason.", execution_state="not_run", requestable=False)
                 raise PermissionError(f"Action is outside the {authority['role']} permission scope: {kind}")
+            if (reason is not None and policy["mode"] != "confirm" and not subject.strip()
+                    and (permission == "confirm" or require_confirmation)):
+                operation = bindings.get("operation") if kind == "workspace" else kind
+                raise ToolProblem("outside_grant", f"The current scope does not cover {operation}.",
+                                  "No approval was sent. Continue other work or use a narrower operation. "
+                                  "Only if necessary, repeat this call with approval_reason explaining "
+                                  "why this operation is needed and what will change.",
+                                  execution_state="not_run", requestable=True, operation=operation,
+                                  mode=policy["mode"])
+            # Keep the model's instruction versions with the other resource
+            # bindings. A changing context must not mint another handoff key.
+            bound_authority = authority
+            if (permission != "allow" or require_confirmation) and (snapshot := MODEL_INSTRUCTIONS.get()):
+                bound_authority = {**authority, "instructions": json.loads(encode(snapshot))}
             # A continuing chat may ask again before a decision. Only coalesce
             # an outstanding request after rechecking its policy and bindings.
             if coalesce_pending and (permission != "allow" or require_confirmation):
                 for row in db.execute("""SELECT * FROM actions WHERE status='pending'
-                                         AND digest=? AND policy_rev=?""", (digest, policy["revision"])):
+                                         AND kind=? AND origin=? AND policy_rev=?
+                                         AND json_extract(bindings,'$._authority.scope.turn_id')=?""",
+                                      (kind, origin, policy["revision"], coalesce_pending)):
                     pending = _row(row)
-                    if pending["bindings"] == {**bindings, "_authority": authority}:
+                    # Rewording a reason does not change the requested action.
+                    # Keep the original review text and its signed digest.
+                    if (pending["bindings"] == {**bindings, "_authority": bound_authority}
+                            and pending["digest"] == _digest([kind, origin, pending["subject"], authority, canonical])):
                         return pending
             db.execute("INSERT INTO actions (id,request_key,digest,origin,kind,subject,params,bindings,policy_rev,"
                        "status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?)",
                        (action_id, request_key, digest, origin, kind, subject, encode(params),
-                        encode({**bindings, "_authority": authority}), policy["revision"], stamp, stamp))
+                        encode({**bindings, "_authority": bound_authority}), policy["revision"], stamp, stamp))
         if permission == "allow" and not require_confirmation:
             return self._confirm(action_id, True, automatic=True)
         return self.get(action_id)
@@ -563,13 +751,27 @@ class ActionService:
                              automatic=automatic)
         if not approve:
             return action
+        background = automatic or "environment_resource" in action["bindings"]
+        if background and (schedule := self._automatic_schedulers.get(action["kind"])):
+            scheduled = schedule(action, lambda: self._execute_claimed(action, automatic=automatic))
+            if scheduled is not None:
+                return scheduled
+        return self._execute_claimed(action, automatic=automatic)
+
+    def _execute_claimed(self, action, *, automatic):
         handler = self._handlers[action["kind"]][1]
         try:
             result = handler(action["params"], action)
             outcome = self._outcome(action["kind"], result)
         except Exception as error:
             outcome = self._failed_execution(action, error)
-        return self._settle(action_id, outcome)
+        identity = None
+        if (automatic and action["kind"] == "write_file" and outcome.status == "succeeded"
+                and _main_write_turn(action["origin"], action["bindings"]["_authority"]) is not None
+                and isinstance(outcome.receipt, dict) and outcome.receipt.get("changed") is True
+                and self.policy()["mode"] == "project_turbo"):
+            identity = _file_identity(action["bindings"]["path"])
+        return self._settle(action["id"], outcome, turn_file_identity=identity)
 
     def claim_action(self, action_id, expected_digest, expected_policy_rev):
         if not _text(expected_digest) or type(expected_policy_rev) is not int:
@@ -584,6 +786,8 @@ class ActionService:
         action = self.get(action_id)
         if action is None:
             raise KeyError(action_id)
+        if action["status"] == "expired" and action["origin"].startswith("work:"):
+            raise ActionConflict((action["receipt"] or {}).get("error", "The work command offer expired"))
         if action["status"] != "pending":
             raise ActionConflict("Action has already been resolved or claimed")
         if request_digest not in (None, action["digest"]) or policy_revision not in (None, action["policy_rev"]):
@@ -603,8 +807,12 @@ class ActionService:
                 policy = self.policy(db)
                 if action["policy_rev"] != policy["revision"]:
                     problem = "Approval policy changed"
+                elif (snapshot := action["bindings"]["_authority"].get("instructions")) and (
+                        not self._validate_instructions or not self._validate_instructions(snapshot)):
+                    problem = "Applicable instructions changed. Reconsider this operation under the current rules."
                 elif bindings is not None:
-                    decision = self._permission(db, action["kind"], action["bindings"]["_authority"], bindings, policy)
+                    decision = self._permission(db, action["kind"], action["bindings"]["_authority"], bindings, policy,
+                                                origin=action["origin"])
                     if decision == "deny" or automatic and decision != "allow":
                         problem = "Action is no longer authorized"
                 if action["origin"] in self._closed_sides:
@@ -635,6 +843,8 @@ class ActionService:
 
     def _failed_execution(self, action, error):
         if action["kind"] == "run_command":
+            if "environment_resource" in action["bindings"]:
+                return self._recover_one(self.get(action["id"]))
             return ActionOutcome("unknown", {"error": str(error)})
         if action["kind"] in {"create_ticket", "steer_ticket"} or action["bindings"].get("file_change"):
             recovery = self._recover_one(action)
@@ -642,11 +852,17 @@ class ActionService:
                 return recovery
         return ActionOutcome("failed", {"error": str(error)})
 
-    def _settle(self, action_id, outcome):
+    def _settle(self, action_id, outcome, *, turn_file_identity=None):
         if outcome.status not in {"succeeded", "failed", "unknown"}:
             raise ValueError("Invalid action execution receipt state")
-        self.store.write("UPDATE actions SET status=?,receipt=?,updated_at=? WHERE id=? AND status='running'",
-                         (outcome.status, encode(outcome.receipt), now(), action_id))
+        fields = (outcome.status, encode(outcome.receipt), now())
+        if turn_file_identity is None:
+            self.store.write("UPDATE actions SET status=?,receipt=?,updated_at=? WHERE id=? AND status='running'",
+                             (*fields, action_id))
+        else:
+            self.store.write("""UPDATE actions SET status=?,receipt=?,updated_at=?,
+                bindings=json_set(bindings,'$._authority.turn_file_identity',json(?))
+                WHERE id=? AND status='running'""", (*fields, encode(turn_file_identity), action_id))
         return self.get(action_id)
 
     def expire_side(self, side_id):
@@ -678,6 +894,16 @@ class ActionService:
     def _recover_one(self, action):
         kind, action_id = action["kind"], action["id"]
         if kind == "run_command":
+            if "environment_resource" in action["bindings"]:
+                receipt = {"execution_location": "ticket_environment", "workspace": "fresh"}
+                dispatch = (action.get("receipt") or {}).get("environment_dispatch")
+                if not dispatch:
+                    return ActionOutcome("failed", {**receipt, "started": False, "code": "not_dispatched",
+                        "error": "Interrupted before command dispatch. No command was started."})
+                return ActionOutcome("unknown", {**receipt, "code": "dispatch_interrupted",
+                    "cleanup": {"status": "unknown", "receipt_id": dispatch},
+                    "error": "Command dispatch was interrupted. Execution may have started.",
+                    "next_step": "Check the job and its cleanup before retrying."})
             return ActionOutcome("unknown", {"error": "External command outcome is unknown after restart"})
         handler = self._handlers.get(kind)
         if handler and handler[2] is not None:

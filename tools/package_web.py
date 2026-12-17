@@ -11,15 +11,25 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = """
-__init__ actions agent briefing budget calculation cli coder context continuation
-delivery environments eval evidence feedback history inspect_host knowledge memory
-objectives official_docs prepare_env providers runtime sdk_headers search server
-stages store tickets vscode wheels workspace_targets workspace_tools
+__init__ actions agent briefing budget calculation chat_activity chat_edits chat_files chat_output chat_quotes chat_trace cli coder consult context continuation
+codex_cli codex_work codex_draft codex_assist_draft
+delivery environments environment_methods eval evidence feedback history inspect_host instructions knowledge launch
+launcher_artifacts measurements memory metric_track objectives official_docs official_handoff prepare_env probe_status provider_accounts provider_sse providers question_review questions
+runtime sdk_headers search server session_compact skill_drafts source_versions
+ssh_lifecycle stages store terminal terminal_sessions tickets version_merge web_page web_search web_transport wheels
+work work_activity work_agent work_execution work_environment work_progress workboard
+workspace_targets workspace_tools
 """.split()
+OPTIONAL_MODULES = {"vscode", "profile_evidence", "precision_evidence", "knowledge_mcp", "devkit"}
 FILES = [
-    "workspace.py", "cli.py", "LICENSE", "NOTICE", "UPSTREAM.md",
+    "workspace.py", "cli.py", "LICENSE", "NOTICE", "UPSTREAM.md", "docs/knowledge-mcp.md", "docs/work-versions.md",
     "frontend/THIRD-PARTY-NOTICES.txt", "web/index.html", "web/app.js", "web/style.css",
     *(f"ascendfirst/{name}.py" for name in MODULES),
+    "examples/skills/remote-execution/SKILL.md",
+    *(f"ascendfirst/operator_skills/ascendc-{area}/SKILL.md"
+      for area in ("design", "correctness", "runtime-debug", "performance", "integration", "migration")),
+    "ascendfirst/operator_skills/ascendc-design/references/tiling-and-dataflow.md",
+    "ascendfirst/operator_skills/ascendc-performance/references/performance-evidence.md",
     *(f"examples/vector_add/{name}" for name in ("ascendfirst.json", "vector_add.py", "measure.py")),
 ]
 
@@ -37,25 +47,29 @@ def read(relative):
 
 def payload():
     actual = {path.stem for path in (ROOT / "ascendfirst").glob("*.py")}
-    if actual != set(MODULES):
-        raise ValueError(f"Review module list before packaging: {sorted(actual ^ set(MODULES))}")
+    unexpected = (actual ^ set(MODULES)) - OPTIONAL_MODULES
+    if unexpected:
+        raise ValueError(f"Review module list before packaging: {sorted(unexpected)}")
     content = {path: read(path) for path in FILES}
+    for name in sorted(OPTIONAL_MODULES & actual):
+        path = f"ascendfirst/{name}.py"
+        content[path] = read(path)
     content["README.md"] = read("tools/posix/README.md")
     return content
 
 
-def entries(common, launcher, script):
+def entries(common, launcher, script, *, manifest="SHA256SUMS"):
     files = {**common, launcher: script}
-    files["SHA256SUMS"] = "".join(
+    files[manifest] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(files.items())
     ).encode()
     for name, data in sorted(files.items()):
         yield f"AscendFIRst/{name}", data, 0o755 if name == launcher else 0o644
 
 
-def write_zip(path, common, launcher, script):
+def write_zip(path, common, launcher, script, *, manifest="SHA256SUMS"):
     with zipfile.ZipFile(path, "x") as archive:
-        for name, data, mode in entries(common, launcher, script):
+        for name, data, mode in entries(common, launcher, script, manifest=manifest):
             info = zipfile.ZipInfo(name)
             info.create_system = 3
             info.external_attr = (0o100000 | mode) << 16
@@ -73,11 +87,18 @@ def build(output, label, *, windows=False):
     if any(path.exists() for path in packages):
         raise FileExistsError("Choose a new label or output directory")
     common = payload()
-    script = read("start.sh").replace(b"\r\n", b"\n")
+    script = read("tools/posix/start.sh").replace(b"\r\n", b"\n")
     if windows:
-        launcher = "打开AscendFIRst.cmd"
-        batch = read(launcher).replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-        write_zip(win, common, launcher, batch)
+        launcher = "AscendFIRst.exe"
+        binary = ROOT / launcher
+        if binary.is_symlink() or not binary.is_file():
+            raise ValueError("Build the Windows launcher with tools/windows/build_launcher.py first")
+        data = binary.read_bytes()
+        if not data.startswith(b"MZ") or b"AscendFIRst.TrayBReverse" not in data:
+            raise ValueError("Invalid AscendFIRst Windows launcher")
+        resources = {f"resources/{name}": content for name, content in common.items() if name != "README.md"}
+        resources["README.md"] = read("tools/windows/README.md")
+        write_zip(win, resources, launcher, data, manifest="resources/SHA256SUMS")
     write_zip(mac, common, "AscendFIRst.command", script)
     with linux.open("xb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as stream:
         with tarfile.open(fileobj=stream, mode="w") as archive:

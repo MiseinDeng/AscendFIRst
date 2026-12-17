@@ -149,7 +149,8 @@ class ConversationRolesTests(WorkspaceCase):
         draft = self.project_dir / "example.py"
         draft.write_text("answer = 1\n", encoding="utf-8")
         self.scripts["main_chat"].extend([
-            call("save_file", path="example.py", content="answer = 2\n"), self.answer("改动待确认。"),
+            call("save_file", path="example.py", content="answer = 2\n", approval_reason="修改已有脚本的默认值"),
+            self.answer("改动待确认。"),
             self.answer("可以先保留这次提议。"),
             self.answer("继续回答新的问题。"),
         ])

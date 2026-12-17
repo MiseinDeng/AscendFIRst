@@ -1,0 +1,100 @@
+/* A ticket takes the reading area. The conversation stays mounted beside it. */
+.web-shell {
+  --project-width: clamp(13.5rem, 18vw, 16.4rem);
+  --chat-width: clamp(22rem, 31vw, 32rem);
+  position: relative;
+}
+.web-shell .web-main { container: main-chat / inline-size; }
+.web-shell .project-navigation .web-brand img { width: 7.1rem; }
+.web-chat-heading { display: flex; align-items: center; min-width: 0; gap: .76rem; }
+.web-main .web-top { padding-inline: clamp(.9rem, 2vw, 2.2rem); }
+.web-shell .web-nav-toggle { color: var(--muted); }
+.web-shell .web-nav-toggle:hover { color: var(--ink); }
+.web-shell .web-expand-chat {
+  font-size: .92rem; color: var(--ink); font-weight: 550; margin-inline-start: -.32rem;
+}
+.web-expand-chat .web-icon { color: var(--muted); width: 1rem; height: 1rem; }
+.web-shell.work-open .work-panel {
+  min-width: 0; flex: 1; margin: 0; width: auto; background: var(--paper);
+  border-left: 0; container: ticket-space / inline-size;
+}
+.web-shell.work-open .work-panel > .web-bar {
+  --edge: clamp(1rem, 3.8cqi, 2.5rem);
+  gap: .56rem;
+}
+.web-shell .work-panel > .web-bar h2 { font-size: .92rem; color: var(--control); font-weight: 550; }
+.web-shell .work-panel > .web-bar > .web-nav-toggle { margin-left: -.4rem; }
+.web-shell .work-panel > .web-work-list {
+  --list-gutter: max(clamp(1.25rem, 4cqi, 2.6rem), (100cqi - 45rem) / 2);
+  padding-inline: var(--list-gutter);
+}
+.web-shell .work-panel .work-search-bar { background: var(--paper); padding-top: .2rem; }
+.web-shell .work-panel .work-search-bar input { background: color-mix(in srgb, var(--ink) 3.5%, var(--paper)); }
+.web-shell .work-panel .work-search-bar input:focus-visible { outline-color: var(--line); }
+.web-shell .work-panel .work-section:not(.work-active) .work-ticket { padding-block: .6rem; }
+.web-shell .work-panel .work-section:not(.work-active) .work-row-meta { margin-top: .1rem; }
+.web-shell .work-panel .work-approval { padding-block: .64rem; }
+.web-shell .work-panel .work-approval small { padding-inline-start: 1.48rem; }
+.web-shell .work-panel .work-active .work-ticket + .work-ticket { border-color: transparent; }
+.web-shell .work-panel .work-active .work-ticket { padding: .78rem .65rem; }
+.web-shell .work-panel .work-active .work-usage { gap: 1.5rem; margin-top: .28rem; }
+.web-shell .work-panel .work-usage meter { color: var(--muted); height: 2px; }
+
+@media (min-width: 820px) {
+  .web-shell.work-open .web-main, .web-shell.work-open .temporary-chat {
+    width: var(--chat-width); flex: none; min-width: 0; margin: 0;
+    border-inline-start: 1px solid var(--line);
+  }
+  .web-shell.work-open:not(.with-temporary) .web-main { display: flex; }
+  .web-shell.work-open .web-main {
+    --web-edge: 1.03rem;
+    --web-gap: 1.38rem;
+  }
+  .web-shell.work-open .web-body { padding-bottom: 1rem; }
+  .web-shell.work-open .web-body.web-empty .web-feed { margin-top: auto; }
+  .web-shell.work-open .web-body.web-empty .web-entry { margin-top: auto; }
+  .web-shell.work-open .web-main .web-top { padding-inline: 1.08rem .83rem; }
+  .web-shell.work-open.with-temporary .web-main { display: none; }
+  .web-shell.work-open .temporary-chat { background: var(--paper); }
+}
+@media (max-width: 819px) {
+  .web-shell.work-open.with-temporary .work-panel { display: none; }
+}
+@container main-chat (max-width: 36rem) {
+  .web-main .web-body { --web-edge: 1rem; }
+  .web-main .web-top { padding-inline: .8rem .72rem; }
+  .web-top .web-brand img { width: 7rem; }
+  .web-chat-heading { gap: .48rem; }
+  .web-top .web-actions { gap: .52rem; }
+  .web-top .web-actions :is(kbd, .web-open-work .web-action-name) { display: none; }
+  .web-top .web-actions .web-open-work { gap: .26rem; padding-inline: .38rem; }
+  .web-top .web-actions .web-open-work > svg { display: block; }
+  .web-top .web-actions .web-action:last-child::before { left: -.3rem; }
+}
+@container main-chat (max-width: 27rem) {
+  .web-top .web-temporary span { display: none; }
+  .web-top .web-actions .web-temporary { padding-inline: .3rem; }
+  .web-top .web-actions { gap: .38rem; }
+  .web-top .web-actions .web-action:last-child::before { display: none; }
+  .web-top .web-brand img { width: 6.2rem; }
+}
+@container main-chat (max-width: 20rem) {
+  .web-top .web-brand img { width: 5.35rem; }
+  .web-top .web-actions { gap: .05rem; }
+  .web-top .web-actions .web-open-work:has(.web-badge) > svg { display: none; }
+  .web-main .web-body { --web-edge: .72rem; }
+}
+.web-shell.drawer-open .project-navigation {
+  position: absolute; inset: 0 auto 0 0; z-index: 12;
+  width: min(17rem, 87%); box-shadow: var(--shadow);
+}
+.rail-scrim { position: absolute; inset: 0; z-index: 11; background: #1112; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .web-shell.work-open .work-panel { animation: web-fade .17s ease-out; }
+  .web-shell.work-open .work-panel .web-evidence { animation: web-fade .16s ease-out; }
+  .web-shell.work-open .web-main .web-expand-chat { animation: web-fade .19s ease-out; }
+  .web-shell.drawer-open .project-navigation { animation: rail-open .18s cubic-bezier(.15,.65,.3,1); }
+  .web-shell.drawer-open .rail-scrim { animation: web-fade .18s ease-out; }
+}
+@keyframes rail-open { from { opacity: .55; transform: translateX(-1.1rem); } }

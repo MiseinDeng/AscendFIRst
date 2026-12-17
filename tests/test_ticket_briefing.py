@@ -54,6 +54,9 @@ class TicketBriefTests(unittest.TestCase):
         self.assertEqual([item["seq"] for item in directory["inputs"] + tail["inputs"]],
                          [i for i in range(13) if i != 8])
         self.assertEqual(brief.read_ticket_input(0)["content"], goal)
+        self.assertEqual(brief.read_ticket_input(field="goal"), brief.read_ticket_input(0))
+        self.assertEqual(brief.read_ticket_input(seq=0, query="public")["content"], "public interface.\n")
+        self.assertFalse(brief.read_ticket_input(field="goal", query="Other ticket")["found"])
         for seq in (1, 12):
             with self.subTest(seq=seq):
                 original = rows[seq - 1]["body"]["message"]
@@ -66,6 +69,17 @@ class TicketBriefTests(unittest.TestCase):
         for seq in (8, 13, 14, True):
             with self.subTest(unapproved_seq=seq), self.assertRaises(ValueError):
                 brief.read_ticket_input(seq=seq)
+
+    def test_input_directory_keeps_older_versioned_fields_reachable(self):
+        brief = TicketBrief("ticket-a", 0, "Inspect earlier reports", [])
+        refs = [brief.reference("report", {"number": n})["field"] for n in range(25)]
+        fields, offset = [], 0
+        while offset is not None:
+            page = brief.read_ticket_input(offset=offset)
+            fields.extend(page["fields"])
+            offset = page["next_offset"]
+        self.assertEqual(fields, list(reversed(refs)))
+        self.assertEqual(json.loads(brief.read_ticket_input(field=fields[-1])["content"]), {"number": 0})
 
     def test_pausing_and_requesting_advice_do_not_rewrite_a_segmented_instruction(self):
         steer = long_steering()

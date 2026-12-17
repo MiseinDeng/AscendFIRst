@@ -15,7 +15,7 @@ _CURRENT = """
     FROM memory m JOIN revisions r ON (r.id,r.version)=(m.id,m.version)
 """
 _HISTORY = _CURRENT.replace("(r.id,r.version)=(m.id,m.version)", "r.id=m.id").replace("m.version,r.source", "r.version,r.source")
-_ATTRIBUTES = ("title", "kind", "tags", "ticket_id", "evidence", "created_at")
+_ATTRIBUTES = ("title", "kind", "tags", "ticket_id", "evidence", "created_at", "preference")
 _EDITABLE = {"title", "body", "kind", "anchors", "conditions", "tags", "ticket_id", "evidence",
              "evidence_refs", "enabled", "state", "pinned", "confirmed"}
 _SOURCES = {"user", "assistant", "ticket", "import"}
@@ -23,6 +23,8 @@ _HASH = re.compile(r"[0-9a-f]{64}")
 _TRANSIENT_RUNS = {"running", "stale", "cancelled", "timed_out", "snapshot_changed", "cleanup_unknown",
                    "environment_unavailable", "protected_changed"}
 _VERIFIED_RESULT = "independent_reference_verified"
+PREFERENCE_PHASES = ("task", "selection", "usage")
+MAX_PREFERENCE_BYTES = 2048
 AUTHORITY_ORDER = ("current_user", "applicable_confirmed", "current_verified", "cited_history", "model_or_import")
 
 
@@ -239,6 +241,7 @@ class ExperienceMemory:
         rows = self.store.query(citations, args) if db is None else db.execute(citations, args)
         refs = [{**dict(item), "conditions": json.loads(item["conditions"])} for item in rows]
         card = {"title": record["topic"], "kind": "experience", "tags": [], "ticket_id": None, "evidence": {},
+                "preference": None,
                 "created_at": record["updated_at"], **{key: attributes[key] for key in _ATTRIBUTES if key in attributes},
                 **record, "anchors": json.loads(record["anchors"]), "conditions": conditions.get("applicability", {}),
                 "enabled": record["state"] == "active", "pinned": bool(record["pinned"]),
@@ -411,6 +414,47 @@ class ExperienceMemory:
                 break
         return pins
 
+    def delivery_cards(self, project_id=None, environment_id=None, *, phases=PREFERENCE_PHASES,
+                       allow_reference_pins=True):
+        """Select only the active workspace and one project for automatic application."""
+        scopes = {"workspace"}
+        if project_id:
+            scopes.update((project_id, f"project:{project_id}"))
+        marks = ",".join("?" for _ in scopes)
+        sql = _CURRENT + f""" WHERE m.scope IN ({marks}) AND r.state='active'
+            AND CASE WHEN json_valid(r.conditions)
+                THEN ((r.source='user' AND json_type(r.conditions,'$.attributes.preference')='object')
+                      OR (? AND r.pinned=1
+                      AND coalesce(json_extract(r.conditions,'$.confirmed'),r.source='user')=1))
+                ELSE 0 END ORDER BY r.updated_at DESC,m.id"""
+        options = {"target": environment_id, "environment": environment_id, "environment_id": environment_id}
+        if environment_id is None:
+            options = {}
+        preferred, references = [], []
+        for row in self.store.query(sql, (*sorted(scopes), bool(allow_reference_pins))):
+            card = self._candidate(row)
+            if not card or not _applicable(card["conditions"], options):
+                continue
+            if rule := card["preference"]:
+                phase = rule.get("phase")
+                selected = rule.get("environment_id")
+                if (not card["confirmed"] or phase not in phases
+                        or phase == "usage" and (selected is None or selected != environment_id)):
+                    continue
+            elif not allow_reference_pins or len(references) >= 16:
+                continue
+            checked = self._evidence(card)
+            if checked["evidence_status"] != "unverifiable":
+                (preferred if card["preference"] else references).append(checked)
+        preferred.sort(key=lambda card: (card["scope"] != "workspace", card["id"]))
+        return preferred + references
+
+    def private_index(self, project_id=None):
+        scopes = ["workspace", project_id, f"project:{project_id}"] if project_id else ["workspace"]
+        marks = ",".join("?" for _ in scopes)
+        return [card for row in self.store.query(_CURRENT + f""" WHERE m.scope IN ({marks}) AND r.state='active'
+                ORDER BY r.pinned DESC,r.updated_at DESC,m.id""", scopes) if (card := self._candidate(row))]
+
     @staticmethod
     def _references(value):
         if not isinstance(value, (list, tuple)):
@@ -470,10 +514,19 @@ class ExperienceMemory:
     def _build(self, data, previous, card_id, source, author, provenance=None):
         defaults = {"title": data.get("topic", ""), "kind": "experience", "scope": data.get("scope", "workspace"),
                     "body": "", "tags": [], "anchors": [], "conditions": {}, "evidence_refs": [], "evidence": {},
-                    "ticket_id": None, "created_at": now(), "state": "active", "confirmed": source == "user",
+                    "ticket_id": None, "created_at": now(), "preference": None, "state": "active", "confirmed": source == "user",
                     "pinned": False, "source": source, "author": author or source, "provenance": provenance or {}}
         card = {**defaults, **(previous or {}), **{key: data[key] for key in _EDITABLE if key in data}}
         card["id"] = card_id
+        if source == "user" and provenance is not None:
+            card["provenance"] = provenance
+            card["preference"] = data["preference"]
+        elif previous and previous.get("preference") and card["body"] != previous["body"]:
+            # An editor-created revision remains user-owned, but the previous
+            # chat quote describes the earlier revision only.
+            card["provenance"] = {"kind": "manual_edit"}
+        if card["preference"] and (not card["body"].strip() or len(card["body"].encode()) > MAX_PREFERENCE_BYTES):
+            raise ValueError("A long-term preference must be a short, nonempty instruction")
         card["topic"] = previous["topic"] if previous else _normalize_topic(data.get("topic", card["title"]))
         if previous and ("scope" in data and data["scope"] != card["scope"] or
                          "topic" in data and _normalize_topic(data["topic"]) != card["topic"]):
@@ -520,7 +573,7 @@ class ExperienceMemory:
             raise KeyError(requested_id)
         card = self._build(data, previous, requested_id or new_id(), source, author, provenance)
         if previous:
-            if all(previous[key] == card[key] for key in _EDITABLE):
+            if all(previous[key] == card[key] for key in _EDITABLE | {"provenance", "preference"}):
                 return previous
             return self._publish(db, card, previous["version"])
         existing = self._project(db.execute(_CURRENT + " WHERE m.scope=? AND m.topic=?",
@@ -528,7 +581,7 @@ class ExperienceMemory:
         if existing is None:
             return self._publish(db, card)
         same = ("source", "title", "body", "conditions", "anchors", "tags", "evidence_refs", "state",
-                "pinned", "confirmed")
+                "pinned", "confirmed", "preference")
         if all(existing[key] == card[key] for key in same):
             return existing
         if source == "user":
@@ -544,8 +597,33 @@ class ExperienceMemory:
             raise ValueError("Memory data must be an object")
         if expected_version is None:
             expected_version = data.get("expected_version")
+        if "preference" in data and source == "user":
+            if card_id or data.get("id"):
+                raise ValueError("A preference's scope and phase cannot be changed in place")
+            rule = data["preference"]
+            if not isinstance(rule, dict) or set(rule) - {"phase", "environment_id"}:
+                raise ValueError("A preference requires a phase and may specify an environment ID")
+            phase, environment = rule.get("phase"), rule.get("environment_id")
+            if (phase not in PREFERENCE_PHASES or phase == "usage" and not environment
+                    or phase == "task" and environment is not None):
+                raise ValueError("Invalid phase or environment ID for a preference")
+            if environment is not None and environment not in {"local", *(
+                    f"saved:{target['id']}" for target in self.store.get_setting("targets", [])
+                    if target.get("id") and target.get("type") in {"local", "ssh"})}:
+                raise ValueError("Select the local or a saved environment before recording its preferences")
+            scope = data.get("scope", "workspace")
+            if scope != "workspace":
+                project = self.store.project(scope.removeprefix("project:"))
+                if not project or project["archived"]:
+                    raise ValueError("A private preference needs an active project or workspace scope")
+            return self.save_preference(data, provenance={"kind": "manual"})
         with self.store.transaction() as db:
             card = self._save(db, data, card_id, expected_version, source, author)
+        return self._evidence(card)
+
+    def save_preference(self, data, *, provenance, card_id=None, expected_version=None):
+        with self.store.transaction() as db:
+            card = self._save(db, data, card_id, expected_version, "user", "user", provenance=provenance)
         return self._evidence(card)
 
     def pin(self, card_id, pinned=True, *, expected_version=None):

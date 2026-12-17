@@ -1,6 +1,8 @@
 """Run user-supplied stage commands against frozen source snapshots."""
 
+import codecs
 import difflib
+import errno
 import fnmatch
 import hashlib
 import json
@@ -24,7 +26,10 @@ from .budget import DEFAULT_PAIRS, evaluation_shortfall
 from .prepare_env import validate_packages
 from .feedback import ToolProblem, brief, run_diagnostic
 from .history import log_text
-from .stages import contract_stages, read_report, read_stdout, validate_stdout_fields
+from .launch import ExecutionTrace, render, stage_command, validate_launcher
+from .launcher_artifacts import stage_launcher_artifact, validate_launcher_artifact
+from .measurements import frozen_header, record_units
+from .stages import PROTOCOL_FIELDS, contract_stages, read_report, read_stdout, validate_stdout_fields
 from . import wheels
 from .store import encode, new_id, now
 
@@ -80,11 +85,16 @@ class ProjectContract:
             raise ValueError("contract.metrics must be an array of {name, direction, unit}")
         self.metrics = list(metrics)
         target = data.get("target", "local")
+        if not isinstance(target, (str, dict)):
+            raise ToolProblem("invalid_target", "contract.target must be a target name or an object.",
+                              "Use a supported target or omit target for local execution.", execution_state="not_run")
         self.target = {"type": target} if isinstance(target, str) else dict(target)
+        if not isinstance(data.get("acceptance", {}), dict):
+            raise ToolProblem("invalid_acceptance", "contract.acceptance must be an object of comparison rules.",
+                              "Supply an object or omit acceptance. Keep the verification logic in the check.",
+                              execution_state="not_run")
         self.acceptance = dict(data.get("acceptance", {}))
-        self.protocol = {key: data[key] for key in
-                         ("input_set", "input_set_digest", "measurement_protocol", "repeat_spec", "environment_bindings",
-                          "trusted_execution", "trusted_execution_paths", "budget") if key in data}
+        self.protocol = {key: data[key] for key in PROTOCOL_FIELDS if key in data}
         self.bindings = self.protocol.get("environment_bindings", {})
         if not isinstance(self.bindings, dict) or any(
                 not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
@@ -103,8 +113,15 @@ class ProjectContract:
             self.target["packages"] = validate_packages(self.target["packages"])
             if self.target["packages"] and self.target["type"] == "custom":
                 raise ValueError("Custom launchers must provide their own dependencies")
-        if self.target["type"] == "custom" and "{command}" not in str(self.target.get("command", "")):
-            raise ValueError("Custom target requires a command containing {command}")
+        launcher = self.target.get("stage_launcher")
+        if self.target["type"] == "custom":
+            if "stage_launcher" in self.target:
+                raise ValueError("A custom target already has a launcher. Use target.command only.")
+            launcher = self.target.get("command")
+            validate_launcher(launcher, custom=True)
+        elif "stage_launcher" in self.target:
+            validate_launcher(launcher)
+        validate_launcher_artifact(self.target)
         if self.target["type"] == "ssh" and (not self.target.get("host") or self.target["host"].startswith("-")):
             raise ValueError("SSH target requires an OpenSSH destination")
         if not self.stages or any(not isinstance(name, str) or not name or PurePosixPath(name).name != name or name in {"..", "."}
@@ -115,6 +132,9 @@ class ProjectContract:
             if not (isinstance(command, str) and command.strip() or isinstance(command, list) and
                     command and all(isinstance(argument, str) for argument in command)):
                 raise ValueError(f"Stage {name} requires a command string or argument array")
+            if isinstance(launcher, list) and "{argv}" in launcher and not isinstance(command, list):
+                raise ToolProblem("stage_requires_argv", f"Stage {name} requires an argument array with this launcher.",
+                                  "Use an array for the stage. For a shell program pass its interpreter and script explicitly.")
             if isinstance(stage, dict):
                 if "script" in stage:
                     if (not isinstance(stage["script"], str) or not stage["script"].strip()
@@ -135,14 +155,23 @@ class ProjectContract:
         names = {metric["name"] for metric in self.metrics}
         if len(names) != len(self.metrics) or any(m.get("direction") not in {"min", "max", "lower", "higher"} for m in self.metrics):
             raise ValueError("Metrics require unique names and a min or max direction")
-        for name, stage in self.stages.items():
+        for index, (name, stage) in enumerate(self.stages.items()):
             if isinstance(stage, dict) and "stdout_json" in stage:
-                validate_stdout_fields(stage, names, stage.get("verify", name == "verify"))
-        if "primary_metric" in self.acceptance and self.acceptance["primary_metric"] not in names:
-            raise ValueError("Primary metric must be declared in metrics")
+                path = f"[{index}]" if isinstance(data.get("stages"), list) else f".{name}"
+                validate_stdout_fields(stage, names, stage.get("verify", name == "verify"),
+                                       field=f"arguments.contract.stages{path}.stdout_json")
+        if "primary_metric" in self.acceptance and (not isinstance(self.acceptance["primary_metric"], str)
+                                                     or self.acceptance["primary_metric"] not in names):
+            raise ToolProblem("unknown_primary_metric", "Primary metric must be declared in metrics.",
+                              "Use a declared metric name for contract.acceptance.primary_metric or omit the field.",
+                              available_metrics=sorted(names), execution_state="not_run")
         pairs = self.acceptance.get("paired_pairs", 0)
         if type(pairs) is not int or pairs < 0:
-            raise ValueError("paired_pairs must be a nonnegative integer")
+            raise ToolProblem("invalid_pair_count", "contract.acceptance.paired_pairs must be a nonnegative integer.",
+                              "Give the number of reference/candidate pairs as an integer or omit paired_pairs.",
+                              argument_issues=[{"field": "arguments.contract.acceptance.paired_pairs", "kind": "type",
+                                                "expected_types": ["integer"], "limits": {"minimum": 0}}],
+                              execution_state="not_run")
         if self.acceptance.get("comparison_anchor", "champion") not in {"champion", "baseline"}:
             raise ValueError("comparison_anchor must be champion or baseline")
         if type(self.acceptance.get("require_comparison_context", False)) is not bool:
@@ -183,7 +212,7 @@ class ProjectContract:
     def allows(self, relative):
         parts = PurePosixPath(Path(relative).as_posix()).parts
         scoped = tuple(os.path.normcase(part) for part in parts)
-        return bool(relative_path(relative) and scoped and scoped[0] not in {".git", "ascendfirst.json"}
+        return bool(relative_path(relative) and scoped and ".git" not in scoped and scoped[0] != "ascendfirst.json"
                     and not any(scoped[:len(path)] == path for path in self.trusted)
                     and any(matches(parts, PurePosixPath(pattern).parts) for pattern in self.writable))
 
@@ -204,12 +233,10 @@ def relative_path(path):
 
 
 @contextmanager
-def device_lock(path, cancel=None):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as lock:
-        if not lock.tell():
-            lock.write(b"\0")
-            lock.flush()
+def device_lock(path, cancel=None, *, inspect=False):
+    if not inspect:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("r+b" if inspect else "a+b") as lock:
         while True:
             if cancel and cancel():
                 raise InterruptedError("Evaluation cancelled")
@@ -223,7 +250,14 @@ def device_lock(path, cancel=None):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
+                if inspect:
+                    raise BlockingIOError from None
                 time.sleep(0.05)
+        # An observer can lock byte zero as soon as an empty file is
+        # visible. On Windows even initialization must own that range.
+        if not inspect and not os.fstat(lock.fileno()).st_size:
+            lock.write(b"\0")
+            lock.flush()
         yield
 
 
@@ -300,17 +334,65 @@ class WindowsJob:
 
 WINDOWS_BOOTSTRAP = """
 import json, os, subprocess, sys, time
-gate, spec = sys.argv[1:]
+gate, spec, *receipt = sys.argv[1:]
 while not os.path.isfile(gate):
     time.sleep(.01)
 command = json.loads(spec)
-raise SystemExit(subprocess.call(command, shell=isinstance(command, str)))
+if not receipt:
+    raise SystemExit(subprocess.call(command, shell=isinstance(command, str)))
+try:
+    process = subprocess.Popen(command, shell=isinstance(command, str))
+except (OSError, ValueError):
+    with open(receipt[0], 'x'):
+        pass
+    raise
+raise SystemExit(process.wait())
 """
 
 
-def run_command(command, cwd, timeout=None, cancel=None, *, stdin=None, stdout=None, env=None, log_dir=None):
+COMMAND_OUTPUT_LIMIT_BYTES = 1024 * 1024
+
+
+# Head/tail allocation adapted from iCode's BoundedCapture (Apache-2.0).
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# https://gitcode.com/openJiuwen/iCode/blob/02690fea48a155a5767450d125416eb376ca7a67/
+# src/chrys/foundation/platform/output_capture.py
+# Read from the existing seekable spool files in place of live output buffers.
+def _bounded_command_output(stream, limit):
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    if size <= limit:
+        return log_text(stream.read(size)), 0
+
+    head_size = limit // 3
+    tail_size = limit - head_size
+    head = stream.read(head_size)
+    stream.seek(size - tail_size)
+    tail = stream.read(tail_size)
+    omitted = size - len(head) - len(tail)
+
+    # A truncation boundary can cut both sides of a UTF-8 character.
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    tail_start = 0
+    while tail_start < min(3, len(tail)) and tail[tail_start] & 0xC0 == 0x80:
+        tail_start += 1
+    try:
+        before = decoder.decode(head, final=False)
+        after = tail[tail_start:].decode("utf-8")
+    except UnicodeDecodeError:
+        before, after = log_text(head), log_text(tail)
+    else:
+        omitted += len(decoder.getstate()[0]) + tail_start
+    return f"{before}\n[... {omitted} bytes omitted ...]\n{after}", omitted
+
+
+def run_command(command, cwd, timeout=None, cancel=None, *, stdin=None, stdout=None, env=None, log_dir=None,
+                 launcher_state=None, output_limit=None):
+    """Run a command, optionally bounding each returned stream while keeping requested log files complete."""
+    if output_limit is not None and (type(output_limit) is not int or output_limit <= 0):
+        raise ValueError("Command output limit must be a positive byte count")
     if cancel and cancel():
-        return {"exit_code": None, "stdout": "", "stderr": "", "timed_out": False, "cancelled": True}
+        return {"exit_code": None, "stdout": "", "stderr": "", "timed_out": False, "cancelled": True, "started": False}
     windows = os.name == "nt"
     env = {**(os.environ if env is None else env), "PYTHONDONTWRITEBYTECODE": "1"}
     env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -318,13 +400,28 @@ def run_command(command, cwd, timeout=None, cancel=None, *, stdin=None, stdout=N
     cleanup_error = None
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors, tempfile.TemporaryDirectory() as release:
         gate = Path(release) / "ready"
+        start_failed = Path(release) / "not-started"
         job = WindowsJob() if windows else None
         launch = [sys.executable, "-I", "-S", "-c", WINDOWS_BOOTSTRAP, str(gate), encode(command)] if job else command
+        if job and launcher_state is not None:
+            launch.append(str(start_failed))
         kwargs = {} if windows else {"start_new_session": True}
         try:
-            process = subprocess.Popen(launch, cwd=cwd, env=env, shell=isinstance(launch, str),
-                                       stdin=stdin if stdin is not None else subprocess.DEVNULL,
-                                       stdout=stdout if stdout is not None else output, stderr=errors, **kwargs)
+            if timeout is not None and timeout <= 0 and launcher_state is not None:
+                return {"exit_code": None, "stdout": "", "stderr": "", "timed_out": True, "cancelled": False, "started": False}
+            if launcher_state is not None:
+                launcher_state("unknown", "launcher_completion_unconfirmed")
+                if cancel and cancel():
+                    launcher_state("not_started", "launcher_cancelled_before_start")
+                    return {"exit_code": None, "stdout": "", "stderr": "", "timed_out": False, "cancelled": True, "started": False}
+            try:
+                process = subprocess.Popen(launch, cwd=cwd, env=env, shell=isinstance(launch, str),
+                                           stdin=stdin if stdin is not None else subprocess.DEVNULL,
+                                           stdout=stdout if stdout is not None else output, stderr=errors, **kwargs)
+            except (OSError, ValueError):
+                if launcher_state is not None:
+                    launcher_state("not_started", "launcher_could_not_start")
+                raise
             deadline = time.monotonic() + float(timeout) if timeout is not None else math.inf
             try:
                 if job:
@@ -346,21 +443,53 @@ def run_command(command, cwd, timeout=None, cancel=None, *, stdin=None, stdout=N
                     cleanup_error = terminate(process)
             except BaseException:
                 cleanup_error = terminate(process)
+                if launcher_state is not None and job and not gate.exists():
+                    launcher_state("not_started", "launcher_could_not_start")
                 raise
             finally:
-                process.wait(timeout=10)
+                try:
+                    process.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    if launcher_state is None:
+                        raise
+                    cleanup_error = str(exc)
+            if launcher_state is not None:
+                code = process.returncode
+                if start_failed.exists():
+                    launcher_state("not_started", "launcher_could_not_start")
+                elif cleanup_error or code is None:
+                    launcher_state("unknown", "process_cleanup_unconfirmed")
+                elif timed_out or cancelled:
+                    launcher_state("unknown", "launcher_cancelled" if cancelled else "launcher_timed_out")
+                elif code < 0 or (windows and code >= 0xC0000000):
+                    launcher_state("unknown", "launcher_terminated")
+                else:
+                    launcher_state("confirmed", "launcher_exited")
         finally:
             if job:
                 job.close()
-        output.seek(0)
-        errors.seek(0)
-        raw_out, raw_err = output.read(), errors.read()
-        if log_dir is not None:
-            log_dir.mkdir(parents=True, exist_ok=True)
-            (log_dir / "stdout").write_bytes(raw_out)
-            (log_dir / "stderr").write_bytes(raw_err)
-        result = {"exit_code": process.returncode, "stdout": log_text(raw_out),
-                  "stderr": log_text(raw_err), "timed_out": timed_out, "cancelled": cancelled,
+        if output_limit is None:
+            output.seek(0)
+            errors.seek(0)
+            raw_out, raw_err = output.read(), errors.read()
+            if log_dir is not None:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                (log_dir / "stdout").write_bytes(raw_out)
+                (log_dir / "stderr").write_bytes(raw_err)
+            captured = {"stdout": log_text(raw_out), "stderr": log_text(raw_err)}
+        else:
+            captured = {}
+            if log_dir is not None:
+                log_dir.mkdir(parents=True, exist_ok=True)
+            for name, stream in (("stdout", output), ("stderr", errors)):
+                if log_dir is not None:
+                    stream.seek(0)
+                    with (log_dir / name).open("wb") as logfile:
+                        shutil.copyfileobj(stream, logfile)
+                captured[name], omitted = _bounded_command_output(stream, output_limit)
+                if omitted:
+                    captured[f"{name}_omitted_bytes"] = omitted
+        result = {"exit_code": process.returncode, **captured, "timed_out": timed_out, "cancelled": cancelled,
                   "cleanup_mode": "windows_job" if windows else "posix_process_group"}
         if cleanup_error:
             result["cleanup_error"] = cleanup_error
@@ -380,21 +509,39 @@ def research_contract(contract):
     public["verification_stages"] = [name for name, step in contract.get("stages", {}).items()
                                      if (step.get("verify", name == "verify") if isinstance(step, dict)
                                          else name == "verify")]
+    target_type = target.get("type")
+    if target_type in ("ssh", "custom"):
+        public["draft_location"] = "local_ticket_draft"
+        public["evaluation_location"] = "approved_ssh_target" if target_type == "ssh" else "configured_wrapper"
+    if target.get("stage_launcher"):
+        public["target"]["stage_launcher"] = "per_stage_argv"
     return public
 
 
-def files(root, exclude=None):
+def _omit_snapshot_entry(path, exclude, project):
+    # Repository internals are not user source. Inside a private draft,
+    # unexpected files must remain visible to the grant and integrity checks.
+    return path == exclude or (project and os.path.normcase(path.name) == ".git")
+
+
+def files(root, exclude=None, *, checkpoint=None, project=False):
     for directory, dirs, names in os.walk(root):
+        if checkpoint is not None:
+            checkpoint()
         folder = Path(directory)
         for name in dirs[:]:
+            if checkpoint is not None:
+                checkpoint()
             path = folder / name
-            if path == exclude or (folder == root and name == ".git" and exclude is not None):
+            if _omit_snapshot_entry(path, exclude, project):
                 dirs.remove(name)
             elif path.is_symlink() or path.resolve() != path:
                 raise ValueError(f"Directory links are unsupported in snapshots: {path}")
         for name in names:
+            if checkpoint is not None:
+                checkpoint()
             path = folder / name
-            if folder == root and name == ".git" and exclude is not None:
+            if _omit_snapshot_entry(path, exclude, project):
                 continue
             safe_path(root, path)
             if path.is_symlink() or not path.is_file():
@@ -402,9 +549,9 @@ def files(root, exclude=None):
             yield path.relative_to(root).as_posix(), path
 
 
-def manifest(root, exclude=None):
+def manifest(root, exclude=None, *, project=False):
     entries = {}
-    for name, path in files(root, exclude):
+    for name, path in files(root, exclude, project=project):
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -417,20 +564,59 @@ def source_identity(entries):
     return digest(entries)
 
 
-def copy_snapshot(root, destination, exclude=None):
-    for _ in files(root, exclude):
+class WorkspacePreparationCancelled(RuntimeError):
+    """A cancellation before a command could run in its workspace."""
+
+
+def copy_snapshot(root, destination, exclude=None, *, cancel=None, project=False):
+    def checkpoint():
+        if cancel and cancel():
+            # shutil.copytree collects OSError and continues with siblings.
+            raise WorkspacePreparationCancelled("Working copy cancelled before launch.")
+
+    checkpoint()
+    for _ in files(root, exclude, checkpoint=checkpoint if cancel else None, project=project):
         pass
 
     def ignore(directory, names):
+        checkpoint()
         folder = Path(directory)
-        return [name for name in names if folder / name == exclude or
-                (exclude is not None and folder == root and name == ".git")]
+        return [name for name in names if _omit_snapshot_entry(folder / name, exclude, project)]
 
-    shutil.copytree(root, destination, ignore=ignore)
+    def copy_file(source, target):
+        checkpoint()
+        return shutil.copy2(source, target)
+
+    shutil.copytree(root, destination, ignore=ignore, copy_function=copy_file if cancel else shutil.copy2)
+    checkpoint()
+
+
+def publish_snapshot(source, destination, *, cancel=None):
+    """Publish a prepared directory at a fresh path, allowing short Windows sharing delays."""
+    for retry_after in (0.025, 0.05, 0.1, None):
+        if cancel and cancel():
+            raise InterruptedError("Snapshot publication cancelled")
+        if os.path.lexists(destination):
+            raise FileExistsError(errno.EEXIST, "Snapshot destination already exists", destination)
+        try:
+            source.rename(destination)
+            return
+        except OSError as error:
+            if retry_after is None or getattr(error, "winerror", None) not in (5, 32, 33) or os.path.lexists(destination):
+                raise
+        time.sleep(retry_after)
 
 
 def protected(contract, entries):
     return {name: digest for name, digest in entries.items() if not contract.allows(name)}
+
+
+def text_diff(name, before, after):
+    """Match the exported diff, including files with no trailing newline."""
+    lines = difflib.unified_diff((before or "").splitlines(True), (after or "").splitlines(True),
+                                 f"a/{name}" if before is not None else "/dev/null",
+                                 f"b/{name}" if after is not None else "/dev/null")
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
 
 
 def source_diff(before, after, old, new):
@@ -439,22 +625,13 @@ def source_diff(before, after, old, new):
         if old.get(name) == new.get(name):
             continue
         try:
-            left = (before / name).read_bytes().decode("utf-8") if name in old else ""
-            right = (after / name).read_bytes().decode("utf-8") if name in new else ""
+            left = (before / name).read_bytes().decode("utf-8") if name in old else None
+            right = (after / name).read_bytes().decode("utf-8") if name in new else None
         except UnicodeDecodeError:
             result.append(f"Binary file changed: {name}\n")
         else:
-            lines = difflib.unified_diff(left.splitlines(True), right.splitlines(True),
-                                         f"a/{name}" if name in old else "/dev/null",
-                                         f"b/{name}" if name in new else "/dev/null")
-            result.extend(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
+            result.append(text_diff(name, left, right))
     return "".join(result)
-
-
-def render(template, values):
-    def substitute(text):
-        return re.sub(r"\{(\w+)\}", lambda match: str(values.get(match[1], match[0])), text)
-    return substitute(template) if isinstance(template, str) else [substitute(arg) for arg in template]
 
 
 def unpack(archive, destination):
@@ -475,9 +652,10 @@ def unpack(archive, destination):
                 raise ValueError(f"Unsupported entry in evaluation archive: {member.name}")
 
 
-def evaluation_env(contract):
+def evaluation_env(contract, *, target_env=None):
     inherited = {key: value for key, value in os.environ.items() if key.upper() in ENV_KEYS | BUILD_PATHS}
-    return {**inherited, **contract.target.get("env", {}), "PYTHONDONTWRITEBYTECODE": "1"}
+    configured = contract.target.get("env", {}) if target_env is None else target_env
+    return {**inherited, **configured, "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 class EvaluationBlocked(RuntimeError):
@@ -491,23 +669,42 @@ class ProtectedChange(ValueError):
 class BaselineUnavailable(EvaluationBlocked):
     def __init__(self, run):
         self.run = run
-        self.diagnostic = run_diagnostic(run)
+        self.diagnostic = run_diagnostic(run, include_stderr=True)
         detail = self.diagnostic
         stage = detail.get("stage") or detail.get("preparation", {}).get("step")
         names = detail.get("preparation", {}).get("packages") or []
         location = (f" at {stage}" if stage else "") + (f" ({', '.join(map(str, names))[:160]})" if names else "")
         super().__init__(f"Baseline unavailable: {run['status']}{location}. {detail['error']}")
+        cleanup = run["evidence"].get("cleanup", {})
+        details = {"run_id": run["id"], "baseline_status": run["status"]}
+        if cleanup.get("kind") == "launcher" and cleanup.get("status") == "unknown":
+            details["cleanup"] = cleanup
+        self.tool_problem = ToolProblem("baseline_unavailable", "A baseline failure is already recorded.",
+                                        "Inspect the recorded run with read_run before deciding how to continue.",
+                                        **details)
 
 
 class CleanupUnknown(EvaluationBlocked):
     pass
 
 
+def _local_launcher(target):
+    return target["type"] == "custom" or (target["type"] == "local" and bool(target.get("stage_launcher")))
+
+
 def ssh_client(host):
     # Windows OpenSSH exits 255 without diagnostics when PROGRAMDATA is absent.
     keys = ENV_KEYS | {"SSH_AUTH_SOCK", "PROGRAMDATA"}
     env = {key: value for key, value in os.environ.items() if key.upper() in keys}
-    return ["ssh", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15", host], env
+    return ["ssh", "-a", "-x", "-o", "ClearAllForwardings=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15", host], env
+
+
+class SshRoute(str):
+    def __new__(cls, identity, resource):
+        value = super().__new__(cls, identity)
+        value.resource = resource
+        return value
 
 
 def ssh_route(host):
@@ -522,7 +719,13 @@ def ssh_route(host):
               if line.partition(" ")[0] in fields]
     if not any(line.startswith("hostname ") for line in routes):
         raise OSError("OpenSSH returned no destination")
-    return digest(routes)
+    effective = dict(line.split(" ", 1) for line in routes)
+    # Route pins cover transport and account details. Resource locks follow the destination.
+    endpoint = {"hostname": effective["hostname"].strip().casefold().rstrip("."),
+                "port": effective.get("port", "22").strip()}
+    if not endpoint["hostname"]:
+        raise OSError("OpenSSH returned no destination")
+    return SshRoute(digest(routes), "ssh:" + digest(endpoint))
 
 
 def _prepare_packages(packages, paths, env, run, *, stage=None):
@@ -594,67 +797,110 @@ def _prepare_packages(packages, paths, env, run, *, stage=None):
 
 
 @contextmanager
-def execution(contract, directory, cancel, deadline=math.inf):
+def execution(contract, directory, cancel, deadline=math.inf, trace=None, *, diagnostic_id=None):
+    from .ssh_lifecycle import observe_group, supervised_command
+
     source = directory / "source"
     target = contract.target
-    packages = target.get("packages", [])
+    trace = trace or ExecutionTrace(target["type"])
+    packages = target.get("packages", []) if diagnostic_id is None else []
+    target_env = target.get("env", {})
+    if diagnostic_id is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", diagnostic_id):
+            raise ValueError("Invalid diagnostic receipt.")
+        # Do not give evaluation-only variables to an ad hoc diagnostic.
+        paths_allowed = BUILD_PATHS | {"PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "ASCEND_HOME_PATH",
+                                       "ASCEND_OPP_PATH", "ASCEND_AICPU_PATH", "ASCEND_TOOLKIT_HOME",
+                                       "ASCEND_RT_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES", "LANG", "LC_ALL"}
+        target_env = {key: value for key, value in target_env.items() if key in paths_allowed}
 
     def remaining(timeout):
         return max(0, min(timeout, deadline - time.time()))
 
     if target["type"] != "ssh":
-        def invoke(command, timeout, extra=None, log_dir=None):
-            if target["type"] == "custom":
-                wrapper = target["command"]
-                if not isinstance(command, str):
-                    join = subprocess.list2cmdline if os.name == "nt" else shlex.join
-                    command = join(command)
-                command = render(wrapper, {**paths, **(extra or {}), "command": command})
-            return run_command(command, source, remaining(timeout), cancel, env=env, log_dir=log_dir)
+        def invoke(command, timeout, extra=None, log_dir=None, **options):
+            return run_command(command, source, remaining(timeout), cancel, env=env, log_dir=log_dir, **options)
 
-        env = evaluation_env(contract)
+        trace.begin("prepare")
+        env = evaluation_env(contract, target_env=target_env)
         paths = {"source_dir": str(source), "work_dir": str(directory), "python": target.get("python") or sys.executable}
-        _prepare_packages(packages, paths, env, lambda cmd: run_command(
-            cmd, directory, remaining(180), cancel, env=env))
+        _prepare_packages(packages, paths, env, lambda cmd: trace.observe(run_command(
+            cmd, directory, remaining(180), cancel, env=env)))
         yield paths, invoke, lambda: None
         return
 
-    if target.get("route_digest") and ssh_route(target["host"]) != target["route_digest"]:
-        raise OSError("The SSH destination changed since approval. Select and inspect it again.")
+    # No remote workspace exists before the first transport attempt. Failure of
+    # the local route check must not leave the approved resource quarantined.
+    trace.cleanup = {"status": "not_started"}
+    if cancel and cancel():
+        raise OSError("SSH execution was cancelled before connecting.")
+    if deadline <= time.time():
+        trace.observe({"timed_out": True})
+        raise TimeoutError("SSH execution deadline passed before connecting.")
+    if target.get("route_digest"):
+        try:
+            route = ssh_route(target["host"])
+        except subprocess.TimeoutExpired:
+            raise OSError("OpenSSH timed out while resolving the approved destination.") from None
+        if route != target["route_digest"]:
+            raise OSError("The SSH destination changed since approval. Select and inspect it again.")
     ssh, ssh_env = ssh_client(target["host"])
     unknown = False
     receipt_data = {"status": "unknown"}
     # The remote lock name follows the configured physical identity, even when SSH aliases differ.
-    resource = target.get("resource_id", target["host"])
+    resource = target.get("resource_id") or target.get("observed_resource_id") or target["host"]
     lock = f'"$HOME"/.ascendfirst-eval-{digest(resource)[:24]}.lock'
 
-    def attempt(command, timeout, **kwargs):
+    def attempt(command, timeout, *, payload=False, **kwargs):
         nonlocal unknown
+        cancelled = bool(cancel and cancel())
+        budget = remaining(timeout)
+        if payload and math.isinf(budget):
+            budget = 300
+        if cancelled or budget <= 0:
+            return trace.observe({"exit_code": None, "stdout": "", "stderr": "", "cancelled": cancelled,
+                                  "timed_out": not cancelled, "started": False})
+        if unknown:
+            raise CleanupUnknown("SSH resource cleanup could not be verified")
+        token = f"ascendfirst-group:{new_id()}" if payload else None
+        if payload:
+            command = supervised_command(lock, remote, command, budget, token)
+        trace.cleanup = receipt_data
         try:
-            result = run_command([*ssh, command], directory, remaining(timeout), cancel, env=ssh_env, **kwargs)
+            result = run_command([*ssh, command], directory, budget, cancel, env=ssh_env, **kwargs)
         except OSError:
             unknown = True
             raise
+        if result.get("started") is False:
+            if remote is None:
+                trace.cleanup = {"status": "not_started"}
+            return trace.observe(result)
         if result.get("timed_out") or result.get("cancelled") or result.get("cleanup_error") or result.get("exit_code") == 255:
             unknown = True
-        return result
+        if payload and not unknown:
+            observe_group(result, token)
+            unknown = bool(result.get("cleanup_error"))
+        return trace.observe(result)
 
     def transport(command, **kwargs):
         result = attempt(command, 60, **kwargs)
         if result["exit_code"] != 0:
-            raise OSError(result["stderr"] or "SSH transport failed")
+            reason = result["stderr"].replace(target["host"], "[target]") or "SSH transport failed"
+            raise OSError(brief(reason))
         return result["stdout"]
 
     remote = None
     archive = directory / "transfer.tar"
     try:
-        prefix = f"/tmp/ascendfirst-{new_id()}."
+        trace.begin("create_workspace")
+        prefix = f"/tmp/ascendfirst-{diagnostic_id or new_id()}."
         remote = transport(f"mktemp -d {prefix}XXXXXXXX").strip()
         if not re.fullmatch(re.escape(prefix) + r"[A-Za-z0-9]{8}", remote):
             remote = None
             unknown = True
             raise OSError("SSH target did not return an absolute temporary path")
         quoted = shlex.quote(remote)
+        trace.begin("upload")
         programs = directory / "programs"
         scripts = manifest(programs)
         with tarfile.open(archive, "w") as tar:
@@ -666,17 +912,18 @@ def execution(contract, directory, cancel, deadline=math.inf):
         with archive.open("rb") as stream:
             transport(f"tar -xmf - -C {quoted}", stdin=stream)
 
-        env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", **target.get("env", {})}
+        env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", **target_env}
 
-        def invoke(command, timeout, extra=None, log_dir=None, *, cwd="source"):
+        def invoke(command, timeout, extra=None, log_dir=None, *, cwd="source", output_limit=None):
             shell = command if isinstance(command, str) else shlex.join(command)
             values = shlex.join([f"{name}={value}" for name, value in env.items()])
-            script = shlex.quote(f"cd {quoted}/{cwd} && exec env -i {values} sh -c {shlex.quote(shell)}")
-            result = attempt(f"flock -n {lock} sh -c {script}", timeout, log_dir=log_dir)
+            script = f"cd {quoted}/{cwd} && exec env -i {values} sh -c {shlex.quote(shell)}"
+            options = {} if output_limit is None else {"output_limit": output_limit}
+            result = attempt(script, timeout, payload=True, log_dir=log_dir, **options)
             # Jump hosts can print their address on stderr even with LogLevel=ERROR.
             result["stderr"] = re.sub(r"(?m)^Warning: Permanently added .*? to the list of known hosts\.\s*",
                                       "", result["stderr"])
-            if log_dir is not None and (log_dir / "stderr").exists():
+            if output_limit is None and log_dir is not None and (log_dir / "stderr").exists():
                 (log_dir / "stderr").write_bytes(result["stderr"].encode("utf-8"))
             return result
 
@@ -705,15 +952,26 @@ def execution(contract, directory, cancel, deadline=math.inf):
                 lambda cmd, cwd, clean_env: run_command(cmd, cwd, remaining(180), cancel, env=clean_env),
                 lambda stream: transport(f"tar -xmf - -C {quoted}", stdin=stream))
 
+        trace.begin("prepare")
         _prepare_packages(packages, paths, env, lambda cmd: invoke(cmd, 180, cwd="."), stage=stage_wheels)
         yield paths, invoke, retrieve
+    except (OSError, ValueError, TypeError, OverflowError, tarfile.TarError) as exc:
+        trace.fail(exc)
+        raise
     finally:
+        trace.begin("cleanup")
         if remote is not None:
             receipt = f"ascendfirst-cleanup:{new_id()}"
-            # A receipt alone cannot establish that a disconnected stage exited.
-            command = shlex.quote(f"rm -rf -- {shlex.quote(remote)} && printf '%s\\n' {receipt}")
+            # A live supervisor retains its marker until its group is gone.
+            # A later cleanup receipt cannot establish a disconnected stage exited.
+            command = shlex.quote(f'for marker in {quoted}/.ssh-run.*; do [ ! -d "$marker" ] || exit 1; done; '
+                                  f"rm -rf -- {quoted} && printf '%s\\n' {receipt}")
+            removal = f"sh -c {command}"
+            if unknown:
+                removal = f"flock -n {lock} {removal}"
             try:
-                cleanup = run_command([*ssh, f"flock -n {lock} sh -c {command}"], directory, 10, env=ssh_env)
+                cleanup = run_command([*ssh, removal], directory, 10, env=ssh_env)
+                trace.observe(cleanup)
                 unknown = (unknown or cleanup["exit_code"] != 0 or cleanup.get("cleanup_error") or
                            cleanup["stdout"].strip() != receipt)
                 if not unknown:
@@ -721,6 +979,7 @@ def execution(contract, directory, cancel, deadline=math.inf):
             except OSError:
                 unknown = True
         if unknown:
+            trace.fail("SSH resource cleanup could not be verified")
             raise CleanupUnknown("SSH resource cleanup could not be verified")
 
 
@@ -751,10 +1010,18 @@ def _paired_observations(samples):
 
 
 def _context_issues(observations, required=False):
+    issues = []
+    units = None
+    for label, result in observations:
+        issues.extend(f"{label}: {error}" for error in result.get("unit_issues", ()))
+        reported = result.get("unit_overrides", {})
+        if units is None:
+            units = reported
+        elif units != reported:
+            issues.append(f"{label} has different reported metric units")
     if not required and not any("comparison_context" in result or result.get("comparison_context_errors")
                                 for _, result in observations):
-        return []
-    issues = []
+        return issues
     expected = None
     for label, result in observations:
         issues.extend(f"{label}: {error}" for error in result.get("comparison_context_errors", ()))
@@ -762,6 +1029,21 @@ def _context_issues(observations, required=False):
         if not isinstance(context, dict) or not context:
             issues.append(f"{label} has no observed comparison context")
             continue
+        # A verification stage cannot attest to a separate timing run. The last
+        # report of each metric supplies its value in run_snapshot, so check the
+        # same producer here, including when re-checking an archived sample.
+        pending = set(result.get("metrics", {}))
+        for step in reversed(result.get("stages") or ()):
+            report = step.get("report") if isinstance(step, dict) else None
+            if not isinstance(report, dict) or not isinstance(report.get("metrics"), dict):
+                continue
+            supplied = pending.intersection(report["metrics"])
+            if not supplied:
+                continue
+            if not report.get("comparison_context"):
+                names = ", ".join(sorted(supplied))
+                issues.append(f"{label}: {step.get('name', 'stage')} reported {names} without its own comparison_context")
+            pending.difference_update(supplied)
         actual = digest(context)
         if expected is None:
             expected = actual
@@ -853,13 +1135,15 @@ def _source_change(expected, observed):
 
 def validate_draft_files(contract, files):
     if not isinstance(files, dict):
-        raise ToolProblem("invalid_files", "files must be an object.", "Map writable file paths to source text.")
+        raise ToolProblem("invalid_files", "files must be an object.", "Map writable file paths to source text.",
+                          execution_state="not_run")
     for name, content in files.items():
         if not isinstance(name, str) or not contract.allows(name):
             raise ToolProblem("protected_file", f"Cannot override {name!r}.",
-                              "Use only approved writable paths.", writable=contract.writable)
+                              "Use only approved writable paths.", writable=contract.writable, execution_state="not_run")
         if not isinstance(content, str):
-            raise ToolProblem("invalid_files", f"Expecting text for {name}.", "Supply the entire file as a string.")
+            raise ToolProblem("invalid_files", f"Expecting text for {name}.", "Supply the entire file as a string.",
+                              execution_state="not_run")
 
 
 def apply_draft_files(contract, snapshot, grant, files):
@@ -884,21 +1168,27 @@ class Probe:
         steps = list(contract.stages)
         if self.through not in steps:
             raise ToolProblem("unknown_stage", "No such diagnostic stop stage.",
-                              "Use a stage name from this contract or omit through_stage.", stages=steps)
+                              "Use a stage name from this contract or omit through_stage.", stages=steps,
+                              execution_state="not_run")
         entries = apply_draft_files(contract, snapshot, grant, self.files)
         prefix = steps[:steps.index(self.through) + 1]
         reduced = {key: contract.stages[key] for key in prefix}
         return ProjectContract({**contract.as_dict(), "stages": reduced}), entries
 
 
-def run_snapshot(contract, snapshot, sealed, directory, cancel, deadline=math.inf, preserve=None, on_start=None):
+def run_snapshot(contract, snapshot, sealed, directory, cancel, deadline=math.inf, preserve=None, on_start=None,
+                 on_launcher=None):
     evidence = {"status": "failed", "verified": False, "metrics": {}, "stages": []}
+    launcher = _local_launcher(contract.target)
+    if launcher:
+        evidence["cleanup"] = {"kind": "launcher", "target": contract.target["type"], "status": "not_started"}
     if cancel and cancel():
         return {**evidence, "status": "cancelled"}
     source = directory / "source"
     shutil.copytree(snapshot, source)
     frozen = manifest(source)
     remote = contract.target["type"] == "ssh"
+    trace = ExecutionTrace(contract.target["type"])
     checks = []
     try:
         if on_start is not None and not on_start():
@@ -913,19 +1203,22 @@ def run_snapshot(contract, snapshot, sealed, directory, cancel, deadline=math.in
                 if preserve is not None:
                     preserve(name, "script", payload)
         scripts = manifest(programs)
-        with execution(contract, directory, cancel, deadline) as (paths, invoke, retrieve):
+        with execution(contract, directory, cancel, deadline, trace) as (paths, invoke, retrieve):
             if remote:
                 evidence["cleanup"] = paths.pop("cleanup")
             if preparation := paths.pop("preparation", None):
                 evidence["preparation"] = preparation
                 if preparation.get("status") != "ready":
+                    trace.fail(preparation.get("error"))
                     evidence.update(status="environment_unavailable", error=preparation.get("error"))
                     return evidence
             for name, stage in contract.stages.items():
+                trace.begin("create_stage", name)
                 if cancel and cancel():
                     evidence["status"] = "cancelled"
                     break
                 if time.time() >= deadline:
+                    trace.fail("Run deadline reached before starting the stage")
                     evidence["status"] = "timed_out"
                     break
                 stage = stage if isinstance(stage, dict) else {"command": stage}
@@ -937,13 +1230,37 @@ def run_snapshot(contract, snapshot, sealed, directory, cancel, deadline=math.in
                 if remote:
                     created = invoke(["mkdir", "-p", stage_path], 30)
                     if created["exit_code"] != 0:
-                        raise OSError(created["stderr"] or "Could not create remote stage directory")
+                        raise OSError(brief(created["stderr"]) or "Could not create remote stage directory")
                 else:
                     Path(stage_path).mkdir(parents=True)
-                result = invoke(render(stage["command"], {**paths, **stage_vars}), timeout, stage_vars,
-                                log_dir=directory / "logs" / name)
+                trace.begin("run_stage", name)
+                command = stage_command(contract.target, stage["command"], {**paths, **stage_vars})
+                options = {}
+                if launcher:
+                    receipt_id = new_id()
+
+                    def record_launch(status, reason):
+                        receipt = {"kind": "launcher", "target": contract.target["type"], "status": status, "stage": name,
+                                   "receipt_id": receipt_id, "reason": reason}
+                        if on_launcher is not None:
+                            receipt = on_launcher(receipt)
+                        trace.cleanup = receipt
+
+                    options["launcher_state"] = record_launch
+                with stage_launcher_artifact(contract.target, command, directory) as reproduced:
+                    result = invoke(reproduced, timeout, stage_vars, log_dir=directory / "logs" / name, **options)
+                trace.observe(result)
                 step = {"name": name, **result}
                 evidence["stages"].append(step)
+                if result["exit_code"] != 0 or result["timed_out"] or result["cancelled"] or result.get("cleanup_error"):
+                    # Keep process output behind explicit diagnostic and artifact reads.
+                    trace.fail()
+                if launcher and trace.cleanup and trace.cleanup["status"] == "unknown":
+                    evidence["status"] = "cleanup_unknown"
+                    break
+                if launcher and trace.cleanup and trace.cleanup["reason"] == "launcher_could_not_start":
+                    evidence.update(status="environment_unavailable", error="The launcher executable could not start.")
+                    break
                 if result.get("cleanup_error"):
                     evidence["status"] = "cleanup_unknown"
                     break
@@ -960,14 +1277,19 @@ def run_snapshot(contract, snapshot, sealed, directory, cancel, deadline=math.in
                     if actual != frozen:
                         evidence["status"] = "protected_changed" if protected(contract, actual) != sealed else "snapshot_changed"
                         evidence.update(_source_change(frozen, actual))
+                        trace.fail()
                         break
                 if result["exit_code"] != 0:
                     break
+                trace.begin("read_report", name)
                 try:
                     if "stdout_json" in stage:
                         report = read_stdout(stage, result["stdout"])
                     elif remote:
                         report = invoke(["cat", stage_vars["result_path"]], 30)
+                        if report["exit_code"] == 255 or any(report.get(k) for k in ("timed_out", "cancelled", "cleanup_error")):
+                            trace.fail("Reading the remote stage report was interrupted.")
+                            raise OSError("Reading the remote stage report was interrupted.")
                         report = read_report(report["stdout"]) if report["exit_code"] == 0 else {}
                     else:
                         path = safe_path(directory, stage_vars["result_path"])
@@ -976,16 +1298,21 @@ def run_snapshot(contract, snapshot, sealed, directory, cancel, deadline=math.in
                         raise ValueError(f"{name} must report a JSON object")
                     encode(report)
                 except ValueError as exc:
+                    trace.fail(exc)
                     evidence.update(error=str(exc), report_error=True)
                     break
                 step["report"] = {key: report[key] for key in
-                                  ("verified", "status", "metrics", "clocks", "comparison_context") if key in report}
+                                  ("verified", "status", "metrics", "metric_units", "clocks", "comparison_context")
+                                  if key in report}
                 if report.get("status") == "environment_unavailable":
                     if report.get("verified") is True:
                         raise ValueError(f"{name} cannot verify a result with an unavailable environment")
                     error = report.get("error")
                     evidence.update(status="environment_unavailable", verified=False, metrics={},
                                     error=error if isinstance(error, str) else f"{name} reported an unavailable environment")
+                    trace.begin("run_stage", name)
+                    trace.observe(result)
+                    trace.fail(evidence["error"])
                     break
                 if "comparison_context" in report:
                     context = report["comparison_context"]
@@ -1013,12 +1340,16 @@ def run_snapshot(contract, snapshot, sealed, directory, cancel, deadline=math.in
                     if type(report.get("verified")) is not bool:
                         evidence.update(report_error=True, error=f"{name} did not report a boolean verified field "
                                         "in its result file. Exit code zero only confirms process completion.")
+                        trace.fail(evidence["error"])
                 if report.get("verified") is False:
                     # Keep project-specific observations, including keys unknown to this evaluator.
                     raw = result["stdout"] if "stdout_json" in stage else json.dumps(report, ensure_ascii=False)
                     step["report_excerpt"] = brief(raw)
                     if isinstance(report.get("error"), str):
                         evidence["error"] = report["error"]
+                    trace.begin("run_stage", name)
+                    trace.observe(result)
+                    trace.fail(evidence.get("error"))
                     break
             else:
                 evidence["verified"] = bool(checks) and all(checks)
@@ -1026,24 +1357,37 @@ def run_snapshot(contract, snapshot, sealed, directory, cancel, deadline=math.in
                 if evidence["verified"]:
                     evidence["status"] = "independent_reference_verified"
             if evidence["status"] not in {"cancelled", "timed_out", "cleanup_unknown"}:
+                trace.begin("retrieve")
                 returned = retrieve()
                 if remote and returned != frozen:
+                    trace.begin("validate")
+                    trace.fail()
                     evidence.update(status="snapshot_changed", verified=False, **_source_change(frozen, returned))
+        trace.begin("validate")
+        record_units(evidence, contract.metrics)
         if "preparation" in evidence and evidence.get("comparison_context"):
             evidence["comparison_context"] = {**evidence["comparison_context"],
                                               "packages": evidence["preparation"]["packages"]}
         if evidence["verified"] and (issue := _protocol_issue(contract, evidence)):
             evidence.setdefault("comparison_context_errors", []).append(issue)
         if protected(contract, manifest(source)) != sealed:
-            return {**evidence, "status": "protected_changed", "verified": False}
+            trace.fail()
+            evidence.update(status="protected_changed", verified=False)
     except ProtectedChange as exc:
+        trace.fail(exc)
         evidence.update(status="protected_changed", verified=False, error=str(exc))
     except CleanupUnknown as exc:
+        trace.fail(exc)
         evidence.update(status="cleanup_unknown", verified=False, error=str(exc))
     except (OSError, ValueError, TypeError, OverflowError, tarfile.TarError) as exc:
+        trace.fail(exc)
         status = "cancelled" if cancel and cancel() else "environment_unavailable" if isinstance(exc, OSError) else "failed"
         evidence.update(status=status, verified=False, error=str(exc))
     finally:
+        if trace.failure:
+            evidence["execution"] = trace.failure
+        if trace.cleanup is not None:
+            evidence["cleanup"] = trace.cleanup
         if preserve is not None:
             for step in evidence["stages"]:
                 name = step["name"]
@@ -1062,10 +1406,14 @@ def run_snapshot(contract, snapshot, sealed, directory, cancel, deadline=math.in
                             evidence.update(status="failed", verified=False, error=f"Missing artifact: {name}/{filename}")
                     except (OSError, ValueError) as exc:
                         evidence.update(status="protected_changed", verified=False, error=str(exc))
+        if launcher and trace.cleanup and trace.cleanup["status"] == "unknown":
+            trace.fail()
+            evidence.update(status="cleanup_unknown", verified=False,
+                            error="The launcher ended without confirming whether the submitted work has stopped.")
     return evidence
 
 
-def measurement_issues(contract, evidence, pairs):
+def measurement_issues(contract, evidence, pairs, *, missing=None):
     """Check evidence completeness independently of the promotion thresholds."""
     if evidence.get("status") != VERIFIED or evidence.get("verified") is not True:
         return ["Independent correctness verification did not pass"]
@@ -1074,8 +1422,13 @@ def measurement_issues(contract, evidence, pairs):
 
     def metric_issues(result, label):
         metrics = result["metrics"]
-        return [f"{label} is missing finite metric {name}" for name in names
-                if type(metrics.get(name)) not in {int, float} or not math.isfinite(metrics[name])]
+        mixed = result.get("mixed_metric_units", ())
+        absent = [name for name in names
+                  if name not in mixed and (type(metrics.get(name)) not in {int, float} or not math.isfinite(metrics[name]))]
+        if missing is not None:
+            missing.update(absent)
+        return ([f"{label} is missing finite metric {name}" for name in absent]
+                + [f"{label} cannot aggregate {name} across different units" for name in mixed])
 
     issues = metric_issues(evidence, "Run")
     required = (observed_context_required(contract) if pairs else
@@ -1276,18 +1629,164 @@ class Evaluator:
         deadline = self.store.ticket_deadline(ticket)
         return math.inf if deadline is None else deadline
 
-    @contextmanager
-    def _resource(self, contract, cancel):
-        target = contract.target
-        physical = target.get("resource_id")
+    def _resource_paths(self, target):
+        physical = target.get("resource_id") or target.get("observed_resource_id")
         root = self.lock_dir if physical else self.state_dir / "locks"
         fallback = {"type": target["type"], "host": target.get("host")}
         identity = digest(physical or fallback)
-        marker = root / f"{identity}.unknown"
-        with device_lock(root / f"{identity}.lock", cancel):
+        return physical, root / f"{identity}.lock", root / f"{identity}.unknown"
+
+    def resource_status(self, target):
+        _, lock, marker = self._resource_paths(target)
+        if not _local_launcher(target) and marker.is_file():
+            return "cleanup_unknown"
+        try:
+            with device_lock(lock, inspect=True):
+                return "cleanup_unknown" if marker.is_file() else "no_workspace_run"
+        except FileNotFoundError:
+            return "cleanup_unknown" if marker.is_file() else "no_workspace_run"
+        except BlockingIOError:
+            return "in_use"
+        except OSError:
+            return "unknown"
+
+    @contextmanager
+    def _resource(self, contract, cancel):
+        physical, lock, marker = self._resource_paths(contract.target)
+        with device_lock(lock, cancel):
             if marker.is_file():
+                try:
+                    receipt = self._launcher_record(marker)
+                except (OSError, ValueError):
+                    receipt = None
+                if receipt and receipt.get("kind") == "launcher":
+                    owner = self.store.run(receipt.get("run_id"))
+                    cleanup = {"kind": "launcher", "status": "unknown", "resource_id": physical}
+                    if owner and owner["ticket_id"] == receipt.get("ticket_id"):
+                        for key in ("ticket_id", "run_id", "receipt_id", "reason"):
+                            if key in receipt:
+                                cleanup[key] = receipt[key]
+                    raise ToolProblem("cleanup_unknown", "Evaluation resource is quarantined pending confirmed cleanup.",
+                                      "Have the workspace operator verify the previous launcher job has ended before retrying.",
+                                      execution_state="not_run", cleanup=cleanup).as_exception(CleanupUnknown)
                 raise CleanupUnknown("Evaluation resource is quarantined pending confirmed cleanup")
             yield physical, marker
+
+    @staticmethod
+    def _launcher_record(path):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        if not isinstance(record, dict):
+            raise ValueError("Invalid launcher cleanup receipt")
+        return record
+
+    @staticmethod
+    def _write_launcher_record(path, record):
+        handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+        temporary = Path(handle.name)
+        try:
+            with handle:
+                handle.write(encode(record) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def launcher_cleanup(self, ticket_id, run_id, resolution=None):
+        """Allow an operator to attest terminal external work for the originating run."""
+        run = self.store.run(run_id)
+        if run is None or run["ticket_id"] != ticket_id:
+            raise FileNotFoundError("Run not found for this ticket")
+        location = run["evidence"].get("launcher_resource", {})
+        owner = {"kind": "launcher", "ticket_id": ticket_id, "run_id": run_id}
+        audit_path = self._directory(ticket_id) / "runs" / run_id / "launcher-cleanup.json"
+        return self._resolve_cleanup(location, owner, audit_path, resolution)
+
+    def command_cleanup(self, ticket_id, command_id, resolution=None):
+        """Only the operator can resolve an unconfirmed environment command."""
+        row = self.store.one("""SELECT bindings,status,receipt FROM actions WHERE id=? AND kind='run_command'
+                             AND json_extract(bindings,'$.work.ticket_id')=?
+                             AND json_type(bindings,'$.environment_resource')='object'""", (command_id, ticket_id))
+        if not row or not re.fullmatch(r"[0-9a-f]{32}", command_id):
+            raise FileNotFoundError("No environment command in this ticket")
+        if resolution is not None and row["status"] not in ("failed", "unknown"):
+            raise ValueError("Only a settled, unconfirmed command can be resolved.")
+        binding = json.loads(row["bindings"])
+        location = binding["environment_resource"]
+        owner = {"kind": "environment_command", "ticket_id": ticket_id, "command_id": command_id}
+        audit_path = self._directory(ticket_id) / "commands" / f"{command_id}-cleanup.json"
+        receipt = json.loads(row["receipt"] or "{}")
+        interrupted = None
+        if row["status"] == "unknown" and receipt.get("code") == "dispatch_interrupted":
+            # A crash between cleanup and saving the outcome can leave no
+            # quarantine file. Only this action's durable dispatch can be attested.
+            token = receipt["cleanup"]["receipt_id"]
+            interrupted = {**owner, "receipt_id": token, "status": "unknown"}
+            if binding["execution_target"]["type"] == "ssh":
+                interrupted["workspace_prefix"] = f"/tmp/ascendfirst-{token}."
+        audit = self._resolve_cleanup(location, owner, audit_path, resolution, interrupted=interrupted)
+        if resolution is not None and audit["status"] == "released":
+            cleanup = {key: audit[key] for key in ("status", "receipt_id", "resolution_source", "terminal_status")}
+            # Preserve the original outcome and keep the operator's free text private.
+            next_step = ("The operator confirmed completion. The original output remains unavailable. Do not replay."
+                         if cleanup["terminal_status"] == "completed" else
+                         "The operator verified the terminal state. A new request is possible if needed.")
+            self.store.write("""UPDATE actions SET receipt=json_set(receipt,'$.cleanup',json(?),'$.next_step',?),
+                             updated_at=? WHERE id=? AND status IN ('failed','unknown')
+                             AND json_extract(receipt,'$.cleanup.receipt_id')=?""",
+                             (encode(cleanup), next_step, now(), command_id, cleanup["receipt_id"]))
+        return audit
+
+    def _resolve_cleanup(self, location, owner, audit_path, resolution, *, interrupted=None):
+        if not re.fullmatch(r"[0-9a-f]{64}", location.get("key", "")):
+            raise FileNotFoundError("No launcher cleanup record for this run")
+        if resolution is not None:
+            receipt_id = resolution.get("receipt_id")
+            terminal_status = resolution.get("terminal_status")
+            evidence = resolution.get("evidence")
+            if (not isinstance(receipt_id, str) or not receipt_id or
+                    terminal_status not in ("completed", "failed", "cancelled", "not_submitted") or
+                    not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 2000):
+                raise ValueError("Provide receipt_id, terminal_status (completed, failed, cancelled or not_submitted), "
+                                 "and evidence (1 to 2000 characters) from the launcher's job system.")
+            evidence = evidence.strip()
+            if self.redact:
+                evidence = self.redact(evidence)
+            resolution = {"receipt_id": receipt_id, "terminal_status": terminal_status, "evidence": evidence}
+        root = self.lock_dir if location["shared"] else self.state_dir / "locks"
+        lock = root / f"{location['key']}.lock"
+        marker = lock.with_suffix(".unknown")
+        if resolution is None and not lock.is_file() and not marker.exists():
+            return self._launcher_record(audit_path) or interrupted or {"status": "not_quarantined"}
+        try:
+            with device_lock(lock, inspect=True):
+                active = self._launcher_record(marker)
+                if not active or any(active.get(key) != value for key, value in owner.items()):
+                    active = None
+                record = active or interrupted
+                audit = self._launcher_record(audit_path)
+                if resolution is None:
+                    return audit or record or {"status": "not_quarantined"}
+                if audit:
+                    if any(audit.get(key) != value for key, value in resolution.items()):
+                        raise ValueError("This launcher receipt already has a different recorded resolution.")
+                elif not record or record["receipt_id"] != resolution["receipt_id"]:
+                    raise ValueError("The supplied launcher receipt does not match this run's quarantine.")
+                else:
+                    audit = {**record, **resolution, "status": "released", "released_at": now(),
+                             "resolution_source": "operator"}
+                    audit_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._write_launcher_record(audit_path, audit)
+                if active and active["receipt_id"] == resolution["receipt_id"]:
+                    marker.unlink()
+                return audit
+        except BlockingIOError:
+            if resolution is None:
+                return {"status": "in_use"}
+            raise EvaluationBlocked("Wait for the evaluation to release the resource lock.") from None
 
     def _initial(self, ticket, contract, grant):
         baseline = self._directory(ticket["id"]) / "baseline"
@@ -1298,7 +1797,7 @@ class Evaluator:
             baseline.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=baseline.parent) as temp:
                 source = Path(temp) / "source"
-                copy_snapshot(contract.root, source, self.state_dir)
+                copy_snapshot(contract.root, source, self.state_dir, project=True)
                 if source_identity(manifest(source)) != grant.baseline_source_hash:
                     raise ValueError("Project changed while its approved baseline was copied")
                 source.rename(baseline)
@@ -1326,7 +1825,7 @@ class Evaluator:
             raise EvaluationBlocked("Interrupted working copy is unavailable")
         self._grant(ticket).validate_overlay(manifest(draft), self.contract(ticket["id"]))
 
-    def _checkout(self, ticket, baseline, grant, contract):
+    def _checkout(self, ticket, baseline, grant, contract, *, cancel=None):
         draft = self._draft(ticket)
         if draft.is_dir():
             return draft
@@ -1356,7 +1855,7 @@ class Evaluator:
                         raise ValueError("Draft changed during recovery")
                 except (ValueError, OSError) as error:
                     raise EvaluationBlocked(f"Cannot recover the paused draft: {error}") from error
-            copy.rename(draft)
+            publish_snapshot(copy, draft, cancel=lambda: (cancel and cancel()) or not self._active(ticket))
         return draft
 
     def prepare(self, ticket_id, cancel=None):
@@ -1368,7 +1867,7 @@ class Evaluator:
             baseline = self._initial(ticket, contract, grant)
             if (cancel and cancel()) or not self._active(ticket):
                 raise InterruptedError("Evaluation attempt changed")
-            return self._checkout(ticket, baseline, grant, contract)
+            return self._checkout(ticket, baseline, grant, contract, cancel=cancel)
         deadline = self._deadline(ticket)
         stopped = lambda: (cancel and cancel()) or not self._active(ticket) or time.time() >= deadline
         with self._resource(contract, stopped) as resource:
@@ -1381,18 +1880,59 @@ class Evaluator:
             current = self._ticket(ticket_id)
             if current["attempt_no"] != ticket["attempt_no"] or current["status"] != "running":
                 raise InterruptedError("Evaluation attempt changed")
-            return self._checkout(current, baseline, grant, contract)
+            return self._checkout(current, baseline, grant, contract, cancel=cancel)
 
-    def evaluate(self, ticket_id, paired_with=None, cancel=None, *, remeasure=False, repeat_id=None, probe=None):
+    def inspect_baseline(self, ticket, cancel=None):
+        """Reuse the approved checkout for diagnosis without issuing another run."""
+        contract, grant = self.contract(ticket["id"]), self._grant(ticket)
+        baseline = self._initial(ticket, contract, grant)
+        if (cancel and cancel()) or not self._active(ticket):
+            raise InterruptedError("Baseline investigation interrupted")
+        return self._checkout(ticket, baseline, grant, contract, cancel=cancel)
+
+    def _work_source(self, ticket, claim):
+        """Only a live owner can evaluate a private draft. Never accept a model-supplied directory."""
+        work_id, generation = claim
+        row = self.store.one("""SELECT w.read_only,w.context FROM work_items w JOIN cycles c
+            ON w.ticket_id=c.ticket_id AND w.attempt_no=c.attempt_no AND w.input_cut=c.cut
+            WHERE w.ticket_id=? AND w.id=? AND w.generation=? AND w.attempt_no=?
+              AND w.status='running' AND c.status='running'""",
+            (ticket["id"], work_id, generation, ticket["attempt_no"]))
+        if not row or row["read_only"] or not self._active(ticket):
+            raise InterruptedError("Work no longer owns evaluation access")
+        directory = self._directory(ticket["id"]) / "work" / work_id / "draft"
+        if directory.resolve() != directory or not directory.is_dir():
+            raise EvaluationBlocked("The assigned draft is unavailable")
+        return directory, json.loads(row["context"]).get("parent_run_id")
+
+    def evaluate(self, ticket_id, paired_with=None, cancel=None, *, remeasure=False, repeat_id=None, probe=None,
+                 work_claim=None):
         if type(remeasure) is not bool:
-            raise ValueError("remeasure must be a boolean")
-        if paired_with not in {None, "baseline", "champion"}:
-            raise ValueError("paired_with must be baseline or champion")
+            raise ToolProblem(
+                "invalid_evaluation_arguments", "remeasure must be a boolean.",
+                "Use true to request a fresh run, or omit remeasure to allow reuse.", execution_state="not_run",
+                argument_issues=[{"kind": "type", "field": "arguments.remeasure", "expected_types": ["boolean"]}],
+            )
+        if paired_with not in (None, "baseline", "champion"):
+            raise ToolProblem(
+                "invalid_evaluation_arguments", "paired_with must be baseline or champion.",
+                "Use a verified comparison source, or omit paired_with to follow the contract.", execution_state="not_run",
+                argument_issues=[{"kind": "enum", "field": "arguments.paired_with", "allowed_values": ["baseline", "champion"]}],
+            )
         if probe is not None and (not isinstance(probe, Probe) or paired_with or remeasure or repeat_id):
-            raise ValueError("A diagnostic is a single run, separate from measurements and comparisons")
-        author = self.prepare(ticket_id, cancel)
+            raise ToolProblem("invalid_evaluation_arguments", "A diagnostic is a single run, separate from measurements and comparisons.",
+                              "Use run_probe with through_stage or files. Use run_eval for measurements or comparisons.",
+                              execution_state="not_run")
+        author = self.prepare(ticket_id, cancel) if work_claim is None else None
         ticket = self._ticket(ticket_id)
-        if author != self._draft(ticket):
+        parent = None
+        if work_claim is not None:
+            author, parent = self._work_source(ticket, work_claim)
+            if not ticket["baseline_run_id"] and probe is None:
+                raise ToolProblem("baseline_required", "The approved original has no recorded baseline.",
+                                  "Inspect recorded attempts with read_run. Use remeasure_baseline on the original when ready.",
+                                  execution_state="not_run").as_exception(EvaluationBlocked)
+        elif author != self._draft(ticket):
             raise InterruptedError("Evaluation attempt changed")
         grant, contract = self._grant(ticket), self.contract(ticket_id)
         deadline = self._deadline(ticket)
@@ -1400,7 +1940,8 @@ class Evaluator:
         with self._resource(contract, stopped) as resource:
             baseline = self._initial(ticket, contract, grant)
             return self._evaluate(ticket, grant, contract, baseline, author, resource, cancel, deadline,
-                                  paired_with, repeat_id or (new_id() if remeasure or probe else None), probe=probe)
+                                  paired_with, repeat_id or (new_id() if remeasure or probe else None), probe=probe,
+                                  work_parent=parent, work_claim=work_claim)
 
     def compare_champion_to_baseline(self, ticket, cancel=None):
         """Close a missing direct comparison without testing or changing the working draft."""
@@ -1415,23 +1956,37 @@ class Evaluator:
             return self._evaluate(ticket, grant, contract, baseline, self._verified_source(winner),
                                   resource, cancel, deadline, "baseline", comparison_only=True)
 
-    def remeasure_baseline(self, ticket_id, cancel=None, *, use_draft=False, reserve_repair=None):
+    def remeasure_baseline(self, ticket_id, cancel=None, *, use_draft=False, reserve_repair=None, work_claim=None):
         if type(use_draft) is not bool:
-            raise ValueError("use_draft must be boolean")
+            raise ToolProblem(
+                "invalid_evaluation_arguments", "use_draft must be boolean.",
+                "Omit use_draft to remeasure the original, or use true for an approved repair.", execution_state="not_run",
+                argument_issues=[{"kind": "type", "field": "arguments.use_draft", "expected_types": ["boolean"]}],
+            )
         ticket = self._ticket(ticket_id)
         previous = self.store.run(ticket["baseline_run_id"])
         grant, contract = self._grant(ticket), self.contract(ticket_id)
         if not previous or not measurement_issues(contract, previous["evidence"], 0):
-            raise ValueError("Remeasuring a baseline requires a recorded baseline with incomplete evidence")
+            raise ToolProblem("baseline_remeasurement_unavailable",
+                              "Remeasuring a baseline requires a recorded baseline with incomplete evidence.",
+                              "Inspect existing baseline evidence with read_run and use run_eval for candidates.",
+                              execution_state="not_run", baseline_run_id=ticket["baseline_run_id"])
         deadline = self._deadline(ticket)
         stopped = lambda: (cancel and cancel()) or not self._active(ticket) or time.time() >= deadline
         with self._resource(contract, stopped) as resource:
             baseline = self._initial(ticket, contract, grant)
-            source = self._checkout(ticket, baseline, grant, contract) if use_draft else baseline
+            parent = None
+            if work_claim is not None:
+                draft, parent = self._work_source(ticket, work_claim)
+                source = draft if use_draft else baseline
+            else:
+                source = self._checkout(ticket, baseline, grant, contract, cancel=cancel) if use_draft else baseline
             if reserve_repair is not None and reserve_repair() is False:
-                raise ValueError("No repair budget remains for this cycle")
+                raise ToolProblem("repair_budget_exhausted", "No repair budget remains for this cycle.",
+                                  "Review existing runs with read_run. Request further repair budget only if needed.",
+                                  execution_state="not_run")
             return self._evaluate(ticket, grant, contract, baseline, source, resource, cancel, deadline,
-                                  repeat_id=new_id(), rebaseline=True)
+                                  repeat_id=new_id(), rebaseline=True, work_parent=parent, work_claim=work_claim)
 
     def _reference(self, ticket, contract, paired_with, baseline_run):
         if baseline_run:
@@ -1445,15 +2000,21 @@ class Evaluator:
             pairs = selected["manifest"].get("identity", {}).get("repeat_spec", {}).get("pairs", 0)
             issues = measurement_issues(contract, selected["evidence"], pairs)
             if issues:
-                remedy = " Use remeasure_baseline to complete the measurements." if role == "baseline" else ""
-                raise ValueError(f"Incomplete {role} evidence: {'; '.join(issues)}.{remedy}")
+                problem = run_diagnostic(selected, redact=self.redact or str) or {}
+                hint = problem.get("next_step") or "Use read_run to inspect the reference and missing measurements."
+                remedy = (" remeasure_baseline reruns the same frozen checks only. Retry when they can produce the missing evidence."
+                          if role == "baseline" else "")
+                raise ToolProblem("reference_incomplete", f"Incomplete {role} evidence: {'; '.join(issues)}.{remedy}",
+                                  hint, execution_state="not_run", run_id=selected["id"],
+                                  **{k: problem[k] for k in ("missing_metrics",) if k in problem})
             return paired_with, selected
         if paired_with and (explicit or ticket["champion_run_id"]):
             raise ToolProblem("reference_unavailable", f"No verified {paired_with} run exists for a paired evaluation",
-                              "Omit paired_with for the first verification. Use a verified reference for comparisons.")
+                              "Omit paired_with for the first verification. Use a verified reference for comparisons.",
+                              execution_state="not_run")
         return None, None
 
-    def _reserve(self, ticket, grant, run_id, parent, reference, key, source_hash, planned):
+    def _reserve(self, ticket, grant, run_id, parent, reference, key, source_hash, planned, *, header, probe):
         budget = grant.budget_grant
         with self.store.transaction() as db:
             if not self._active(ticket):
@@ -1463,12 +2024,17 @@ class Evaluator:
             ).fetchone()
             if missing := evaluation_shortfall(budget, used, units, planned):
                 details = ", ".join(f"{key} +{amount}" for key, amount in missing.items())
-                raise EvaluationBlocked(f"Evaluation budget exhausted ({details})")
+                raise ToolProblem(
+                    "evaluation_budget_exhausted", f"Evaluation budget exhausted ({details}).",
+                    "Use read_run to review existing evidence. Another evaluation needs enough authorized budget.",
+                    execution_state="not_run", shortfall=missing, planned_physical_runs=planned,
+                ).as_exception(EvaluationBlocked)
             db.execute("""INSERT INTO runs
                 (id,ticket_id,attempt_no,parent_run_id,ref_run_id,source_hash,eval_key,status,units,manifest,result,created_at)
                 VALUES (?,?,?,?,?,?,?,'running',0,?,?,?)""",
                        (run_id, ticket["id"], ticket["attempt_no"], parent, reference, source_hash, key,
-                        encode({}), encode({}), now()))
+                        encode({"measurement": header, "contract_digest": grant.contract_digest}),
+                        encode({"probe": probe} if probe else {}), now()))
 
     def _source_objects(self, source, entries):
         objects = {}
@@ -1479,15 +2045,21 @@ class Evaluator:
 
     def _evaluate(self, ticket, grant, contract, baseline, source, resource, cancel, deadline,
                   paired_with=None, repeat_id=None, baseline_run=False, rebaseline=False, comparison_only=False,
-                  probe=None):
+                  probe=None, work_parent=None, work_claim=None):
         ticket_id, run_id = ticket["id"], new_id()
         from_draft = source != baseline and not comparison_only
+        versioned = ticket["spec"].get("work_protocol") == 2 and probe is None
+        origin = None
+        if versioned and baseline_run:
+            from .source_versions import git_origin
+            origin = git_origin(contract.root)
         parent = None if baseline_run else ticket["baseline_run_id"]
         if comparison_only:
             parent = ticket["champion_run_id"]
         if from_draft:
-            origin = self._draft_origin(ticket)
-            parent = origin["draft_parent"] or origin["base_run_id"] or parent
+            draft_origin = self._draft_origin(ticket)
+            parent = (work_parent if work_claim else
+                      draft_origin["draft_parent"] or draft_origin["base_run_id"] or parent)
         directory = self._directory(ticket_id) / "runs" / run_id
         snapshot = directory / "source"
         directory.mkdir(parents=True)
@@ -1505,15 +2077,19 @@ class Evaluator:
                 valid_overlay = False
             copy_snapshot(baseline, snapshot)
             if valid_overlay and not baseline_run:
-                for name in set(old) | set(author):
-                    if old.get(name) == author.get(name):
+                # Remove retired paths first. A branch can replace a file
+                # with a directory or replace a directory with a file.
+                for name in old.keys() - author.keys():
+                    safe_path(snapshot, name).unlink()
+                for name, entry in author.items():
+                    if old.get(name) == entry:
                         continue
                     target = safe_path(snapshot, name)
-                    if name in author:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(safe_path(source, name), target)
-                    else:
-                        target.unlink()
+                    if target.is_dir():
+                        for folder, _, _ in os.walk(target, topdown=False):
+                            Path(folder).rmdir()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(safe_path(source, name), target)
             entries = manifest(snapshot)
             valid_overlay = valid_overlay and entries == author and protected(contract, entries) == grant.trusted_execution_manifest
             execution_contract = contract
@@ -1534,7 +2110,11 @@ class Evaluator:
             mode = (f"probe:{probe.through}" if probe else "baseline_remeasurement" if rebaseline else "baseline" if baseline_run else
                     f"paired:{paired_with}" if paired_with else "single")
             identity, key = evaluation_identity(contract, grant, source_hash, mode, reference, pairs, repeat_id)
+            header = frozen_header(contract.as_dict(), probe=probe is not None)
+            if probe:
+                evidence["probe"] = {"through_stage": probe.through, "temporary_files": sorted(probe.files)}
             resource_id, quarantine = resource
+            launcher = _local_launcher(execution_contract.target)
             evidence["resource_identity"] = resource_id or "unknown"
             complete = self.store.one("""SELECT id FROM runs WHERE ticket_id=? AND eval_key=?
                                          AND status=? ORDER BY created_at DESC LIMIT 1""",
@@ -1546,12 +2126,25 @@ class Evaluator:
                 prior = cached["evidence"]
                 if "comparison_context" not in prior and not measurement_issues(contract, prior, pairs):
                     self._verified_source(cached)
+                    reuse = {}
+                    if versioned and from_draft and work_claim:
+                        from .source_versions import record_evaluation
+                        recorded = {"source": self._source_objects(snapshot, entries), "source_hash": source_hash}
+                        with self.store.transaction() as db:
+                            if not self._active(ticket) or (cancel and cancel()):
+                                raise InterruptedError("Evaluation attempt changed")
+                            reuse["requested_version_id"] = record_evaluation(
+                                db, ticket, contract, run_id, recorded, work_claim, reused_run=cached)
                     shutil.rmtree(directory)
                     # This is a fact about the request, not part of the original measurement.
-                    return {**cached, "reused": True}
+                    return {**cached, **reuse, "reused": True}
             self._reserve(ticket, grant, run_id, parent, reference["id"] if reference else None, key, source_hash,
-                          (pairs * 2 if pairs else 1) if valid_overlay else 0)
+                          (pairs * 2 if pairs else 1) if valid_overlay else 0, header=header, probe=evidence.get("probe"))
             reserved = True
+            if launcher:
+                # Keep the original lock location even if the ticket or environment changes before recovery.
+                evidence["launcher_resource"] = {"key": quarantine.stem, "shared": bool(resource_id)}
+                self.store.write("UPDATE runs SET result=? WHERE id=?", (encode(evidence), run_id))
             sample_no = 0
 
             def sample(path):
@@ -1583,19 +2176,31 @@ class Evaluator:
                     artifact_rows.append({"sample": sample_no, "stage": stage, "name": name,
                                           **self.store.put_object(value)})
 
+                def record_launch(receipt):
+                    receipt.update(resource_id=resource_id, ticket_id=ticket_id, run_id=run_id, at=now())
+                    if receipt["status"] == "unknown":
+                        self._write_launcher_record(quarantine, receipt)
+                    else:
+                        quarantine.unlink(missing_ok=True)
+                    return receipt
+
                 # Some build tools still impose limits on resolved source and output paths.
                 # The durable snapshot lives under the run ID. The execution copy is disposable.
+                options = {"on_launcher": record_launch} if launcher else {}
                 with tempfile.TemporaryDirectory(prefix="run-", dir=self.state_dir) as temp:
                     result = run_snapshot(execution_contract, path, sealed, Path(temp), stopped, deadline, preserve,
-                                          on_start=on_start)
+                                          on_start=on_start, **options)
                 if self.redact:
-                    for fields in (result, *result["stages"]):
+                    for fields in (result, result.get("execution", {}), *result["stages"]):
                         for field in ("stdout", "stderr", "error", "cleanup_error", "report_excerpt"):
                             if fields.get(field):
                                 fields[field] = self.redact(fields[field])
-                if result["status"] == "cleanup_unknown":
+                if launcher:
+                    if quarantine.is_file():
+                        result.update(status="cleanup_unknown", verified=False)
+                elif result["status"] == "cleanup_unknown":
                     self._mark_unknown(quarantine, resource_id, run_id)
-                elif remote and result.get("cleanup", {}).get("status") == "confirmed":
+                elif remote and result.get("cleanup", {}).get("status") in {"confirmed", "not_started"}:
                     quarantine.unlink(missing_ok=True)
                 elif remote and quarantine.is_file():
                     result.update(status="cleanup_unknown", verified=False)
@@ -1625,8 +2230,13 @@ class Evaluator:
                     if side == "a":
                         evidence["metrics"] = {}
                 if all(result["verified"] for result in supports):
+                    common = set.intersection(*(set(r["metrics"]) for r in results))
+                    mixed = {key for key in common
+                             if len({r.get("unit_overrides", {}).get(key) for r in results}) > 1}
+                    if mixed:
+                        evidence["mixed_metric_units"] = sorted(mixed)
                     evidence["metrics"] = {key: median(result["metrics"][key] for result in results)
-                                           for key in set.intersection(*(set(r["metrics"]) for r in results))}
+                                           for key in sorted(common - mixed)}
                 else:
                     evidence["verified"] = False
                     if evidence["status"] == VERIFIED:
@@ -1634,27 +2244,31 @@ class Evaluator:
                 evidence["paired"] = paired
             else:
                 evidence.update(sample(snapshot))
-            if manifest(snapshot) != entries or (reference and
-                    source_identity(manifest(reference_path)) != reference["source_hash"]):
+            launcher_unknown = launcher and evidence["status"] == "cleanup_unknown"
+            if not launcher_unknown and (manifest(snapshot) != entries or (reference and
+                    source_identity(manifest(reference_path)) != reference["source_hash"])):
                 evidence.update(status="snapshot_changed", verified=False)
             if cancel and cancel() and evidence["status"] != "cleanup_unknown":
                 evidence.update(status="cancelled", verified=False)
             try:
                 grant.revalidate(contract, exclude=self.state_dir, check_baseline=False)
             except (ValueError, RuntimeError) as exc:
-                evidence.update(status="protected_changed", verified=False, error=str(exc))
+                if not launcher_unknown:
+                    evidence.update(status="protected_changed", verified=False, error=str(exc))
             if probe:
-                evidence["probe"] = {"through_stage": probe.through, "temporary_files": sorted(probe.files)}
                 if evidence["status"] in {VERIFIED, "unverified", "stages_passed"} and not evidence.get("report_error"):
                     evidence["status"] = "stages_passed"
                 evidence["verified"] = False
-            issues = measurement_issues(contract, evidence, pairs)
+            missing = set()
+            issues = measurement_issues(contract, evidence, pairs, missing=missing)
             first_repair = bool(repair and not probe and not comparison_only and not pairs and not issues)
             if first_repair:
                 evidence["performance_baseline"] = {"basis": "first_qualified_repair",
                                                     "initial_run_id": initial["id"]}
             if issues and evidence["verified"]:
                 evidence["measurement_issues"] = issues
+                if missing:
+                    evidence["missing_metrics"] = [m["name"] for m in contract.metrics if m["name"] in missing]
             current = self.store.run(ticket["champion_run_id"])
             same_source = current is not None and current["source_hash"] == source_hash
             anchor = comparison_role(ticket, contract)
@@ -1666,18 +2280,27 @@ class Evaluator:
                 if same_source and not comparison_only and not rebaseline:
                     evidence.setdefault("promotion_issues", []).append(
                         "Repeated measurement of the same source. The existing implementation remains selected.")
-            recorded = self._source_objects(snapshot, entries) if valid_overlay and evidence["status"] != "snapshot_changed" else {}
-            diff = source_diff(baseline, snapshot, old, entries) if recorded else ""
+            source_saved = valid_overlay and evidence["status"] != "snapshot_changed"
+            recorded = self._source_objects(snapshot, entries) if source_saved else {}
+            diff = source_diff(baseline, snapshot, old, entries) if source_saved else ""
+            header["metric_units"].update(evidence.get("unit_overrides", {}))
             run_manifest = {"source_dir": str(snapshot), "source": recorded, "diff": diff,
                             "source_hash": source_hash, "contract_digest": grant.contract_digest,
-                            "eval_key": key, "identity": identity, "artifacts": artifact_rows,
+                            "eval_key": key, "identity": identity, "artifacts": artifact_rows, "measurement": header,
                             "observation": evidence.copy()}
+            if source_saved and not recorded:
+                run_manifest["source_saved"] = True
+            if work_claim is not None:
+                run_manifest["work_id"] = work_claim[0]
             manifest_path = directory / "manifest.json"
-            manifest_path.write_text(encode(run_manifest) + "\n", encoding="utf-8", newline="\n")
             with self.store.transaction() as db:
-                binding = self._active(ticket)
+                binding = self._active(ticket) and not (cancel and cancel())
+                if binding and work_claim is not None:
+                    binding = bool(db.execute("""SELECT 1 FROM work_items WHERE ticket_id=? AND id=?
+                        AND generation=? AND attempt_no=? AND status='running' AND read_only=0""",
+                        (ticket_id, *work_claim, ticket["attempt_no"])).fetchone())
                 original_status = evidence["status"]
-                if not binding:
+                if not binding and not launcher_unknown:
                     evidence.update(status="stale", verified=False, original_status=original_status)
                 promoted = binding and not (probe or comparison_only or same_source or issues) and promotable(
                     contract, current, evidence, baseline_run or rebaseline, reference, ticket[f"{anchor}_run_id"])
@@ -1696,18 +2319,33 @@ class Evaluator:
                         evidence.update(status="stale", verified=False, original_status=original_status)
                         promoted = False
                 evidence["promoted"] = promoted
+                if binding and versioned and source_saved and evidence["status"] != "stale":
+                    from .source_versions import record_evaluation
+                    run_manifest["version_id"] = record_evaluation(
+                        db, ticket, contract, run_id, run_manifest, work_claim if from_draft else None,
+                        baseline=baseline_run, comparison_only=comparison_only, origin=origin)
+                manifest_json = encode(run_manifest)
+                manifest_path.write_text(manifest_json + "\n", encoding="utf-8", newline="\n")
                 db.execute("UPDATE runs SET status=?,manifest=?,result=? WHERE id=?",
-                           (evidence["status"], encode(run_manifest), encode(evidence), run_id))
-                if binding and from_draft and not probe and recorded and evidence["status"] not in RETRYABLE:
-                    db.execute("""UPDATE cycles SET progress=json_set(progress,'$.draft_parent_run_id',?)
-                                  WHERE ticket_id=? AND attempt_no=?""", (run_id, ticket_id, ticket["attempt_no"]))
+                           (evidence["status"], manifest_json, encode(evidence), run_id))
+                if binding and from_draft and not probe and source_saved and evidence["status"] not in RETRYABLE:
+                    if work_claim is None:
+                        db.execute("""UPDATE cycles SET progress=json_set(progress,'$.draft_parent_run_id',?)
+                                      WHERE ticket_id=? AND attempt_no=?""", (run_id, ticket_id, ticket["attempt_no"]))
+                    else:
+                        db.execute("""UPDATE work_items SET context=json_set(context,'$.parent_run_id',?)
+                                      WHERE id=? AND generation=?""", (run_id, *work_claim))
                 for item in artifact_rows:
                     db.execute("INSERT INTO artifacts (run_id,sample,stage,name,hash,size) VALUES (?,?,?,?,?,?)",
                                (run_id, item["sample"], item["stage"], item["name"], item["hash"], item["size"]))
         except BaseException:
             if reserved:
-                self.store.write("UPDATE runs SET status='failed',result=? WHERE id=? AND status='running'",
-                                 (encode({**evidence, "status": "failed", "verified": False}), run_id))
+                status = "failed"
+                if launcher and quarantine.is_file():
+                    status = "cleanup_unknown"
+                    evidence["cleanup"] = self._launcher_record(quarantine)
+                self.store.write("UPDATE runs SET status=?,result=? WHERE id=? AND status='running'",
+                                 (status, encode({**evidence, "status": status, "verified": False}), run_id))
             else:
                 shutil.rmtree(directory)
             raise

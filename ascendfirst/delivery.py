@@ -14,6 +14,9 @@ from .objectives import assess
 from .store import encode, new_id, now
 
 
+_SOURCE_DIRECTORY = "source"
+
+
 def describe_met(assessment):
     run_id = assessment["champion_run_id"]
     if run_id == assessment["baseline_run_id"]:
@@ -68,7 +71,7 @@ class PreparedDelivery:
 
 def source_available(run):
     return bool(run and run["status"] != "running" and run.get("units") and not run["evidence"].get("probe")
-                and run.get("manifest", {}).get("source"))
+                and (run.get("manifest", {}).get("source") or run.get("manifest", {}).get("source_saved") is True))
 
 
 def _write_source(store, archive, run):
@@ -77,7 +80,7 @@ def _write_source(store, archive, run):
     if source_identity(identity) != run["source_hash"] or any(not relative_path(name) for name in source):
         raise EvaluationBlocked("The recorded source manifest does not match this run")
     for name, entry in sorted(source.items()):
-        info = zipfile.ZipInfo(f"source/{name}")
+        info = zipfile.ZipInfo(f"{_SOURCE_DIRECTORY}/{name}")
         info.external_attr = (0o100600 | entry["mode"]) << 16
         info.compress_type = zipfile.ZIP_DEFLATED
         archive.writestr(info, store.read_object(entry["hash"]))
@@ -109,7 +112,9 @@ def prepare(store, ticket, run_id=None, *, inputs=()):
     summary["steering"] = [item for item in inputs if item["kind"] == "steer"]
     assessment = assess(ticket, inputs, store.run_summaries(
         ticket["id"], include_comparisons=True, comparison_run_id=ticket["champion_run_id"]))
-    report = {"ticket": summary, "champion": run, "manifest": manifest, "assessment": assessment}
+    exported_manifest = {**manifest, "source_dir": _SOURCE_DIRECTORY}
+    exported_run = {**run, "manifest": exported_manifest, "source_dir": _SOURCE_DIRECTORY}
+    report = {"ticket": summary, "champion": exported_run, "manifest": exported_manifest, "assessment": assessment}
     related = []
     for label in ("initial", "baseline", "evidence"):
         key = assessment.get(label + "_run_id")

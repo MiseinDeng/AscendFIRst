@@ -1,0 +1,134 @@
+@container main-chat (max-width: 34rem) {
+  .web-thread {
+    --web-gap: 1.3rem;
+    --process-gap: .68rem;
+    padding-block-start: 1rem;
+  }
+  [data-reading="compact"] .web-thread { --web-gap: .94rem; --process-gap: .42rem; }
+
+  .web-thread :is(.web-prose, .web-plain, .web-me, .web-notice) { font-size: .94rem; }
+  .web-welcome h1 { font-size: 1.35rem; }
+  .web-thread .web-me { max-width: min(88%, calc(100% - 2.35rem)); }
+  .web-thread .web-me p { padding: .52rem .82rem; border-radius: 1.12rem; }
+  .web-thread .web-me .web-quiet { right: calc(100% + .15rem); padding: .46rem; }
+  .web-thread .web-scope { margin-inline: .62rem; }
+  .web-thread .web-scope > svg { width: .92em; height: .92em; }
+  .web-thread .web-prose :is(ul, ol) { padding-inline-start: 1.28em; }
+  .web-thread .web-code-title { padding-inline: .68rem .48rem; }
+  .web-thread .web-code pre { padding-inline: .68rem; font-size: .83rem; }
+  .web-thread .web-table :is(th, td) { padding: .44em .6em; }
+
+  .web-thread .handoff-link {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 .55rem;
+    min-height: 2.62rem;
+    padding: .45rem .2rem;
+    font-size: .9rem;
+  }
+  .web-thread .handoff-progress { grid-column: 1; max-width: none; }
+  .web-thread .handoff-arrow { grid-area: 1 / 2 / span 2; }
+
+  .web-shell .web-thread .web-tool-line :is(.web-activity, .process-summary),
+  .web-thread .web-approval > .approval-summary { font-size: .88rem; }
+  .web-shell .web-thread .web-tool-line summary,
+  .web-thread .web-approval > .approval-summary { gap: .37rem; }
+  .web-shell .web-thread .web-tool-line .activity-mark,
+  .web-shell .web-thread .web-tool-line .activity-mark svg,
+  .web-thread .approval-summary .approval-icon { width: 1rem; }
+  .web-shell .web-thread .web-tool-line details .web-activity-body,
+  .web-shell .web-thread .web-approval > .approval-body {
+    margin-inline-start: .46rem;
+    padding-inline-start: .7rem;
+  }
+  .web-thread .trace-line { gap: .38rem; }
+  .web-thread .web-approval .proposal-facts { column-gap: .55rem; }
+  .web-thread .web-approval .panel-actions button { padding-inline: .66rem; }
+  .web-tail .web-turn, .web-feedback, .web-entry > .web-note { overflow-wrap: anywhere; }
+
+  .web-entry .web-input { padding: .67rem .46rem .43rem; border-radius: 1.18rem; }
+  .web-entry .web-input > textarea {
+    min-height: 2.82rem;
+    max-height: 23dvh;
+    padding: .04rem .35rem .42rem;
+    font-size: .94rem;
+  }
+  .web-entry .web-tools {
+    --menu-row: 2rem;
+    container-name: chat-tools;
+    gap: .12rem;
+  }
+  .web-entry .web-tools :is(.web-action, .material-attachment-button, .web-send) { min-height: 1.92rem; }
+  .web-entry .web-tools .web-action { padding-inline: .3rem; gap: .22rem; font-size: .82rem; }
+  .web-entry .web-tools :is(.material-attachment-button, .web-policy, .web-send) {
+    width: 1.95rem;
+    height: 1.95rem;
+  }
+  .web-entry .web-tools .material-attachment-button { margin-inline-end: .1rem; }
+  .web-entry .web-tools :is(.material-attachment-button, .web-policy) > svg { width: 1rem; height: 1rem; }
+  .web-entry .web-tools .web-policy > span,
+  .web-entry .web-tools .web-policy > [data-icon="down"] { display: none; }
+  .web-entry .web-tools .web-model { max-width: 61%; }
+  .web-entry .web-tools .web-picker { max-width: 37%; }
+  .web-entry .web-picker .web-action > [data-icon="folder"] { display: block; width: .95rem; }
+  .web-entry .web-model.with-effort .web-model-trigger { padding-inline: .3rem .2rem; }
+  .web-entry .web-model .effort-trigger { max-width: min(55%, 4rem); padding-inline: .22rem .28rem; }
+
+  .web-entry :is(#web-projects, #web-model-list, #web-policy-list, .web-model-error) { bottom: 2.7rem; }
+  .web-entry #web-projects { left: 0; width: min(18rem, 100%); }
+  .web-entry #web-model-list:not(.quick-effort), .web-entry .web-model-error {
+    left: 0;
+    width: min(17rem, 100%);
+  }
+  .web-entry #web-policy-list { right: 0; width: min(14rem, 100%); }
+  [data-shell="web"] .web-entry .web-tools :is(.material-preview-dialog, .web-policy-confirm) {
+    width: min(26rem, calc(100vw - 1.5rem));
+  }
+
+  .web-entry .chat-queue { padding-inline: .1rem; }
+  .web-entry .queue-viewport { --row: 2.14rem; }
+  .web-entry .queue-row { gap: .1rem; font-size: .84rem; }
+  .web-entry .queued-text { margin-inline-end: .18rem; }
+  .web-entry .queue-state { font-size: .76rem; padding-inline: .22rem; }
+  .web-entry .chat-queue :is(small, .queue-steer) { font-size: .75rem; }
+  .web-entry .chat-queue button, .web-entry .queue-leading { min-width: 1.6rem; }
+  .web-entry .decision-bar { gap: .17rem; }
+  .web-entry .decision-bar > button { padding-inline: .3rem; }
+  .web-entry #decision-body { padding: .5rem; }
+  .web-entry #decision-body :is(textarea, button) { font-size: .83rem; }
+}
+
+@container chat-tools (max-width: 19rem) {
+  .web-entry .web-picker .web-action > [data-icon="down"],
+  .web-entry .web-model .effort-trigger > [data-icon="down"] { display: none; }
+}
+
+@container chat-tools (max-width: 15rem) {
+  .web-entry .web-tools .web-model { flex: 1 1 auto; max-width: none; }
+  .web-entry .web-tools .web-picker { flex: none; }
+  .web-entry .web-picker .web-action { width: 1.95rem; }
+  .web-entry .web-picker .web-action > span { display: none; }
+  .web-entry .web-tools .web-model-trigger > [data-icon="down"] { display: none; }
+  .web-entry .web-model .effort-trigger { max-width: 3.2rem; min-width: 1.76rem; }
+}
+
+@container chat-tools (max-width: 11rem) {
+  .web-entry .web-model-trigger > span:first-child { display: none; }
+  .web-entry .web-tools .web-model-trigger > .model-compact-icon { display: block; }
+  .web-entry .web-tools .web-model-trigger { flex: none; width: 1.65rem; }
+}
+
+@container main-chat (max-width: 14rem) {
+  .web-entry .web-tools {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+  }
+  .web-entry .web-tools :is(.web-model, .web-configure) { grid-column: 2 / 4; max-width: none; }
+  .web-entry .web-tools .web-configure { justify-self: start; }
+  .web-entry .web-tools .web-picker { grid-column: 4; max-width: none; }
+  .web-entry .web-tools .web-permission { grid-column: 3; }
+  .web-entry .web-tools .web-send { grid-column: 4; }
+  .web-entry .web-tools .web-model-trigger { width: auto; flex: 0 1 auto; }
+  .web-entry .web-tools .web-model-trigger > span:first-child { display: block; }
+  .web-entry .web-tools .web-model-trigger > .model-compact-icon { display: none; }
+  .web-entry :is(#web-projects, #web-model-list, #web-policy-list, .web-model-error) { bottom: 4.75rem; }
+}

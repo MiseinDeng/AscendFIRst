@@ -1,8 +1,8 @@
 import { isWorkspaceId } from '../../api/ids';
 import { request, type Connection } from '../../api/workspace';
 import { desktop } from '../../platform/desktop';
-import type { AssessmentState } from '../evidence/ticket';
-import type { Approval } from './approval';
+import type { AssessmentState, TicketWaitReason } from '../evidence/ticket';
+import { workApprovalTicket, type Approval } from './approval';
 export type { Approval } from './approval';
 
 export interface BriefingDelivery {
@@ -13,13 +13,14 @@ export interface BriefingDelivery {
 }
 
 export interface TicketBriefing {
+  work_counts?: { running: number; queued: number; waiting: number; total: number; planning: number; implementing: number };
   budget?: { max_evals?: number; max_physical_runs?: number };
   consumed?: { evals?: number; physical_runs?: number };
   last_delivery?: BriefingDelivery | null;
   last_met_delivery?: BriefingDelivery | null;
   assessment_status?: AssessmentState | null;
-  current_phase?: string;
-  wait_reason?: string | null;
+  current_phase?: string | null;
+  wait_reason?: TicketWaitReason | null;
   stop_reason?: string | null;
 }
 
@@ -34,6 +35,7 @@ export interface Task {
   attempt_no?: number;
   updated_at?: string | null;
   queued_at?: string;
+  champion_run_id?: string | null;
   ticket_briefing?: TicketBriefing | null;
   attention_count?: number;
 }
@@ -68,11 +70,13 @@ const labels: Record<string, string> = {
   delivered: '已交付', completed: '已完成', failed: '失败', stopped: '已停止',
 };
 const phases: Record<string, string> = {
-  baseline: '建立基线', planning: '制定计划', coder: '实施与评测', comparison: '复测对照', delivery: '冻结交付',
+  baseline: '建立基线', planning: '规划器制定计划', coder: '编排器实施与评测', work: '处理委托',
+  comparison: '复测对照', recovering: '恢复本轮', delivery: '冻结交付',
 };
 const waitReasons: Record<string, string> = {
   model_unavailable: '等待模型服务恢复', environment_unavailable: '等待评测环境恢复',
-  waiting_storage: '等待存储空间', no_new_evidence: '等待新证据',
+  waiting_storage: '等待存储空间', no_new_evidence: '等待新证据', work_approval: '等待工单审批',
+  work_command: '命令执行中', work_dependency: '等待必要信息',
 };
 const tabs = ['overview', 'changes', 'evidence', 'history', 'lineage', 'audit'];
 export const taskId = isWorkspaceId;
@@ -87,7 +91,7 @@ export async function getActivity(connection: Connection): Promise<Activity> {
   const items = pending.map((item, index) => {
     const args = item.arguments ?? item.params;
     const candidate = item.kind === 'workspace' ? (args?.params as { ticket_id?: unknown } | undefined)?.ticket_id : args?.ticket_id;
-    const owner = isWorkspaceId(candidate) ? candidate : '';
+    const owner = workApprovalTicket(item) ?? (isWorkspaceId(candidate) ? candidate : '');
     return { opened_event_id: index + 1, attention_id: item.id, owner_ticket_id: owner, reason: item.kind,
       digest: item.digest, actions: ['approve', 'reject'], is_pending: true };
   });
@@ -107,12 +111,20 @@ export function activeTasks(tasks: Task[]) {
 
 export const taskStatus = (task: Task) => labels[task.status] ?? '状态待确认';
 
-export function taskGroups(tasks: Task[]) {
-  const ordered = tasks.filter(task => taskId(task.id)).sort((a, b) =>
+export function workState(task: Task) {
+  if (task.status === 'queued' && task.ticket_briefing?.wait_reason === 'work_command') return 'running';
+  return task.status === 'queued' && task.ticket_briefing?.wait_reason ? 'waiting' : task.status;
+}
+
+export function orderedTasks(tasks: Task[]) {
+  return tasks.filter(task => taskId(task.id)).sort((a, b) =>
     (Date.parse(b.updated_at || b.queued_at || '') || 0) - (Date.parse(a.updated_at || a.queued_at || '') || 0));
+}
+
+export function taskGroups(tasks: Task[]) {
   const pending: Task[] = [];
   const recent: Task[] = [];
-  for (const task of ordered) {
+  for (const task of orderedTasks(tasks)) {
     (active.has(task.status) || waiting.has(task.status) || (task.attention_count ?? 0) > 0 ? pending : recent).push(task);
   }
   return { pending, recent };
@@ -120,7 +132,7 @@ export function taskGroups(tasks: Task[]) {
 
 export function taskTone(task: Task) {
   if (waiting.has(task.status) || (task.attention_count ?? 0) > 0) return 'attention';
-  return task.status === 'running' ? 'live' : task.status === 'queued' ? 'attention' : 'quiet';
+  return workState(task) === 'running' ? 'live' : task.status === 'queued' ? 'attention' : 'quiet';
 }
 
 export function taskSubtitle(task: Task, briefing = task.ticket_briefing) {
@@ -134,6 +146,11 @@ export function taskSubtitle(task: Task, briefing = task.ticket_briefing) {
 export function taskProgress(task: Task, briefing = task.ticket_briefing) {
   const phase = briefing?.current_phase;
   const wait = task.status === 'queued' && briefing?.wait_reason ? waitReasons[briefing.wait_reason] : undefined;
+  if (task.status === 'running' && phase === 'work' && briefing?.work_counts) {
+    const { planning, implementing } = briefing.work_counts;
+    const detail = [planning && `规划器 ${planning} 项`, implementing && `编排器 ${implementing} 项`].filter(Boolean);
+    if (detail.length) return [taskStatus(task), ...detail].join(' · ');
+  }
   return wait || [taskStatus(task), task.status === 'running' && phase ? phases[phase] : undefined].filter(Boolean).join(' · ');
 }
 
@@ -144,10 +161,9 @@ export function webTaskDeliveryHint(task: Task) {
 }
 
 export function webTaskListStatus(task: Task) {
-  const progress = task.status === 'running' && task.ticket_briefing?.current_phase === 'recovering'
-    ? '运行中 · 恢复本轮' : taskProgress(task);
-  const attention = (task.attention_count ?? 0) > 0 ? '待审批' : '';
-  return [progress, attention, webTaskDeliveryHint(task)].filter(Boolean).join(' · ');
+  const attention = (task.attention_count ?? 0) > 0 &&
+    !(task.status === 'queued' && task.ticket_briefing?.wait_reason === 'work_approval') ? '待审批' : '';
+  return [taskProgress(task), attention, webTaskDeliveryHint(task)].filter(Boolean).join(' · ');
 }
 
 export function taskLink(id: string, anchor = '', tab = 'overview'): string {
@@ -165,6 +181,7 @@ export function taskTarget(hash: string): TaskTarget | undefined {
   const tab = params.get('tab') ?? 'overview';
   if (!taskId(id)) return;
   const selected = /^run-[0-9a-f]{32}$/.test(anchor) ? 'evidence'
-    : /^lineage-[0-9a-f]{32}$/.test(anchor) ? 'lineage' : tabs.includes(tab) ? tab : 'overview';
+    : /^lineage-[0-9a-f]{32}$/.test(anchor) ? 'lineage'
+    : /^approval-[0-9a-f]{32}$/.test(anchor) ? 'overview' : tabs.includes(tab) ? tab : 'overview';
   return { id, tab: selected, anchor: /^[\w:.-]{1,160}$/.test(anchor) ? anchor : undefined };
 }

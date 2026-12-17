@@ -83,7 +83,7 @@ export async function fetchVerifiedRunSource(connection: Connection, ticketId: s
   return { blob, filename: `候选源码-${runId}.zip` };
 }
 
-function saveArchive({ blob, filename }: { blob: Blob; filename: string }) {
+export function saveDownload({ blob, filename }: { blob: Blob; filename: string }) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -93,9 +93,9 @@ function saveArchive({ blob, filename }: { blob: Blob; filename: string }) {
 }
 
 export async function downloadDelivery(connection: Connection, reference: DeliveryReference): Promise<void> {
-  saveArchive(await fetchVerifiedDelivery(connection, reference));
+  saveDownload(await fetchVerifiedDelivery(connection, reference));
 }
 
 export async function downloadRunSource(connection: Connection, ticketId: string, runId: string): Promise<void> {
-  saveArchive(await fetchVerifiedRunSource(connection, ticketId, runId));
+  saveDownload(await fetchVerifiedRunSource(connection, ticketId, runId));
 }

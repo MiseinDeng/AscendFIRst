@@ -8,12 +8,17 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .actions import ActionConflict, file_write_binding
+from .environment_methods import METHODS, execution_settings
+from .environments import OBSERVATIONS
 from .eval import ProjectContract, digest
+from .launch import validate_launcher
+from .launcher_artifacts import verify_launcher_artifact
 from .store import encode, new_id
 
 
 _FIELDS = {"id", "name", "type", "host", "python", "resource_id", "command"}
-_CONTRACT_FIELDS = (_FIELDS - {"id", "name"}) | {"env", "packages", "timeout", "route_digest", "environment_fingerprint"}
+_CONTRACT_FIELDS = (_FIELDS - {"id", "name"}) | {
+    "env", "packages", "timeout", "route_digest", "environment_fingerprint", "stage_launcher", "method_script"}
 _TYPES = {"local", "ssh", "custom"}
 
 
@@ -61,6 +66,54 @@ def _target(targets, target_id):
     raise KeyError(target_id)
 
 
+def _invalidate_reuse(store, target_id, db):
+    key = "saved:" + target_id
+    for setting in (OBSERVATIONS, METHODS):
+        entries = store.get_setting(setting, {}, db=db)
+        if key in entries:
+            del entries[key]
+            store.set_setting(setting, entries, db=db)
+
+
+def change_target(runtime, target_id, changes=None, *, metadata=False):
+    """Apply a trusted workspace settings edit while preserving frozen grants."""
+    store = runtime.store
+    if target_id == "local":
+        raise ValueError("The built-in local destination cannot be edited or removed.")
+    if metadata and (not isinstance(changes, dict) or not changes or set(changes) - {"name", "active"}
+                     or "name" in changes and not _text(changes["name"])
+                     or "active" in changes and type(changes["active"]) is not bool):
+        raise ValueError("Supply a new name or active flag.")
+    with store.transaction() as db:
+        targets = store.get_setting("targets", [], db=db)
+        before = next((item for item in targets if item["id"] == target_id), None)
+        if before is None and (metadata or changes is None):
+            raise FileNotFoundError("Target not found")
+        updated = None
+        if changes is not None:
+            updated = {**(before if metadata else {"active": (before or {}).get("active", True)}),
+                       **changes, "id": target_id}
+        reset = before is not None and (updated is None or execution_settings(before) != execution_settings(updated))
+        if reset:
+            _invalidate_reuse(store, target_id, db)
+        targets = [item for item in targets if item["id"] != target_id]
+        if updated is not None:
+            targets.append(updated)
+        store.set_setting("targets", targets, db=db)
+    runtime.events.emit("settings.updated", {"section": "targets"})
+    return {"deleted": True} if updated is None else updated
+
+
+def _same_endpoint(old, selected):
+    if not isinstance(old, dict) or old.get("type") != selected["type"]:
+        return False
+    if selected["type"] == "ssh":
+        return (old.get("host") == selected.get("host") and
+                ("route_digest" not in old or "route_digest" not in selected
+                 or old["route_digest"] == selected["route_digest"]))
+    return selected["type"] != "custom" or old.get("command") == selected.get("command")
+
+
 def _edited_target(targets, values):
     if not isinstance(values, dict) or set(values) - _FIELDS:
         raise ValueError("Supply an execution target without credential or environment fields.")
@@ -74,15 +127,13 @@ def _edited_target(targets, values):
         raise ValueError("Use host only for SSH and command only for a custom target.")
     existing = _target(targets, values["id"]) if "id" in values else {}
     edited = {**existing, **values}
+    if not _same_endpoint(existing, edited):
+        # Match the settings editor. Never move private fields to another destination.
+        edited = dict(values)
     if kind == "ssh" and not _ssh_host(edited.get("host")):
         raise ValueError("Supply an OpenSSH destination without a password or URL.")
     if kind == "custom":
-        command = edited.get("command")
-        arguments = [command] if isinstance(command, str) else command
-        if (not isinstance(arguments, list) or not arguments or
-                any(not isinstance(arg, str) or "\0" in arg for arg in arguments) or
-                not any("{command}" in arg for arg in arguments)):
-            raise ValueError("A custom launcher must contain {command}.")
+        validate_launcher(edited.get("command"), custom=True)
     if kind != "ssh":
         edited.pop("host", None)
     if kind != "custom":
@@ -91,12 +142,10 @@ def _edited_target(targets, values):
 
 
 def _project_target(previous, saved):
+    verify_launcher_artifact(saved)
     old = {"type": previous} if isinstance(previous, str) else previous
     selected = {key: value for key, value in saved.items() if key in _CONTRACT_FIELDS}
-    kind = selected["type"]
-    if (not isinstance(old, dict) or old.get("type") != kind or
-            kind == "ssh" and old.get("host") != selected.get("host") or
-            kind == "custom" and old.get("command") != selected.get("command")):
+    if not _same_endpoint(old, selected):
         return selected
     merged = {**old, **selected}
     if "env" in old or "env" in selected:
@@ -179,7 +228,13 @@ def _plan(runtime, operation, args, *, db=None):
         return {**binding, "target_digest": digest(edited)}, (targets, edited)
     if operation != "bind_target" or set(args) != {"project_id", "target_id"} or not _text(args["project_id"]):
         raise ValueError("Bind an execution target with a registered project_id and a saved target_id.")
-    selected = _target(targets, args["target_id"])
+    identifier = args["target_id"]
+    if isinstance(identifier, str) and identifier.startswith("saved:") and not any(
+            item["id"] == identifier for item in targets):
+        identifier = identifier.removeprefix("saved:")
+    selected = _target(targets, identifier)
+    if selected.get("active") is False:
+        raise ValueError("Activate this destination before selecting it.")
     project = runtime._project(args["project_id"])
     root = Path(project["root"])
     resource = runtime._root_binding(root)
@@ -214,6 +269,8 @@ def apply_target(runtime, operation, args, binding):
             updated = [selected if item["id"] == target_id else item for item in targets]
             if "id" not in edited:
                 updated.append(selected)
+            elif execution_settings(_target(targets, target_id)) != execution_settings(selected):
+                _invalidate_reuse(runtime.store, target_id, db)
             runtime.store.set_setting("targets", updated, db=db)
             result = {"target": _summary(runtime, selected)}
         else:
@@ -229,6 +286,8 @@ def apply_target(runtime, operation, args, binding):
                     staging.replace(path)
                 finally:
                     staging.unlink(missing_ok=True)
+            runtime.environments.link_project(args["project_id"], path.parent, json.loads(contents)["target"],
+                                              selected, db=db)
             result = {"project_id": args["project_id"], "target": _summary(runtime, selected)}
     runtime.events.emit("settings.updated", {"section": "targets"})
     return result

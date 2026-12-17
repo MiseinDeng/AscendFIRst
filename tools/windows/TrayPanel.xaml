@@ -1,0 +1,89 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      Width="310" Background="{x:Null}" TextElement.FontSize="14"
+      TextElement.FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"
+      TextElement.Foreground="{DynamicResource Ink}" TextOptions.TextFormattingMode="Ideal"
+      KeyboardNavigation.TabNavigation="Cycle" UseLayoutRounding="True">
+  <Grid.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border Name="Row" Background="Transparent" CornerRadius="10" Padding="11,0">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Row" Property="Background" Value="{DynamicResource Hover}"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Row" Property="Background" Value="{DynamicResource Hover}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Row" Property="Opacity" Value=".7"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Row" Property="Opacity" Value=".52"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Symbol" TargetType="Path">
+      <Setter Property="Stroke" Value="{Binding RelativeSource={RelativeSource AncestorType=Button},Path=Foreground}"/>
+      <Setter Property="StrokeThickness" Value="1.35"/>
+      <Setter Property="StrokeStartLineCap" Value="Round"/>
+      <Setter Property="StrokeEndLineCap" Value="Round"/>
+      <Setter Property="StrokeLineJoin" Value="Round"/>
+      <Setter Property="Width" Value="18"/>
+      <Setter Property="Height" Value="18"/>
+      <Setter Property="Margin" Value="0,0,10,0"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+  </Grid.Resources>
+  <Border Name="Shade" Margin="22" CornerRadius="16" Background="{DynamicResource Paper}" IsHitTestVisible="False">
+    <Border.Effect><DropShadowEffect Color="Black" ShadowDepth="4" Direction="270" BlurRadius="21" Opacity=".19"/></Border.Effect>
+  </Border>
+  <Border Margin="22" Padding="5" CornerRadius="16" BorderThickness="1"
+          BorderBrush="{DynamicResource Line}" Background="{DynamicResource Paper}">
+    <StackPanel>
+      <Grid Margin="10,7,11,9">
+        <Viewbox Width="104" Height="22" HorizontalAlignment="Left" AutomationProperties.Name="AscendFIRst">
+          <!-- project-logo -->
+        </Viewbox>
+        <TextBlock Name="Activity" MaxWidth="119" TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" VerticalAlignment="Center"
+                   FontSize="12.5" Foreground="{DynamicResource Quiet}" Text="运行中"/>
+      </Grid>
+      <Button Name="Open" AutomationProperties.Name="打开工作台">
+        <DockPanel>
+          <Path Style="{StaticResource Symbol}" Data="M10.5,2.75 H15.25 V7.5 M15,3 L8.3,9.7 M7,3.5 H4.4 Q2.7,3.5 2.7,5.2 V13.3 Q2.7,15 4.4,15 H12.5 Q14.2,15 14.2,13.3 V11"/>
+          <TextBlock VerticalAlignment="Center" Text="打开工作台"/>
+          <TextBlock Name="TaskCount" HorizontalAlignment="Right" VerticalAlignment="Center"
+                     Foreground="{DynamicResource Quiet}" FontSize="12.5"/>
+        </DockPanel>
+      </Button>
+      <Button Name="Copy" AutomationProperties.Name="复制地址">
+        <DockPanel>
+          <Path Style="{StaticResource Symbol}" Name="CopyIcon" Data="M5.75,6 H15.25 V15.5 H5.75 Z M3,12 V3 H12"/>
+          <TextBlock Name="CopyLabel" VerticalAlignment="Center" Text="复制地址"/>
+          <TextBlock Name="Address" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12.5"
+                     Foreground="{DynamicResource Quiet}"/>
+        </DockPanel>
+      </Button>
+      <Border Height="1" Background="{DynamicResource Line}" Margin="9,5"/>
+      <Button Name="Quit" AutomationProperties.Name="退出工作台">
+        <DockPanel>
+          <Path Style="{StaticResource Symbol}" Data="M9,2 V8 M5.25,4.25 A6.25,6.25 0 1 0 12.75,4.25"/>
+          <TextBlock Name="QuitLabel" VerticalAlignment="Center" Text="退出工作台"/>
+          <TextBlock Name="QuitNote" HorizontalAlignment="Right" VerticalAlignment="Center"
+                     Foreground="{DynamicResource Quiet}" FontSize="12.5"/>
+        </DockPanel>
+      </Button>
+    </StackPanel>
+  </Border>
+</Grid>

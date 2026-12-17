@@ -72,7 +72,8 @@ class ChatApprovalReplayTests(unittest.TestCase):
         names = {item["function"]["name"] for item in request.get("tools", [])}
         if purpose == "main_chat":
             self.assertTrue({"delegate", "save_file", "read_file", "read_approval", "run_command"} <= names)
-            self.assertEqual([t["function"]["name"] for t in request["tools"][-3:]], ["history_read", "run_command", "workspace"])
+            self.assertEqual([t["function"]["name"] for t in request["tools"][-5:]],
+                             ["history_read", "run_command", "workspace", "search_web", "read_web_page"])
             self.assertFalse(names & {"create_ticket", "delegate_coder"})
         elif purpose == "project_intake":
             self.assertTrue({"run_command", "create_ticket", "read_file"} <= names)
@@ -103,7 +104,7 @@ class ChatApprovalReplayTests(unittest.TestCase):
         project = self.runtime.store.save_project({"root": str(self.root), "name": "docs"})
         path = self.root / "notes.txt"
         path.write_text("original")
-        edit = {"path": path.name, "content": "new"}
+        edit = {"path": path.name, "content": "new", "approval_reason": "Replace the original notes."}
         group = tool("save_file", "write", **edit)
         group["choices"][0]["message"]["tool_calls"].extend(
             tool("read_file", "other", path=path.name)["choices"][0]["message"]["tool_calls"])
@@ -130,7 +131,7 @@ class ChatApprovalReplayTests(unittest.TestCase):
         output = "诊断结果。\\\"\n" * 1200
         (self.root / "value.txt").write_text("original")
 
-        def check(command, cwd, timeout):
+        def check(command, cwd, timeout, cancel=None, output_limit=None):
             self.assertEqual(command, "check")
             self.assertNotEqual(Path(cwd), self.root)
             (Path(cwd) / "value.txt").write_text("updated")
@@ -143,7 +144,8 @@ class ChatApprovalReplayTests(unittest.TestCase):
             self.assertEqual(direct["result"]["stderr"]["text"], "warning")
             first = direct["result"]["stdout"]
             self.assertEqual(first["text"], output[:first["next_offset"]])
-            self.assertLess(first["next_offset"], 280)
+            self.assertGreater(first["next_offset"], 0)
+            self.assertLess(first["next_offset"], len(output))
             return tool("read_approval", "more", approval_id=direct["approval"]["id"],
                         field="stdout", offset=first["next_offset"])
 
@@ -176,7 +178,7 @@ class ChatApprovalReplayTests(unittest.TestCase):
         self.assertEqual(result(previous, "cmd")["approval"]["status"], "pending")
         self.assertEqual(result(previous, "other")["projects"], [])
 
-        def make(command, cwd, timeout):
+        def make(command, cwd, timeout, cancel=None, output_limit=None):
             self.assertEqual(command, "make")
             (Path(cwd) / "new.txt").write_text("ready")
             return {"exit_code": 0, "stdout": output, "stderr": output}
@@ -251,7 +253,9 @@ class ChatApprovalReplayTests(unittest.TestCase):
             previous = self.requests[-1]
             actions = self.runtime.actions.list("pending")
             self.assertEqual(len(actions), 2)
-            with patch("ascendfirst.runtime.run_command", side_effect=lambda cmd, *_: {"exit_code": 0, "stdout": cmd}):
+            with patch("ascendfirst.runtime.run_command", side_effect=lambda cmd, *_, cancel=None, output_limit=None: {
+                "exit_code": 0, "stdout": cmd,
+            }):
                 for action in actions:
                     res = self.runtime.confirm_approval(action["id"], expected_digest=action["digest"], continue_turn=True)
                     self.assertEqual(res["approval"]["status"], "succeeded")
@@ -277,7 +281,8 @@ class ChatApprovalReplayTests(unittest.TestCase):
             return tool("list_projects", "separate")
 
         self.script.extend([tool("read_file", "before", path=path.name),
-                            tool("save_file", "write", path=path.name, content="second"), busy,
+                            tool("save_file", "write", path=path.name, content="second",
+                                 approval_reason="Overwrite the stored value."), busy,
                             tool("read_file", "after", path=path.name), reply()])
         turn = self.runtime.submit_chat("修改文件，顺便看一下工程。", project_id=project["id"])["turn_id"]
         try:
@@ -341,14 +346,14 @@ class ChatApprovalReplayTests(unittest.TestCase):
         self.script.append(reply())
         self.runtime.route("命令从哪里运行？")
         approval = self.runtime.request_command(self.root, "echo cwd")
-        output = ("X" * 272 + "\n" + str(self.root) + "\n" + self.root.as_posix() + "/sub/a.py:4\n" +
+        output = ("X" * 8184 + "\n" + str(self.root) + "\n" + self.root.as_posix() + "/sub/a.py:4\n" +
                   json.dumps(str(self.root), ensure_ascii=False) + "\n" + str(Path.home()) + "\n")
         with patch("ascendfirst.runtime.run_command", return_value={"exit_code": 0, "stdout": output}):
             receipt = self.runtime.confirm_approval(approval["id"], expected_digest=approval["digest"])
         first = self.runtime.router.read_approval(approval["id"], "stdout")
         second = self.runtime.router.read_approval(approval["id"], "stdout", first["next_offset"])
         visible = first["text"] + second["text"]
-        self.assertEqual(visible, "X" * 272 + '\n.\n./sub/a.py:4\n"."\n~\n')
+        self.assertEqual(visible, "X" * 8184 + '\n.\n./sub/a.py:4\n"."\n~\n')
         self.assertEqual(public_approval(receipt)["result"]["stdout_chars"], len(visible))
         self.assertIsNone(second["next_offset"])
         self.assertEqual(self.runtime.actions.get(approval["id"])["receipt"]["stdout"], output)
@@ -416,10 +421,10 @@ class ChatApprovalReplayTests(unittest.TestCase):
         join = subprocess.list2cmdline if os.name == "nt" else shlex.join
         inspect = join([sys.executable, "-c", "from pathlib import Path; print(Path('trial.txt').exists())"])
         write = "from pathlib import Path\nPath('trial.txt').write_text('ok')\n"
-        self.intake(tool("run_command", "prepare", root=str(self.root),
+        self.intake(tool("run_command", "prepare", root=str(self.root), approval_reason="Prepare a copy.",
                          command=join([sys.executable, "prepare.py"]), runner_path="prepare.py", runner_content=write),
-                    tool("run_command", "other", root=str(other), command=inspect),
-                    tool("run_command", "original", root=str(self.root), command=inspect), reply())
+                    tool("run_command", "other", root=str(other), command=inspect, approval_reason="Check other copy."),
+                    tool("run_command", "original", root=str(self.root), command=inspect, approval_reason="Recheck."), reply())
         first, = self.runtime.route("本次临时生成一份数据，让另一条命令读取。")["approvals"]
         start = self.continue_after(first)["result"]
         trial = Path(start["working_directory"]) / "trial.txt"
@@ -454,6 +459,20 @@ class ChatApprovalReplayTests(unittest.TestCase):
             self.assertEqual(len(self.runtime.actions.list()), 3)
             self.assertFalse(self.runtime.actions.list("pending"))
 
+    def test_uncertain_command_immediate_repeat_reuses_the_receipt(self):
+        project = self.runtime.store.save_project({"root": str(self.root), "name": "check"})
+        self.intake(tool("run_command", "first", command="run-check"),
+                    tool("run_command", "retry", command="run-check"), reply())
+        with patch("ascendfirst.runtime.run_command",
+                   return_value={"exit_code": None, "timed_out": True, "stdout": "", "stderr": ""}) as run:
+            response = self.runtime.route("检查运行结果。", project_id=project["id"])
+        self.assertEqual(response["status"], "completed")
+        self.assertEqual(run.call_count, 1)
+        first, retry = (result(self.requests[-1], name) for name in ("first", "retry"))
+        self.assertEqual(retry["approval"]["id"], first["approval"]["id"])
+        self.assertEqual(retry["execution_state"], "unknown")
+        self.assertIn("receipt", retry["next_step"])
+
     def test_read_search_and_list_can_follow_an_experiment_without_another_command(self):
         project = self.runtime.store.save_project({"root": str(self.root), "name": "data"})
         (self.root / "value").write_text("before")
@@ -467,7 +486,7 @@ class ChatApprovalReplayTests(unittest.TestCase):
             inspect, reply())
         self.script.extend([tool("read_file", "after-intake", path="value"), reply()])
 
-        def generate(command, cwd, timeout):
+        def generate(command, cwd, timeout, cancel=None, output_limit=None):
             (Path(cwd) / "value").write_text("after")
             (Path(cwd) / "other").write_text("2")
             return {"exit_code": 0, "stdout": "created"}
@@ -495,7 +514,7 @@ class ChatApprovalReplayTests(unittest.TestCase):
                     tool("run_command", "revisit", command="check"), reply())
         roots = []
 
-        def launch(command, root, timeout):
+        def launch(command, root, timeout, cancel=None, output_limit=None):
             roots.append(Path(root))
             data = Path(root) / "value"
             if command == "edit":
@@ -566,7 +585,7 @@ class ChatApprovalReplayTests(unittest.TestCase):
 
     def test_old_approval_does_not_restart_or_inject_an_observation_into_a_new_subject(self):
         for reset in (False, True):
-            self.intake(tool("run_command", "probe", root=str(self.root), command="echo old"))
+            self.intake(tool("run_command", "probe", root=str(self.root), command="echo old", approval_reason="Old copy."))
             self.script.append(reply())
             previous, = self.runtime.route("测一下旧工程")["approvals"]
             if reset:
@@ -579,7 +598,8 @@ class ChatApprovalReplayTests(unittest.TestCase):
             self.assertNotIn("stale result", json.dumps(self.runtime.store.messages("router")))
 
     def test_policy_expiry_is_visible_when_reading_a_known_approval(self):
-        self.intake(tool("run_command", "propose", root=str(self.root), command="echo fixture"))
+        self.intake(tool("run_command", "propose", root=str(self.root), command="echo fixture",
+                         approval_reason="Probe the unregistered project."))
         pending, = self.runtime.route("Propose a diagnostic check.")["approvals"]
         self.runtime.actions.set_policy("confirm", expected_version=0)
         with self.assertRaisesRegex(ActionConflict, "Approval policy changed"):
@@ -587,6 +607,23 @@ class ChatApprovalReplayTests(unittest.TestCase):
         self.script.extend([tool("read_approval", "read-status", approval_id=pending["id"]), reply()])
         self.runtime.route("Did my approval go through?")
         self.assertEqual(result(self.requests[-1], "read-status")["approval"]["status"], "expired")
+
+    def test_approval_reports_how_to_get_status_and_which_output_is_available(self):
+        self.runtime.actions.set_policy("unrestricted_turbo", expected_version=0)
+        self.intake(tool("run_command", "propose", root=str(self.root), command="echo fixture"), reply())
+        with patch("ascendfirst.runtime.run_command", return_value={"exit_code": 0, "stdout": "fixture"}):
+            self.runtime.route("Run one diagnostic.")
+        action, = self.runtime.actions.list()
+        self.script.extend([tool("read_approval", "bad-status", approval_id=action["id"], field="status"),
+                            tool("read_approval", "wrong-output", approval_id=action["id"], field="entries"),
+                            tool("read_approval", "summary", approval_id=action["id"]), reply()])
+        self.runtime.route("Check the outcome.")
+        payload = self.requests[-1]
+        self.assertIn("approval_id alone", result(payload, "bad-status")["error"])
+        missing = result(payload, "wrong-output")
+        self.assertEqual(missing["available_fields"], ["stdout"])
+        self.assertEqual(missing["status"], result(payload, "summary")["approval"]["status"])
+        self.assertNotIn("fixture", str(missing))
 
     def test_automatic_approval_output_is_available_in_its_chat_epoch(self):
         self.runtime.actions.set_policy("unrestricted_turbo", expected_version=0)

@@ -41,7 +41,7 @@ class PersistentJourneysTest(unittest.TestCase):
         # Admission uses the real chat worker. The clock test advances claims
         # synchronously so the evaluator and model never race the fake clock.
         with patch("ascendfirst.tickets.Tickets.start"):
-            self.runtime = Runtime(root / "state")
+            self.runtime = Runtime(root / "state", work_protocol=1)
         self.addCleanup(self.runtime.close)
         self.project = self.runtime.store.save_project({"root": str(project)})["id"]
 
@@ -89,7 +89,7 @@ class PersistentJourneysTest(unittest.TestCase):
         self.assertIn(self.active_turn, action["bindings"]["original_turns"])
         self.assertEqual([row["content"] for row in ticket["spec"]["originals"]], [text])
         self.assertTrue(ticket["spec"]["continue_research"])
-        self.assertEqual(self.grant(ticket), {"max_model_calls_per_cycle": 40, "max_repairs_per_cycle": 1})
+        self.assertEqual(self.grant(ticket), {})
         info = self.runtime.tickets_service.detail(ticket["id"])
         self.assertIsNone(info["timing"]["deadline_at"])
         self.assertIsNone(info["physical_eval_ceiling"])
@@ -100,22 +100,23 @@ class PersistentJourneysTest(unittest.TestCase):
         ticket, = self.tickets()
         limits = self.grant(ticket)
         self.assertFalse(ticket["spec"].get("continue_research", False))
-        self.assertEqual(limits, {"max_model_calls_per_cycle": 40, "max_repairs_per_cycle": 1})
+        self.assertEqual(limits, {})
         self.assertIsNone(self.runtime.ticket_details(ticket["id"])["physical_eval_ceiling"])
         self.assertEqual(self.runtime.actions.list("pending"), [])
 
     def test_old_explicit_limits_are_frozen_but_can_be_cleared_for_future_work(self):
-        saved = {"max_chat_calls": 80, "max_cycles": 2, "max_evals": 5}
+        saved = {"max_chat_calls": 80, "max_cycles": 2, "max_evals": 5, "max_repairs_per_cycle": 1}
         self.runtime.store.set_setting("advanced_settings", saved)
         self.chat("核对先前版本", {"outcome": "verified_delivery"})
         first, = self.tickets()
         limits = self.grant(first)
         self.assertEqual((limits["max_cycles"], limits["max_evals"], limits["max_physical_runs"]), (2, 5, 5))
+        self.assertEqual(limits["max_repairs_per_cycle"], 1)
         self.assertEqual(self.runtime.advanced_settings()["max_chat_calls"], 80)
         self.runtime.set_advanced_settings({k: None for k in saved})
         self.chat("再核对新版本", {"outcome": "verified_delivery"})
         second, = [row for row in self.tickets() if row["id"] != first["id"]]
-        self.assertFalse({"max_cycles", "max_evals", "max_physical_runs"} & self.grant(second).keys())
+        self.assertEqual(self.grant(second), {})
         self.assertEqual(self.runtime.ticket_details(first["id"])["budget"], limits)
 
     def test_explicit_ordinary_counter_can_narrow_an_open_allowance(self):
@@ -181,12 +182,8 @@ class PersistentJourneysTest(unittest.TestCase):
         self.assertEqual(len(tickets), 2)
         first = next(ticket for ticket in tickets if not ticket["spec"].get("continue_research"))
         second = next(ticket for ticket in tickets if ticket["spec"].get("continue_research"))
-        self.assertEqual(self.grant(first), {
-            **timed, "max_model_calls_per_cycle": 40, "max_repairs_per_cycle": 1,
-        })
-        self.assertEqual(self.grant(second), {
-            **constrained, "max_physical_runs": 120, "max_model_calls_per_cycle": 40, "max_repairs_per_cycle": 1,
-        })
+        self.assertEqual(self.grant(first), timed)
+        self.assertEqual(self.grant(second), {**constrained, "max_physical_runs": 120})
         self.assertEqual(self.runtime.actions.list("pending"), [])
 
     def test_continuous_work_inherits_policy_limits_and_cannot_exceed_them_silently(self):
@@ -194,9 +191,7 @@ class PersistentJourneysTest(unittest.TestCase):
         self.runtime.actions.set_policy("project_turbo", budget_grant=cap, expected_version=0)
         self.chat("用工作区已给的额度持续做这个算子，已有校验别放松。", {"outcome": "ongoing_research"})
         existing, = self.tickets()
-        self.assertEqual(self.grant(existing), {
-            **cap, "max_model_calls_per_cycle": 40, "max_repairs_per_cycle": 1,
-        })
+        self.assertEqual(self.grant(existing), cap)
         for key, value in cap.items():
             with self.subTest(limit=key):
                 result = self.chat("接着优化这个算子，仍按目前的工作区授权执行。",

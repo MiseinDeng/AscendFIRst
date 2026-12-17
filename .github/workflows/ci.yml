@@ -44,7 +44,7 @@ jobs:
           node --check web/eve/project-intake.js
 
       - name: Run Web interaction tests
-        run: node --test tests/test_web_work_brief.mjs tests/test_web_ticket_controls.mjs
+        run: node --test tests/test_web_work_brief.mjs tests/test_web_ticket_controls.mjs frontend/tests/*.mjs
 
       - name: Run backend and portable package tests
         run: python -m unittest discover -s tests -v

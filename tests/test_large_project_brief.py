@@ -42,7 +42,7 @@ class LargeProjectBriefTest(unittest.TestCase):
         self.sample = self.samples[361]
         self.late_marker = "尾部样本：右侧保留间隔"
         self.sample["notes"] = (self.late_marker + '，字面包含引号 " 和反斜杠 \\。\n') * 60
-        self.runtime = Runtime(root / "fixture-state")
+        self.runtime = Runtime(root / "fixture-state", work_protocol=1)
         self.addCleanup(self.runtime.close)
         self.runtime.providers.save({"id": "synthetic", "model": "synthetic", "protocol": "openai_compatible",
                                      "base_url": "http://provider.invalid/v1", "context_window": 32768})

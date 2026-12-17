@@ -1,0 +1,218 @@
+.web-preferences[open] {
+  inset: 0;
+  margin: auto;
+  width: min(54rem, calc(100% - 3rem));
+  height: min(40rem, 80dvh, calc(100% - 3rem));
+  border: 1px solid var(--line);
+  border-radius: var(--dialog-radius);
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 6px 20px #0000000a, 0 22px 68px #00000014;
+  overflow: hidden;
+}
+
+.web-preferences[open]::backdrop { background: #10101035; }
+.web-preferences .web-settings-inner {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.web-preferences .web-settings-header {
+  height: 3.48rem;
+  padding-inline: 1.25rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.web-settings-title { display: flex; align-items: center; gap: .72rem; }
+.web-settings-title > span {
+  display: grid;
+  place-items: center;
+  color: var(--ink);
+}
+.web-preferences .web-settings-title h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 550;
+}
+.web-settings-header .web-settings-close { min-width: 2.5rem; min-height: 2.5rem; color: var(--muted); }
+.web-preferences .web-settings-grid {
+  grid-template-columns: 11rem minmax(0, 1fr);
+  gap: 0;
+  margin: 0;
+}
+.web-preferences .web-settings-grid > nav {
+  padding: .93rem .62rem;
+  border-inline-end: 1px solid var(--line);
+  background: var(--surface);
+  overscroll-behavior: contain;
+}
+.web-preferences .web-settings-grid > nav button {
+  margin-bottom: .16rem;
+  padding: .4rem .68rem;
+  min-height: 2.2rem;
+  text-align: start;
+  font-size: .88rem;
+  color: var(--control);
+  line-height: 1.5;
+}
+.web-preferences .web-settings-grid > nav button[aria-current] {
+  background: var(--subtle);
+  color: var(--ink);
+  font-weight: 500;
+}
+.web-preferences .web-settings-grid > nav button:focus-visible {
+  outline: 1px solid var(--muted);
+  outline-offset: -1px;
+}
+.web-preferences .web-settings-grid > section {
+  padding: 1.52rem clamp(1.25rem, 3.2vw, 2.3rem) 2.35rem;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  scrollbar-gutter: stable;
+}
+.web-settings-page-heading { margin-bottom: 1.1rem; }
+.web-settings-page-heading h3 { margin: 0; font-size: 1.13rem; font-weight: 560; line-height: 1.4; }
+.web-settings-page-picker { display: none; }
+.web-preferences .web-settings-grid .management { gap: 1rem; padding-top: 0; }
+.web-preferences .web-settings-grid .management > .management-card,
+.web-preferences .web-settings-grid .management > .management-details {
+  gap: .68rem;
+  padding: .3rem 0 1.2rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.web-preferences .web-settings-grid .management > :last-child { border-bottom: 0; }
+.web-preferences .management :is(h3, h4) { line-height: 1.45; font-weight: 550; }
+.web-preferences .management :is(summary, label) { color: var(--ink); }
+.web-preferences .management :is(input, select, textarea):not([type=checkbox], [type=radio]) {
+  min-height: 2.05rem;
+  border-radius: var(--control-radius);
+  padding: .32rem .56rem;
+  line-height: 1.45;
+}
+.web-preferences .management :is(select, textarea):focus-visible {
+  outline: 1px solid var(--muted);
+  outline-offset: 0;
+}
+.web-preferences .management :is(.management-card, .management-details) :is(.management-card, .management-details),
+.web-preferences .management .management-list > li.management-card {
+  padding: .65rem 0; border: 0; border-radius: 0;
+}
+.web-preferences .management .management-list { gap: 0; }
+.web-preferences .management .management-list > li.management-card + li.management-card {
+  border-top: 1px solid var(--line);
+}
+.web-preferences .management pre { background: var(--subtle); border-radius: var(--control-radius); }
+.web-preferences .management :is(input, select, textarea):not([type=checkbox], [type=radio]) { border-color: var(--line); }
+.web-preferences .management :is(input, select, textarea):focus-visible { outline: 1px solid var(--muted); outline-offset: 0; }
+.web-preferences .management select:not([multiple]):not([size]) {
+  padding-inline-end: 1.76rem; appearance: none;
+  background-image: linear-gradient(45deg, transparent 45%, var(--muted) 47% 61%, transparent 64%),
+    linear-gradient(135deg, transparent 45%, var(--muted) 47% 61%, transparent 64%);
+  background-size: .31rem .31rem; background-position: right .93rem center, right .66rem center;
+  background-repeat: no-repeat;
+}
+@media (forced-colors: active) {
+  .web-preferences .management select:not([multiple]):not([size]) { appearance: auto; background-image: none; }
+}
+.web-preferences .management .management-stack { gap: .72rem; }
+.web-preferences .management .management-actions { gap: .35rem .52rem; }
+.web-preferences .management-danger { color: var(--error); }
+.web-preferences .web-history-confirmation {
+  padding-inline-start: .75rem;
+  border-inline-start: 1px solid var(--line);
+}
+.web-preferences .web-history-confirmation button[aria-disabled="true"] {
+  opacity: .55;
+  cursor: default;
+}
+.web-preferences .management-empty {
+  padding: .62rem 0;
+  color: var(--muted);
+  font-size: .83rem;
+}
+.web-appearance { grid-template-columns: auto 1fr; align-items: center; }
+.web-preferences .web-settings-grid .management > .web-appearance { gap: 1.15rem; }
+.web-setting-choice { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .2rem .4rem; }
+.web-setting-choice > button {
+  display: inline-flex; align-items: center; justify-content: center; gap: .38rem; text-align: start;
+  padding: .45rem .54rem; font-size: .87rem; line-height: 1.5;
+  background: transparent; border: none; border-radius: var(--control-radius); color: var(--muted);
+}
+.web-setting-choice > button:hover { background: var(--subtle); color: var(--ink); }
+.web-setting-choice > button[aria-pressed=true] { color: var(--ink); font-weight: 500; }
+.web-setting-choice-check { color: var(--accent); }
+.web-setting-choice button:not([aria-pressed=true]) .web-setting-choice-check { visibility: hidden; }
+.web-setting-density button { min-width: 5.4rem; }
+.web-settings-connection { margin-bottom: .85rem; }
+.web-settings-dot { display: inline-block; width: .43rem; height: .43rem; margin-inline-end: .38rem; border-radius: 50%; background: var(--ink); vertical-align: .08em; }
+.web-preferences .settings-editor .settings-policy-choice {
+  align-items: start;
+  padding: .56rem 0;
+  border: 0;
+  cursor: pointer;
+}
+.settings-policy-choice > input { margin: .16rem 0 0; }
+.settings-policy-choice .management-muted { display: block; line-height: 1.5; }
+.settings-policy-choice:has(input:checked) { color: var(--ink); }
+.management-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+.web-model-settings .management-card { background: var(--surface); }
+.web-model-settings .management-card.management-model-active { border-color: var(--line); }
+.web-model-settings .management-tag {
+  padding: 0;
+  color: var(--error);
+  line-height: 1.55;
+}
+.web-preferences .management .web-settings-segment {
+  width: fit-content;
+  gap: .16rem;
+  padding: .16rem;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: var(--subtle);
+}
+.web-settings-segment > button.secondary { border-color: transparent; background: none; }
+.web-preferences .web-settings-segment > button[aria-pressed=true] {
+  border-color: var(--line);
+  background: var(--surface);
+  font-weight: 650;
+}
+
+@media (max-width: 740px) {
+  .web-preferences[open] { width: 100%; height: 100%; height: 100dvh; border: 0; border-radius: 0; }
+  .web-preferences .web-settings-header { padding-inline: 1rem; }
+  .web-preferences .web-settings-grid > nav { display: none; }
+  .web-settings-page-picker { display: block; flex: none; padding: .75rem 1rem .3rem; }
+  .web-settings-page-picker select {
+    min-width: 8rem;
+    min-height: 2.4rem;
+    max-width: 100%;
+    padding: .32rem .58rem;
+    border: 1px solid var(--line);
+    border-radius: var(--control-radius);
+    background: var(--surface);
+    font-size: .92rem;
+  }
+  .web-settings-page-picker select:focus-visible { outline: 1px solid var(--muted); outline-offset: 0; }
+  .web-settings-page-heading {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .web-preferences .web-settings-grid > section { flex: 1; padding: 1rem 1rem max(2rem, env(safe-area-inset-bottom)); }
+  .web-preferences .web-settings-grid .management :is(input, select, textarea) { font-size: 1rem; }
+  .web-setting-choice { gap: .16rem .82rem; }
+  .web-setting-choice > button { gap: .22rem; white-space: nowrap; }
+  .web-appearance { grid-template-columns: 1fr; }
+  .web-preferences .web-settings-grid .management > .web-appearance { gap: .4rem; }
+  .web-setting-choice { justify-content: flex-start; margin-left: -.48rem; column-gap: .06rem; }
+  .web-setting-choice > button { padding-inline: .48rem; min-width: 0; }
+}
+
+@media (max-width: 360px) {
+  .web-setting-choice > button > svg:not(.web-setting-choice-check) { display: none; }
+}

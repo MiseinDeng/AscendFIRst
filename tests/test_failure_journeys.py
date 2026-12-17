@@ -42,7 +42,9 @@ class FailureJourneys(WorkspaceCase):
             return {"content": json.dumps(self.reply)}
         self.runtime.providers.complete = model
 
-    def perform(self, rows, **budget):
+    def perform(self, rows, *, protocol=1, **budget):
+        # The historical reply fixture emits the v1 JSON retry_baseline action.
+        self.runtime.work_protocol = protocol
         self.plan.write_text(json.dumps(rows), encoding="utf8")
         self.original = manifest(self.project_dir)
         ticket = self.request("POST", "/api/tickets", {
@@ -51,6 +53,26 @@ class FailureJourneys(WorkspaceCase):
         self.ticket_id = ticket["id"]
         return self.wait_until(lambda: self.runtime.ticket_details(self.ticket_id),
                                lambda t: t["status"] not in {"queued", "running"})
+
+    def test_v2_failed_baseline_cannot_be_completed_by_a_summary_or_an_unfunded_retry(self):
+        records = []
+        def model(messages, *, purpose, **kwargs):
+            self.assertEqual(purpose, "ticket_planner")
+            if messages[-1]["role"] == "user":
+                return {"content": "", "tool_calls": [
+                    {"name": "remeasure_baseline", "arguments": {}, "id": "retry"}]}
+            records.append(json.loads(messages[-1]["content"]))
+            return {"content": "Reviewed available observations."}
+        self.runtime.providers.complete = model
+        result = self.perform([unavailable("Temporary outage"), observation()], protocol=2, max_evals=1)
+        self.assertEqual((result["status"], result["consumed"]["physical_runs"]), ("blocked", 1))
+        self.assertEqual(result["consumed"]["repairs"], 0)
+        self.assertIn("Temporary outage", result["summary"])
+        self.assertEqual(result["stop_reason"], "baseline_unavailable")
+        self.assertEqual(result["deliveries"], [])
+        self.assertEqual(records[0]["code"], "evaluation_budget_exhausted")
+        self.assertEqual(records[0]["execution_state"], "not_run")
+        self.assertIn("read_run", records[0]["next_step"])
 
     def test_planner_can_recover_a_busy_resource_without_rewriting_the_project(self):
         result = self.perform([unavailable("Device busy. Previous job just released it."), observation()])

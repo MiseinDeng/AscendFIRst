@@ -1,69 +1,40 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, reactive, watch } from 'vue';
+import SourceDiff from './SourceDiff.vue';
+import { splitRunDiff } from './sourceDiff';
 
 const props = defineProps<{ diff: string | null }>();
+const parsed = computed(() => splitRunDiff(props.diff));
+const visibleLines = reactive(new Map<number, string[]>());
 
-interface ChangedFile { path: string; kind: string; lines: string[] }
+watch(() => props.diff, () => visibleLines.clear());
 
-const files = computed(() => {
-  const result: ChangedFile[] = [];
-  if (!props.diff) return result;
-  const lines = props.diff.replace(/\n$/, '').split('\n');
-  let file: ChangedFile | undefined;
-  let beforeRemaining = 0;
-  let afterRemaining = 0;
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index];
-    if (beforeRemaining || afterRemaining) {
-      file?.lines.push(line);
-      if (line[0] === '-' || line[0] === ' ') beforeRemaining--;
-      if (line[0] === '+' || line[0] === ' ') afterRemaining--;
-      continue;
-    }
-    const binaryPath = /^Binary file changed: (.+)$/.exec(line)?.[1];
-    if (binaryPath) {
-      result.push({ path: binaryPath, kind: '二进制变动', lines: [] });
-      file = undefined;
-      continue;
-    }
-    const before = /^--- (a\/.+|\/dev\/null)$/.exec(line)?.[1];
-    const after = /^\+\+\+ (b\/.+|\/dev\/null)$/.exec(lines[index + 1] ?? '')?.[1];
-    if (before && after) {
-      const added = before === '/dev/null';
-      const removed = after === '/dev/null';
-      file = { path: (removed ? before : after).slice(2), kind: added ? '新增' : removed ? '删除' : '修改',
-        lines: [line, lines[++index]] };
-      result.push(file);
-      continue;
-    }
-    if (!file) {
-      file = { path: '原始差异', kind: '', lines: [] };
-      result.push(file);
-    }
-    file.lines.push(line);
-    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
-    if (hunk) {
-      beforeRemaining = Number(hunk[1] ?? 1);
-      afterRemaining = Number(hunk[2] ?? 1);
-    }
+function toggleFile(index: number, event: Event) {
+  if ((event.currentTarget as HTMLDetailsElement).open) {
+    const file = parsed.value.files[index];
+    if (file) visibleLines.set(index, parsed.value.lines.slice(file.start, file.end));
+  } else {
+    visibleLines.delete(index);
   }
-  return result;
-});
+}
 </script>
 
 <template>
-  <p v-if="!files.length">{{ diff === null ? '本次运行没有可用的差异记录。' : '本次运行没有文本差异。' }}</p>
-  <details v-for="(file, index) in files" v-else :key="file.path + ':' + index" class="changed-file">
-    <summary><code>{{ file.path }}</code><span v-if="file.kind">{{ file.kind }}</span></summary>
-    <pre v-if="file.lines.length" tabindex="0" :aria-label="'差异 ' + file.path"><code>{{ file.lines.join('\n') }}</code></pre>
-    <p v-else>二进制文件没有文本差异。</p>
+  <p v-if="!parsed.files.length">{{ diff === null ? '本次运行没有可用的差异记录。' : '本次运行未记录文本差异。' }}</p>
+  <details v-for="(file, index) in parsed.files" v-else :key="file.path + ':' + index" class="changed-file"
+    :open="visibleLines.has(index)" @toggle="toggleFile(index, $event)">
+    <summary><code>{{ file.path }}</code><span v-if="file.kind">{{ file.kind }}</span>
+      <span v-if="file.added" :aria-label="`新增 ${file.added} 行`">+{{ file.added }}</span>
+      <span v-if="file.removed" :aria-label="`删除 ${file.removed} 行`">−{{ file.removed }}</span>
+    </summary>
+    <SourceDiff v-if="file.start !== file.end && visibleLines.has(index)"
+      :lines="visibleLines.get(index) ?? []" :path="file.path" />
+    <p v-else-if="file.start === file.end">二进制文件没有文本差异。</p>
   </details>
 </template>
 
 <style scoped>
-.changed-file { border-top: 1px solid var(--line); margin: 5px 0; padding: 7px 0 3px; }
+.changed-file { border-top: 1px solid var(--line); margin: .35rem 0; padding: .52rem 0 .16rem; }
 .changed-file summary { cursor: pointer; overflow-wrap: anywhere; }
-.changed-file summary span { margin-inline-start: .6rem; color: var(--muted); font-size: .82em; }
-.changed-file pre { overflow: auto; max-height: 23rem; margin: 6px 0 0; padding: 8px; border-radius: 6px;
-  background: var(--wash); white-space: pre; }
+.changed-file summary span { margin-inline-start: .6rem; color: var(--muted); font-size: .82em; font-variant-numeric: tabular-nums; }
 </style>

@@ -2,11 +2,13 @@
 
 欢迎共同维护 **AscendFIRst**！为保证多人协作顺畅、CI 稳定以及 GitHub / GitCode 双平台一致，请遵守以下规范。
 
-## 1. 提交位置与许可
+## 1. 双平台同步约定（GitHub 主仓 + GitCode 自动镜像）
 
-请在 [GitHub](https://github.com/MiseinDeng/AscendFIRst) 提交 Issue 和 Pull Request。[GitCode](https://gitcode.com/misein/AscendFIRst) 用于镜像分发。两边使用相同提交和版本标签。
+- **唯一主开发仓**：GitHub（`MiseinDeng/AscendFIRst`）。所有 Issue、Pull Request、Code Review 与 CI 均在 GitHub 上进行。
+- **GitCode 自动同步**：每当 PR 合并到 GitHub `main` 分支或推送 `v*` 版本标签时，GitHub Actions（`.github/workflows/sync-gitcode.yml`）会自动将 `main` 分支和所有标签单向同步到 GitCode 镜像仓（`misein/AscendFIRst`）。
+- **重要红线**：协作者**不要直接向 GitCode 推送新提交或合并 PR**，否则会导致自动镜像出现非快进（non-fast-forward）分叉。所有改动请统一提交到 GitHub。
 
-请确认自己有权按 MIT 提交新增的自研代码。引入第三方代码、示例、图标或文档时，请记录来源、固定版本、适用许可和修改范围，保留版权声明与必要的许可全文。无法确认再分发权限时，请提供上游链接，避免将原件、派生资料库和打包副本提交到仓库。
+请确认自己有权按 MIT 提交新增的自研代码。引入第三方代码、示例、图标或文档时，请在来源清单中记录来源、固定版本、适用许可和修改范围，并保留所需的版权声明和许可全文。再分发权限尚待确认时，请提供上游链接。[MIT 许可](LICENSE) · [来源清单](UPSTREAM.md)
 
 ## 2. 分支与 PR 流程
 
@@ -51,4 +53,4 @@ git tag -a v1.0.1 -m "AscendFIRst v1.0.1: <版本亮点>"
 git push origin v1.0.1
 ```
 
-配置 GitCode 同步密钥与仓库地址后，GitHub Actions 可同步 `main` 和版本标签。每次发布后核对两端的提交及标签对象。
+配置 GitCode 同步密钥和仓库地址后，推送 `v*` 标签会触发 GitHub Actions 同步 `main` 和标签。发布后请核对两端的提交及标签对象。

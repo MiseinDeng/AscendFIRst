@@ -492,7 +492,7 @@ class ProjectIntakeTests(unittest.TestCase):
         self.assertEqual(runtime.store.tickets(), [])
 
     def test_one_approval_starts_an_existing_project_using_the_original_request(self):
-        runtime = Runtime(self.root / "state")
+        runtime = Runtime(self.root / "state", work_protocol=1)
         self.addCleanup(runtime.close)
         runtime.actions.set_policy("confirm", roots=[str(self.project)], expected_version=0)
         runtime.tickets_service.planner = SimpleNamespace(

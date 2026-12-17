@@ -55,7 +55,9 @@ class AgentTests(unittest.TestCase):
         def complete(messages, tools=(), model_id=None, **options):
             if options.get("purpose") == "ticket_planner":
                 self.assertLessEqual({item["name"] for item in tools}, {
-                    "list_files", "read_file", "search_files", "read_run", "history_read", "read_ticket_input"})
+                    "list_files", "read_file", "search_files", "read_run", "history_read", "read_ticket_input",
+                    "read_memory", "analyze_profile", "compare_outputs", "read_official_doc", "list_official_docs",
+                    "skill_read"})
                 return answer('{"approach":"Use the explicitly authorized evaluation contract."}')
             self.requests.append(messages)
             self.purposes.append(options.get("purpose"))
@@ -121,7 +123,19 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(detail["spec"]["model_id"], "selected")
         ticket_id = created["id"]
         run_id = detail["champion_run_id"]
+        with patch.object(self.runtime.store, "read_object", side_effect=AssertionError("Index read a raw object")):
+            page = self.runtime.router.read_ticket(ticket_id, run_index={})
+            self.assertEqual([r["run_id"] for r in page["runs"]], [run_id, detail["runs"][0]["id"]])
+            self.assertEqual(self.runtime.router.read_ticket(ticket_id, run_index={"status": "failed"})["runs"],
+                             [page["runs"][-1]])
+        with self.assertRaises(PermissionError):
+            self.runtime.router.read_ticket("some-other-ticket", run_index={})
+        initial = self.runtime.router.read_ticket(ticket_id, page["runs"][-1]["run_id"])
+        self.assertIn("read_ticket", initial["diagnostic"]["next_step"])
+        self.assertNotIn("read_run", initial["diagnostic"]["next_step"])
         index = self.runtime.router.read_ticket(ticket_id, run_id)
+        self.assertTrue(index["evidence"]["verified"])
+        self.assertEqual(index["reader"]["tool"], "read_ticket")
         self.assertEqual(index["source_files"], ["source/source.txt"])
         self.assertIn("1/python_check/files/result.json", index["artifacts"])
         delivered = self.runtime.router.read_ticket(ticket_id)["deliveries"][0]
@@ -216,6 +230,39 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(views["check"]["result"]["reused_copy"])
         self.assertNotIn(str(self.state), str(views))
 
+    def test_intake_returns_contract_field_errors_together_before_creating_any_work(self):
+        project = self.runtime.store.save_project({"root": str(self.root), "name": "sample"})
+        goal = "Confirm the value and measure the operator."
+        check = ("def check(source_dir, work_dir):\n"
+                 "    return {'verified': (source_dir/'source.txt').read_text().strip() == '3', "
+                 "'metrics': {'elapsed': 42}}")
+        contract = {"writable": ["source.txt"], "python_check": check,
+                    "metrics": [{"name": "elapsed", "direction": "min", "unit": "us"}]}
+        wrong = {**contract, "acceptance": "Compare against the reference.",
+                 "requirements": "Keep the result", "environment_notes": "No external dependencies"}
+
+        def retry(messages):
+            error = json.loads(messages[-1]["content"])
+            self.assertEqual(error["execution_state"], "not_run")
+            fields = {item["field"] for item in error["argument_issues"]}
+            self.assertEqual(fields, {"arguments.contract.acceptance", "arguments.contract.requirements",
+                                      "arguments.contract.environment_notes"})
+            self.assertIn("primary_metric", error["acceptance_fields"])
+            self.assertNotIn("dictionary update", str(error))
+            self.assertFalse(self.runtime.actions.list("pending"))
+            self.assertFalse(self.runtime.store.tickets())
+            return answer("", ("v2", "create_ticket", {
+                "contract": {**contract, "acceptance": {"primary_metric": "elapsed"}},
+                "options": {"criteria": {"checked": {"op": "verified"}}}}))
+
+        self._script(answer("", ("handoff", "delegate", {"outcome": "verified_delivery"})),
+                     answer("", ("v1", "create_ticket", {"contract": wrong})), retry, answer("已接手。"))
+        result = self.runtime.route(goal, project_id=project["id"])
+        self.assertEqual(result["status"], "completed")
+        created, = self.runtime.store.tickets()
+        self._wait(created["id"], "delivered")
+        self.assertEqual(len(self.runtime.store.runs(created["id"])), 1)
+
     def test_an_invalid_reporting_contract_can_be_repaired_before_any_evaluation(self):
         project = self.runtime.store.save_project({"root": str(self.root), "name": "local"})
         missing = {"writable": ["source.txt"], "stages": [
@@ -236,6 +283,32 @@ class AgentTests(unittest.TestCase):
         created, = self.runtime.store.tickets()
         self._wait(created["id"], "delivered")
         self.assertEqual(len(self.runtime.store.runs(created["id"])), 1)
+        self.assertFalse(self.runtime.actions.list("pending"))
+
+    def test_inline_ticket_preserves_mode_and_corrects_bad_pair_count_without_a_command_copy(self):
+        project = self.runtime.store.save_project({"root": str(self.root), "name": "local"})
+        contract = {"writable": ["source.txt"], "metrics": [{"name": "cost", "direction": "min"}],
+                    "python_check": ("def check(source_dir, work_dir):\n"
+                                     "    return {'verified': (source_dir/'source.txt').is_file(), "
+                                     "'metrics': {'cost': 3}}")}
+        wrong = {**contract, "acceptance": {"primary_metric": "cost", "paired_pairs": True}}
+        self._script(answer("", ("start", "delegate", {"outcome": "verified_delivery"})),
+                     answer("", ("change", "create_ticket", {"options": {"continue_research": True},
+                                                             "contract": contract})),
+                     answer("", ("copy", "create_ticket", {"draft_from_copy": ["source.txt"], "contract": contract})),
+                     answer("", ("pairs", "create_ticket", {"contract": wrong})),
+                     answer("", ("ok", "create_ticket", {"contract": contract, "options": {
+                         "continue_research": False, "criteria": {"test": {"op": "verified"}}}})),
+                     answer("已接手。"))
+        self.runtime.route("核对并交付", project_id=project["id"])
+        receipts = {m["tool_call_id"]: json.loads(m["content"]) for messages in self.requests for m in messages
+                    if m["role"] == "tool" and m["tool_call_id"] in ("change", "copy", "pairs")}
+        self.assertEqual({key: detail["code"] for key, detail in receipts.items()}, {
+            "change": "delegation_fields", "copy": "missing_command_copy", "pairs": "invalid_pair_count"})
+        self.assertTrue(all(detail["execution_state"] == "not_run" for detail in receipts.values()))
+        self.assertEqual(receipts["pairs"]["argument_issues"][0]["field"], "arguments.contract.acceptance.paired_pairs")
+        ticket, = self.runtime.store.tickets()
+        self._wait(ticket["id"], "delivered")
         self.assertFalse(self.runtime.actions.list("pending"))
 
     def test_committed_handoff_allows_independent_work_and_cannot_launch_a_second_job(self):
@@ -294,7 +367,7 @@ class AgentTests(unittest.TestCase):
     def test_router_command_approval_is_consumed_once(self):
         self._script(answer("", ("delegate", "delegate", {
             "outcome": "temporary_reply", "root": str(self.root), "brief": "Probe it."})),
-                     answer("", ("command", "run_command", {"command": "echo test"})))
+                     answer("", ("command", "run_command", {"command": "echo test", "approval_reason": "Allow probe."})))
         request = " Probe it.\nBut preserve this punctuation!  "
         self.runtime.providers.redact = lambda value: value.replace("test-model-key", "[redacted]")
         with patch("ascendfirst.runtime.run_command", return_value={"exit_code": 0, "stdout": "test-model-key"}) as command:
@@ -320,6 +393,7 @@ class AgentTests(unittest.TestCase):
                             for message in self.requests[0]))
 
     def test_router_mutations_require_approval_and_keep_original_text(self):
+        self.runtime.work_protocol = 1  # This script expects the legacy inline research note.
         self.runtime.actions.set_policy("confirm", expected_version=0)
         self._script(answer("", ("save", "save_contract", {"root": str(self.root), "contract": self.contract})))
         save = self.runtime.route("Save my contract.")["approvals"][0]
@@ -502,7 +576,7 @@ class AgentTests(unittest.TestCase):
         join = subprocess.list2cmdline if os.name == "nt" else shlex.join
         self._script(answer("", ("delegate", "delegate", {
             "outcome": "temporary_reply", "root": str(self.root), "brief": "试跑检查"})),
-                     answer("", ("probe", "run_command", {"runner_path": "experiment.py",
+                     answer("", ("probe", "run_command", {"runner_path": "experiment.py", "approval_reason": "Trial.",
                      "runner_content": runner, "command": join([sys.executable, "experiment.py"])})))
         action, = self.runtime.route("试试这个检查，不要改动我的工程。")["approvals"]
         self.assertEqual(action["bindings"]["workspace"], "copy")
@@ -514,41 +588,85 @@ class AgentTests(unittest.TestCase):
         self.assertFalse((self.root / "experiment.py").exists())
         self.assertEqual((self.root / "source.txt").read_bytes(), b"3\r\n")
 
+    def test_frozen_launcher_can_recover_via_a_writable_diagnostic_copy(self):
+        (self.root / "profile.txt").write_text("unset", encoding="utf-8")
+        (self.root / "enter.py").write_text(
+            "import subprocess, sys\nfrom pathlib import Path\n"
+            "if Path('profile.txt').read_text() != 'ready':\n"
+            "    print('profile missing', file=sys.stderr)\n    raise SystemExit(3)\n"
+            "raise SystemExit(subprocess.call(sys.argv[1:]))\n", encoding="utf-8")
+        contract = ProjectContract({**self.contract, "writable": ["source.txt", "profile.txt"],
+                                    "trusted_execution": ["enter.py", "verify.py"],
+                                    "target": {"type": "local", "stage_launcher": ["{python}", "enter.py", "{argv}"]}},
+                                   self.root)
+        contract.save()
+        project = self.runtime.store.save_project({"root": str(self.root)})
+        self._script(answer("", ("probe", "run_probe", {"files": {"profile.txt": "ready"}})),
+                     answer("", ("fix", "write_file", {"path": "profile.txt", "content": "ready"}),
+                            ("eval", "run_eval", {})), answer("完成。"))
+        ticket_id = self.runtime.create_ticket(project["id"], "修复启动参数并验证。")["id"]
+        ticket = self._wait(ticket_id, "completed")
+        baseline, probe, candidate = self.runtime.store.runs(ticket_id)
+        self.assertEqual(ticket["baseline_run_id"], candidate["id"])
+        self.assertEqual(candidate["evidence"]["performance_baseline"]["initial_run_id"], baseline["id"])
+        failure = baseline["evidence"]["execution"]
+        self.assertEqual((failure["phase"], failure["stage"], failure["exit_code"]), ("run_stage", "verify", 3))
+        self.assertTrue(probe["evidence"]["probe"])
+        self.assertEqual(probe["status"], "stages_passed")
+        self.assertFalse(probe["evidence"]["verified"])
+        self.assertFalse(probe["evidence"]["promoted"])
+        self.assertTrue(candidate["evidence"]["verified"])
+        self.assertEqual(ticket["champion_run_id"], candidate["id"])
+        self.assertEqual((self.root / "profile.txt").read_text(), "unset")
+
     def test_router_approves_and_tests_a_custom_runner(self):
-        runner = ("import subprocess, sys\n"
+        trace = self.root.parent / "runner-trace.txt"
+        runner = ("import subprocess, sys\nfrom pathlib import Path\n"
                   "if sys.argv[1] == '--probe':\n    print('runner accepted')\n"
-                  "else:\n    raise SystemExit(subprocess.call(sys.argv[1], shell=True))\n")
+                  "else:\n"
+                  f"    with Path({str(trace)!r}).open('a') as log:\n"
+                  "        print(Path('source.txt').read_text().strip(), file=log)\n"
+                  "    raise SystemExit(subprocess.call(sys.argv[1], shell=True))\n")
         join = subprocess.list2cmdline if os.name == "nt" else shlex.join
         self._script(answer("", ("delegate", "delegate", {
             "outcome": "temporary_reply", "root": str(self.root), "brief": "确认本地入口"})),
                      answer("", ("probe", "run_command", {
                      "command": join([sys.executable, "runner.py", "--probe"]), "runner_path": "runner.py",
-                     "runner_content": runner, "workspace": "project"})), answer("Confirm runner creation and probe."))
+                     "runner_content": runner, "workspace": "project", "approval_reason": "Test a custom runner."})),
+                     answer("Confirm runner creation and probe."))
         result = self.runtime.route("探测本地自定义环境并试跑脚本。")
         self.assertFalse((self.root / "runner.py").exists())
         probe = self.runtime.confirm_approval(result["approvals"][0]["id"])["result"]
         self.assertIn("runner accepted", probe["stdout"])
-        contract = {**self.contract, "target": {"type": "custom", "command": [sys.executable, "runner.py", "{command}"]}}
-        self._script(answer("", ("save", "save_contract", {"root": str(self.root), "contract": contract})), answer("Confirm."))
+        contract = {**self.contract, "target": {"type": "custom", "command": ["{python}", "runner.py", "{command}"]}}
+        self._script(answer("", ("save", "save_contract", {"root": str(self.root), "contract": contract,
+                                                            "approval_reason": "Persist runner."})), answer("Confirm."))
         pending = self.runtime.route("保存这个自定义 runner。")
         project = self.runtime.confirm_approval(pending["approvals"][0]["id"])["result"]["project"]
-        self._script(answer("完成。"))
+        self._script(answer("", ("edit", "write_file", {"path": "source.txt", "content": "2"}),
+                            ("test", "run_eval", {})), answer("完成。"))
         ticket_id = self.runtime.create_ticket(project["id"], "调用自定义 runner。")["id"]
         ticket = self._wait(ticket_id, "completed")
-        baseline = self.runtime.store.run(ticket["baseline_run_id"])
+        baseline, candidate = self.runtime.store.runs(ticket_id)
+        self.assertEqual(baseline["id"], ticket["baseline_run_id"])
         self.assertTrue(baseline["evidence"]["verified"], baseline)
+        self.assertTrue(candidate["evidence"]["verified"], candidate)
+        self.assertEqual(trace.read_text().splitlines(), ["3", "2"])
+        self.assertEqual((self.root / "source.txt").read_bytes(), b"3\r\n")
 
-    def test_repeated_reads_use_cache_and_allow_a_change_of_approach(self):
+    def test_repeated_reads_observe_external_changes_and_allow_a_change_of_approach(self):
         self.runtime.store.save_project({"root": str(self.root)})
         args = {"root": str(self.root), "path": "source.txt"}
         self._script(*(answer("", (str(index), "read_file", args)) for index in range(12)),
                      answer("", ("different", "list_projects", {})), answer("Done."))
-        with patch("ascendfirst.runtime.file_read", return_value={"content": "3"}) as read:
+        with patch("ascendfirst.runtime.file_read",
+                   side_effect=[{"content": "3"}] * 11 + [{"content": "changed elsewhere"}]) as read:
             result = self.runtime.route("Read source.txt.")
         self.assertEqual(result["status"], "completed")
         notices = [row for row in self.requests[-1] if row["role"] == "tool" and "repeat_notice" in row["content"]]
         self.assertEqual(len(notices), 1)
-        self.assertEqual(read.call_count, 1)
+        self.assertEqual(read.call_count, 12)
+        self.assertIn("changed elsewhere", self.requests[-2][-1]["content"])
 
     def test_same_error_on_different_paths_does_not_stop_the_search(self):
         project = self.runtime.store.save_project({"root": str(self.root)})
@@ -577,15 +695,12 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("额度", result["content"])
         self.assertFalse(self.runtime.actions.list())
 
-    def test_only_a_sustained_loop_of_unchanged_read_groups_pauses_chat(self):
+    def test_repeated_observations_are_not_a_hidden_chat_budget(self):
         cycle = ("list_projects", "list_knowledge")
-        self._script(*(answer("", (str(i), cycle[i % 2], {})) for i in range(40)))
+        self._script(*(answer("", (str(i), cycle[i % 2], {})) for i in range(40)), answer("Ready."))
         reply = self.runtime.route("Inspect available resources.")
-        self.assertEqual((reply["status"], reply["stop_reason"]), ("paused", "no_progress"))
-        self.assertEqual(len(self.requests), 34)
-        self.assertNotIn("额度", reply["content"])
-        self._script(answer("Ready."))
-        self.assertEqual(self.runtime.route("Try a different approach.")["status"], "completed")
+        self.assertEqual((reply["status"], reply["content"]), ("completed", "Ready."))
+        self.assertEqual(len(self.requests), 41)
 
     def test_many_duplicate_queries_interspersed_with_progress_keep_running(self):
         self.runtime.store.save_project({"root": str(self.root)})
@@ -669,7 +784,7 @@ class AgentTests(unittest.TestCase):
                      answer("Checked src/main.py."),
                      answer("", ("publish", "save_file", destination)), answer("Delivered."))
 
-        def check(command, cwd, timeout):
+        def check(command, cwd, timeout, cancel=None, output_limit=None):
             self.assertEqual(command, "test-word-counter")
             counter = runpy.run_path(str(Path(cwd) / "src/main.py"))["word_count"]
             self.assertEqual(counter("one two\nthree"), 3)
@@ -687,6 +802,32 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(self.runtime.store.projects())
         self.assertFalse(self.runtime.store.tickets())
         self.assertFalse(self.runtime._copies)
+
+    def test_experiment_command_stays_an_unverified_receipt_across_restart(self):
+        report = {"verified": True, "metrics": {"runtime": 4.25}, "metric_units": {"runtime": "ms"},
+                  "comparison_context": {"inputs": [12, 23], "protocol": "trial"}}
+        script = {"path": "trial.py", "content": "print(" + repr(json.dumps(report)) + ")"}
+        argv = [sys.executable, script["path"]]
+        cmd = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+        self._script(answer("", ("save", "save_file", script)),
+                     answer("", ("run", "run_command", {"command": cmd})), answer("Done."))
+        self.runtime.route("Measure in the default workspace", project_id=None)
+        action, = [a for a in self.runtime.actions.list() if a["kind"] == "run_command"]
+        self.assertEqual(action["status"], "succeeded", action["receipt"])
+        saved = action["receipt"]["measurement"]
+        self.assertEqual(saved["conditions"]["reported"], report["comparison_context"])
+        self.assertTrue(saved["reported_verified"])
+        self.assertNotIn("verified", saved)
+        self.assertEqual(saved["kind"], "command")
+        self.runtime.close()
+        self.runtime = Runtime(self.state)
+        self.addCleanup(self.runtime.close)
+        with patch("ascendfirst.runtime.run_command", side_effect=AssertionError("No replay")):
+            summary = self.runtime.router.read_approval(action["id"])["result"]["measurement"]
+            self.assertEqual((summary["metrics"], summary["metric_units"]), (report["metrics"], report["metric_units"]))
+            self.assertEqual(summary["conditions"]["reported"], report["comparison_context"])
+            self.assertEqual(self.runtime.store.tickets(), [])
+            self.assertIsNone(self.runtime.store.one("SELECT 1 FROM runs"))
 
     def test_default_files_and_commands_survive_restart_without_project_or_approval(self):
         command = "dir /b" if os.name == "nt" else "ls -1"
@@ -728,7 +869,8 @@ class AgentTests(unittest.TestCase):
         listing = self.requests[-1][-1]["content"]
         self.assertIn("source.txt", listing)
         self.assertNotIn("file.txt", listing)
-        self._script(answer("", ("save", "save_file", {"path": "file.txt", "content": "new"})))
+        self._script(answer("", ("save", "save_file", {"path": "file.txt", "content": "new",
+                                                       "approval_reason": "Replace the file."})))
         proposal, = self.runtime.route("Replace the default file", project_id=None)["approvals"]
         self.assertEqual(proposal["status"], "pending")
         self.assertEqual((directory / "file.txt").read_text(), "original")
@@ -760,8 +902,8 @@ class AgentTests(unittest.TestCase):
         self._script(answer("", ("cmd", "run_command", {"command": "probe"})))
         action, = self.runtime.route("Run a check", project_id=project["id"])["approvals"]
         original = self.runtime._new_copy
-        def unavailable(root):
-            session = original(root)
+        def unavailable(root, cancel=None):
+            session = original(root, cancel=cancel)
             (Path(session.name) / "source").rename(Path(session.name) / "unavailable")
             return session
         with patch.object(self.runtime, "_new_copy", side_effect=unavailable), patch("ascendfirst.runtime.run_command") as run:
@@ -789,7 +931,8 @@ class AgentTests(unittest.TestCase):
             destination.write_text("other")
             return original(*args, **kw)
 
-        self._script(answer("", ("new", "save_file", {"path": "new.txt", "content": "proposal"})))
+        self._script(answer("", ("new", "save_file", {"path": "new.txt", "content": "proposal",
+                                                      "approval_reason": "Review if the destination exists."})))
         with patch.object(self.runtime.actions, "propose", side_effect=competing_write):
             proposal, = self.runtime.route("Create a file", project_id=project["id"])["approvals"]
         self.assertEqual(proposal["status"], "pending")
@@ -797,6 +940,78 @@ class AgentTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             atomic_text(destination, "replacement", create_only=True)
         self.assertEqual(destination.read_text(), "other")
+
+    def test_project_turbo_revises_a_new_file_until_the_main_turn_ends(self):
+        project = self.runtime.store.save_project({"root": str(self.root)})
+        for project_id, directory in ((project["id"], self.root), (None, self.runtime.default_workspace)):
+            with self.subTest(project_id=project_id):
+                self._script(
+                    answer("", ("create", "save_file", {"path": "new.txt", "content": "first"})),
+                    answer("", ("revise", "save_file", {"path": "new.txt", "content": "second"})),
+                    answer("", ("finish", "save_file", {"path": "new.txt", "content": "third"})),
+                    answer("Saved."),
+                )
+                result = self.runtime.route("Create and finish a text file.", project_id=project_id)
+                self.assertEqual([row["status"] for row in result["approvals"]], ["succeeded"] * 3)
+                self.assertEqual((directory / "new.txt").read_text(), "third")
+                self._script(answer("", ("later", "save_file", {"path": "new.txt", "content": "later",
+                                                                 "approval_reason": "Review the replacement."})))
+                later, = self.runtime.route("Revise the saved file again.", project_id=project_id)["approvals"]
+                self.assertEqual(later["status"], "pending")
+                self.assertEqual((directory / "new.txt").read_text(), "third")
+
+    def test_same_turn_revision_detects_a_replaced_file_with_identical_bytes(self):
+        project = self.runtime.store.save_project({"root": str(self.root)})
+        destination = self.root / "new.txt"
+
+        def compete(_):
+            replacement = self.root / "other.txt"
+            replacement.write_bytes(destination.read_bytes())
+            replacement.replace(destination)
+            return answer("", ("revise", "save_file", {"path": "new.txt", "content": "second",
+                                                        "approval_reason": "Review the replacement."}))
+
+        self._script(answer("", ("create", "save_file", {"path": "new.txt", "content": "first"})), compete)
+        created, revision = self.runtime.route("Create and revise a text file.", project_id=project["id"])["approvals"]
+        self.assertEqual((created["status"], revision["status"]), ("succeeded", "pending"))
+        self.assertEqual(created["bindings"]["file_change"]["after"], revision["bindings"]["file_change"]["before"])
+        self.assertEqual(destination.read_text(), "first")
+
+    def test_same_turn_revision_rechecks_file_ownership_when_claimed(self):
+        project = self.runtime.store.save_project({"root": str(self.root)})
+        destination = self.root / "new.txt"
+        claim = self.runtime.actions._claim
+
+        def compete(action_id, *args, **kwargs):
+            if self.runtime.actions.get(action_id)["params"]["content"] == "second":
+                replacement = self.root / "other.txt"
+                replacement.write_bytes(destination.read_bytes())
+                replacement.replace(destination)
+            return claim(action_id, *args, **kwargs)
+
+        self._script(answer("", ("create", "save_file", {"path": "new.txt", "content": "first"})),
+                     answer("", ("revise", "save_file", {"path": "new.txt", "content": "second"})),
+                     answer("The file was replaced before the revision."))
+        with patch.object(self.runtime.actions, "_claim", side_effect=compete):
+            self.runtime.route("Create and revise a text file.", project_id=project["id"])
+        expired, = self.runtime.actions.list("expired")
+        self.assertEqual(expired["params"]["content"], "second")
+        self.assertEqual(expired["receipt"]["error"], "Action is no longer authorized")
+        self.assertEqual(destination.read_text(), "first")
+
+    def test_same_turn_revision_does_not_carry_an_old_policy_revision(self):
+        project = self.runtime.store.save_project({"root": str(self.root)})
+
+        def change_policy(_):
+            self.runtime.actions.set_policy("project_turbo", expected_version=0)
+            return answer("", ("revise", "save_file", {"path": "new.txt", "content": "second",
+                                                        "approval_reason": "Review the replacement."}))
+
+        self._script(answer("", ("create", "save_file", {"path": "new.txt", "content": "first"})), change_policy)
+        created, revision = self.runtime.route("Create and revise a text file.", project_id=project["id"])["approvals"]
+        self.assertEqual((created["status"], revision["status"]), ("succeeded", "pending"))
+        self.assertEqual((created["policy_rev"], revision["policy_rev"]), (0, 1))
+        self.assertEqual((self.root / "new.txt").read_text(), "first")
 
     def test_find_a_late_catalog_folder_and_reopen_a_skill_after_paging(self):
         from ascendfirst.coder import TicketCoder
@@ -1034,7 +1249,12 @@ class AgentTests(unittest.TestCase):
         self.assertEqual([r["metrics"]["elapsed"] for r in detail["runs"]], [3, 2])
         self.assertEqual(model.call_count, 1)
         self.assertEqual(model.call_args.kwargs["purpose"], "ticket_coder")
-        self.assertIn("Recovered working copy", str(model.call_args))
+        # An intact tool group resumes in place. Adding another opening here
+        # would split the provider's signed continuation.
+        self.assertTrue(detail["cycles"][0]["progress"]["recovered"])
+        last = model.call_args.args[0][-1]
+        self.assertEqual((last["role"], last["tool_call_id"]), ("tool", "edit"))
+        self.assertTrue(json.loads(last["content"])["changed"])
         self.assertEqual((self.root / "source.txt").read_bytes(), b"3\r\n")
 
     def test_reopen_in_confirmation_mode_leaves_work_paused(self):

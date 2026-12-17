@@ -8,9 +8,11 @@ from contextlib import closing
 from pathlib import Path
 
 from ascendfirst.store import APPLICATION_ID, SCHEMA_VERSION, Store, StoreError, encode, now
+from ascendfirst.workboard import work_status
 
 
 TABLES = {
+    "chat_file_edits": "action_id turn_id base_id original summary",
     "settings": "key version value",
     "projects": "id name root version archived",
     "turns": "id client_key digest status epoch model_rev context created_at",
@@ -19,6 +21,10 @@ TABLES = {
     "tickets": "id project_id grant_id goal spec version status attempt_no baseline_run_id champion_run_id summary queued_at",
     "inputs": "seq ticket_id action_id kind body",
     "cycles": "ticket_id attempt_no cut base_run_id plan progress status",
+    "work_items": ("id ticket_id parent_id role read_only status input_cut attempt_no generation session_id "
+                   "brief context result created_at updated_at"),
+    "work_events": "id ticket_id source_id recipient_id operation_key kind payload created_at claimed_at",
+    "source_versions": "id ticket_id work_id input_cut parent_id merge_parent_id source_hash kind files metadata created_at",
     "runs": "id ticket_id attempt_no parent_run_id ref_run_id source_hash eval_key status units manifest result created_at",
     "artifacts": "run_id sample stage name hash size",
     "deliveries": "id ticket_id attempt_no run_id digest manifest created_at",
@@ -29,10 +35,20 @@ TABLES = {
     "search": "norm",
 }
 INDEXES = {
+    "chat_file_turn": ("turn_id",),
     "msg_group": ("turn_id", "group_no", "seq"), "inbox": ("status", "created_at", "id"),
     "queue": ("status", "queued_at", "id"), "project_tickets": ("project_id", "status", "id"),
     "steer": ("ticket_id", "seq"), "reuse": ("ticket_id", "eval_key", "status"),
     "lineage": ("ticket_id", "parent_run_id"), "attempts": ("ticket_id", "attempt_no", "created_at"),
+    "work_queue": ("ticket_id", "input_cut", "status", "created_at"),
+    "work_session": ("session_id",),
+    "work_inbox": ("ticket_id", "recipient_id", "claimed_at"),
+    "source_history": ("ticket_id", "created_at", "id"),
+    "run_history": ("ticket_id", "created_at", "id", "units"),
+    "run_open": ("ticket_id",), "run_closed": ("ticket_id",),
+    "run_source": ("ticket_id", "source_hash", "created_at", "id", "ref_run_id", "status"),
+    "run_values": ("ticket_id", "source_hash", None),
+    "version_runs": ("ticket_id", None),  # Expression columns have no name in PRAGMA index_info.
     "refs": ("ref", "id", "version"),
 }
 A_HASH = "a" * 64
@@ -71,6 +87,30 @@ class StoreV2Tests(unittest.TestCase):
         fields.update(overrides)
         (store or self.store).write("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", tuple(fields.values()))
 
+    def test_ticket_briefs_count_work_without_exposing_assignment_data(self):
+        active, past, empty = (self.ticket(goal, options={"work_protocol": 2})
+                               for goal in ("Active work", "Past work", "Without work"))
+        assignments = [
+            (active, "planner", "running"), (active, "coder", "running"), (active, "coder", "running"),
+            (active, "planner", "queued"), (active, "coder", "waiting"),
+            (active, "planner", "suspended"), (active, "coder", "finished"),
+            (past, "coder", "cancelled"), (past, "planner", "failed"), (past, "planner", "blocked"),
+        ]
+        stamp = now()
+        with self.store.transaction() as db:
+            db.executemany("""INSERT INTO work_items(id,ticket_id,role,status,input_cut,attempt_no,session_id,
+                          brief,context,result,created_at,updated_at) VALUES (?,?,?,?,0,1,?,?,?,?,?,?)""",
+                           [(f"work-{index}", ticket["id"], role, status, f"session-{index}", "Private brief",
+                             '{"text":"Private context"}', '{"summary":"Private result"}', stamp, stamp)
+                            for index, (ticket, role, status) in enumerate(assignments)])
+        briefs = {ticket["id"]: ticket for ticket in self.store.ticket_briefs()}
+        for ticket, counts in [(active, {"planning": 1, "implementing": 2}),
+                               (past, {"planning": 0, "implementing": 0})]:
+            detailed = work_status(self.store, ticket["id"], lambda text: text)["work_counts"]
+            self.assertEqual(briefs[ticket["id"]]["ticket_briefing"]["work_counts"], {**detailed, **counts})
+        self.assertNotIn("work_counts", briefs[empty["id"]]["ticket_briefing"])
+        self.assertNotIn("Private", encode(briefs))
+
     def make_v1_workspace(self):
         root = self.root / "old-workspace"
         # The parent tables are shared by V1 and V2. Freeze the old delivery DDL
@@ -91,6 +131,10 @@ class StoreV2Tests(unittest.TestCase):
         new = ("new-delivery", "original", 1, "next-run", archive["hash"], encode({"summary": "A later run"}), now())
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
+            db.execute("DROP TABLE source_versions")
+            db.execute("DROP INDEX version_runs")
+            db.execute("DROP TABLE work_events")
+            db.execute("DROP TABLE work_items")
             db.execute("DROP TABLE deliveries")
             db.execute(V1_DELIVERIES)
             db.execute("PRAGMA user_version=1")
@@ -99,6 +143,59 @@ class StoreV2Tests(unittest.TestCase):
                 db.execute(ADD_DELIVERY, new)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         return root, path, old, new
+
+    def test_v2_migration_preserves_ticket_identity_and_rolls_back_partial_upgrade(self):
+        path = self.root / "old"
+        with closing(Store(path)) as old:
+            project = old.save_project({"root": str(path)})
+            ticket = old.create_ticket(project["id"], "preserve v2 ticket")
+            db_path = old.path
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("DROP TABLE source_versions")
+            db.execute("DROP INDEX version_runs")
+            db.execute("DROP TABLE work_items")
+            db.execute("PRAGMA user_version=2")
+        with self.assertRaises(sqlite3.DatabaseError):
+            Store(path)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='work_items'").fetchone())
+            db.execute("DROP TABLE work_events")
+        with closing(Store(path)) as updated:
+            self.assertEqual(updated.ticket(ticket["id"]), ticket)
+            self.assertEqual(updated.query("SELECT * FROM work_items"), [])
+            self.assertEqual(updated.query("PRAGMA foreign_key_check"), [])
+
+    def test_v3_upgrade_keeps_existing_tickets_and_starts_with_empty_version_index(self):
+        path = self.root / "prior"
+        with closing(Store(path)) as old:
+            project = old.save_project({"root": str(path)})
+            ticket = old.create_ticket(project["id"], "keep legacy ticket")
+            db_path = old.path
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("DROP TABLE source_versions")
+            db.execute("DROP INDEX version_runs")
+            db.execute("PRAGMA user_version=3")
+        with closing(Store(path)) as upgraded:
+            self.assertEqual(upgraded.ticket(ticket["id"]), ticket)
+            self.assertEqual(upgraded.query("SELECT * FROM source_versions"), [])
+            self.assertEqual(upgraded.query("PRAGMA foreign_key_check"), [])
+
+    def test_reopening_a_current_database_adds_the_run_history_index_once(self):
+        path = self.root / "before-run-history"
+        with closing(Store(path)) as old:
+            project = old.save_project({"root": str(path)})
+            ticket = old.create_ticket(project["id"], "Keep existing runs")
+            self.run_fact("legacy-run", ticket, store=old, units=4)
+            before = old.run("legacy-run")
+            old.write("DROP INDEX run_history")
+        for _ in range(2):
+            with closing(Store(path)) as reopened:
+                self.assertEqual(reopened.one("PRAGMA user_version"), {"user_version": SCHEMA_VERSION})
+                self.assertEqual(reopened.run("legacy-run"), before)
+                self.assertEqual([column["name"] for column in reopened.query("PRAGMA index_info(run_history)")],
+                                 ["ticket_id", "created_at", "id", "units"])
+                self.assertEqual(reopened.query("PRAGMA foreign_key_check"), [])
 
     def test_exact_schema_and_durability(self):
         self.assertEqual(self.store.path.name, "workspace-v2.sqlite3")
@@ -143,7 +240,7 @@ class StoreV2Tests(unittest.TestCase):
     def test_v1_upgrade_preserves_old_delivery_and_allows_another_run_in_the_same_attempt(self):
         root, _, old, new = self.make_v1_workspace()
         with closing(Store(root)) as upgraded:
-            self.assertEqual(upgraded.one("PRAGMA user_version"), {"user_version": 2})
+            self.assertEqual(upgraded.one("PRAGMA user_version"), {"user_version": SCHEMA_VERSION})
             self.assertEqual(upgraded.one("PRAGMA application_id"), {"application_id": APPLICATION_ID})
             existing = upgraded.one("SELECT * FROM deliveries WHERE id=?", (old[0],))
             self.assertEqual(tuple(existing.values()), old)
@@ -162,7 +259,7 @@ class StoreV2Tests(unittest.TestCase):
                     upgraded.write(ADD_DELIVERY, ("wrong-binding", "original", attempt, run_id, *new[4:]))
             self.assertEqual(upgraded.query("PRAGMA foreign_key_check"), [])
         with closing(Store(root)) as reopened:
-            self.assertEqual(reopened.one("PRAGMA user_version"), {"user_version": 2})
+            self.assertEqual(reopened.one("PRAGMA user_version"), {"user_version": SCHEMA_VERSION})
             records = reopened.query("SELECT * FROM deliveries ORDER BY rowid")
             self.assertEqual([tuple(row.values()) for row in records], [old, new])
             self.assertIsNone(reopened.one("SELECT name FROM sqlite_master WHERE name='deliveries_v1'"))

@@ -34,12 +34,24 @@ class WorkspaceOperations(unittest.TestCase):
         result = self.runtime.route("验证工程", project_id=project["id"])
         return self._wait(result["ticket_id"], "delivered")
 
+    def test_unknown_operation_explains_choices_in_the_same_receipt(self):
+        def recover(messages):
+            error = json.loads(messages[-1]["content"])
+            self.assertEqual((error["code"], error["execution_state"]), ("unknown_operation", "not_run"))
+            self.assertEqual({op for ops in error["available_operations"].values() for op in ops}, set(OPERATIONS))
+            return agents.answer("", ("retry", "workspace", {"operation": "list_skills"}))
+
+        self._script(agents.answer("", ("wrong", "workspace", {"operation": "unknown_method"})),
+                     recover, agents.answer("已查看。"))
+        self.assertEqual(self.runtime.route("查看已有技能")["status"], "completed")
+        self.assertFalse(self.runtime.actions.list("pending"))
+
     def test_main_chat_discovers_and_registers_without_creating_a_contract_or_job(self):
         def register(messages):
             help = json.loads(messages[-1]["content"])
             self.assertEqual(set(help["operations"]), set(OPERATIONS))
             return agents.answer("", ("add", "workspace", {"operation": "register_project",
-                                 "params": {"root": str(self.root), "name": "demo"}}))
+                                 "params": {"root": str(self.root), "name": "demo"}, "approval_reason": "Register demo."}))
 
         self._script(agents.answer("", ("usage", "workspace", {})), register)
         result = self.runtime.route("请登记工程")
@@ -52,6 +64,21 @@ class WorkspaceOperations(unittest.TestCase):
         self.assertNotIn("workspace", [s.schema["name"] for s in self.runtime.router.schemas(intake=True)])
         with self.assertRaises(PermissionError):
             self.runtime.request_approval("workspace", action["params"], role="general_coder", caller_role="main_chat")
+
+    def test_optional_skill_uses_existing_grant_and_is_frozen_on_mount(self):
+        help = self.runtime.router.workspace()
+        name = "bundled:remote-execution"
+        self.assertIn(name, help["optional_skills"])
+        with self.assertRaisesRegex(ValueError, "Unknown bundled"):
+            self.propose("add_skill", path="bundled:../outside")
+        approval = self.propose("add_skill", path=name)
+        self.assertFalse(self.runtime.knowledge.skills())
+        self.approve(approval)
+        snapshot = self.runtime.knowledge.capture()
+        skill, = self.runtime.knowledge.skills(snapshot=snapshot)
+        self.assertEqual(skill["name"], "remote-execution")
+        content = self.runtime.knowledge.read(skill["virtual_path"], snapshot=snapshot)["content"]
+        self.assertIn("stage_launcher", content)
 
     def test_archive_binds_project_version_and_leaves_files_intact(self):
         project = self.runtime.store.save_project({"root": str(self.root)})
@@ -67,7 +94,8 @@ class WorkspaceOperations(unittest.TestCase):
     def test_web_chat_runs_siblings_and_receives_approved_registration_once(self):
         rt = self.runtime
         self._script(agents.answer("", ("register", "workspace", {"operation": "register_project",
-                                     "params": {"root": str(self.root)}}), ("inspect", "list_projects", {})),
+                                     "params": {"root": str(self.root)}, "approval_reason": "Register this directory."}),
+                             ("inspect", "list_projects", {})),
                      agents.answer("等待登记确认"), agents.answer("", ("refresh", "list_projects", {})),
                      agents.answer("已登记"))
         turn = rt.submit_chat("登记工程，同时查看现有工程。")["turn_id"]

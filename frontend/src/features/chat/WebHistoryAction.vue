@@ -8,6 +8,7 @@ import ProposalCard from './ProposalCard.vue';
 
 const props = defineProps<{
   record: Exclude<ConversationRow['content'], string>;
+  known?: Approval;
   connection?: Connection;
 }>();
 const snapshot = computed(() => ({ ...props.record, digest: props.record.digest ?? '' }));
@@ -18,12 +19,12 @@ const attempt = ref(0);
 
 // Older chat pages contain only an approval reference. Reading it must never
 // add an item to the pending list or offer another decision.
-watch([opened, () => props.connection, () => props.record.id, () => props.record.kind,
+watch([opened, () => props.connection, () => props.known, () => props.record.id, () => props.record.kind,
   () => props.record.digest, () => props.record.status, attempt], async (_, __, cleanup) => {
   detail.value = undefined;
   error.value = '';
   const c = props.connection;
-  if (!opened.value || !c) return;
+  if (!opened.value || !c || props.known) return;
   const { id, kind, digest, status } = snapshot.value;
   if (!isWorkspaceId(id)) return;
   const controller = new AbortController();
@@ -31,7 +32,11 @@ watch([opened, () => props.connection, () => props.record.id, () => props.record
   try {
     const item = await request<Approval>('/approvals/' + id, c, undefined, { signal: controller.signal });
     if (controller.signal.aborted) return;
-    if (item.id !== id || item.kind !== kind || item.status !== status || (digest && digest !== item.digest)) {
+    // Historical pending/running records may predate a later decision. Match
+    // the immutable digest before displaying its current status as read-only.
+    const matchesState = item.status === status || (!!digest && ['pending', 'running'].includes(status) &&
+      (status !== 'running' || item.status !== 'pending'));
+    if (item.id !== id || item.kind !== kind || !matchesState || (digest && digest !== item.digest)) {
       error.value = '操作记录与这条消息不一致，未显示详情。';
       return;
     }
@@ -42,8 +47,8 @@ watch([opened, () => props.connection, () => props.record.id, () => props.record
 });
 </script>
 <template>
-  <ProposalCard web historical :approval="detail ?? snapshot" @reveal="opened = true">
-    <template v-if="!detail" #default>
+  <ProposalCard web historical :approval="known ?? detail ?? snapshot" @reveal="opened = true">
+    <template v-if="!known && !detail" #default>
       <p v-if="error" role="alert" class="web-note error">
         {{ error }} <button type="button" class="text-button" @click="attempt++">重试</button>
       </p>

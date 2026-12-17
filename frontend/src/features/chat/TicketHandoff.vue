@@ -8,12 +8,17 @@ import { taskLink, taskProgress, webTaskDeliveryHint, type BriefingDelivery, typ
 
 const props = defineProps<{
   ticketId: string; messageId: number; turnId: number; text: string; task?: Task; connection?: Connection; web?: boolean;
+  prompt?: string; projectName?: string;
 }>();
 const emit = defineEmits<{ open: [event: MouseEvent] }>();
 const downloading = ref('');
 const error = ref('');
 const briefing = computed(() => props.task?.ticket_briefing);
-const title = computed(() => props.task?.title?.trim() || props.task?.goal?.trim() || `工单 ${props.ticketId}`);
+const title = computed(() => {
+  const candidate = props.task?.title?.trim() || props.task?.goal?.trim();
+  return candidate && !repeatsLongPrompt(candidate) ? candidate : props.projectName?.trim() || '后台工单';
+});
+const handoffDescription = computed(() => props.text && !repeatsLongPrompt(props.text) ? props.text : undefined);
 const stage = computed(() => props.task ? taskProgress(props.task) : '等待工单状态');
 const deliveryHint = computed(() => props.web && props.task && webTaskDeliveryHint(props.task) ? '有交付' : '');
 const recent = computed(() => validDelivery(briefing.value?.last_delivery));
@@ -34,6 +39,16 @@ function validDelivery(item?: BriefingDelivery | null) {
   return item && isWorkspaceId(item.id) && sha256Pattern.test(item.digest) ? item : undefined;
 }
 
+function repeatsLongPrompt(text: string) {
+  const original = props.prompt?.trim();
+  if (!original) return false;
+  const limit = /\p{Script=Han}/u.test(original) ? 24 : 64;
+  const prompt = original.replace(/\s+/g, ' ');
+  const candidate = text.trim().replace(/\s+/g, ' ');
+  return Array.from(prompt).length > limit && candidate.includes(prompt) ||
+    /[\r\n]/.test(original) && candidate === prompt;
+}
+
 async function download(item: BriefingDelivery) {
   if (!props.connection || downloading.value) return;
   downloading.value = item.id;
@@ -48,7 +63,7 @@ async function download(item: BriefingDelivery) {
   <article class="message assistant ticket-handoff" :class="{ 'web-handoff': web }" aria-label="后台研发工单" tabindex="-1"
     data-context-selection :data-message-id="messageId" :data-handoff-ticket="ticketId" :data-handoff-turn="turnId">
     <a v-if="web" class="handoff-link" :href="taskLink(ticketId)" :title="[title, stage, deliveryHint].filter(Boolean).join(' · ')"
-      :aria-description="text || undefined" @click="emit('open', $event)">
+      :aria-description="handoffDescription" @click="emit('open', $event)">
       <strong class="handoff-title">{{ title }}</strong>
       <small class="handoff-progress" aria-live="polite">
         <span class="handoff-stage">{{ stage }}</span><span v-if="deliveryHint" class="handoff-delivery"> · {{ deliveryHint }}</span>

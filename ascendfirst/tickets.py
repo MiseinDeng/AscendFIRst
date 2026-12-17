@@ -11,14 +11,18 @@ from hashlib import sha256
 
 from . import calculation, continuation, delivery
 from .actions import ActionConflict
-from .briefing import (PlannerSession, PlannerView, PlanningSlice, PlanningStalled, TicketBrief,
-                       checked_draft, complete_ticket_plan, research_context, research_scope)
-from .budget import DEFAULT_PAIRS, evaluation_shortfall, execution_budget, physical_limit
-from .eval import BaselineUnavailable, EvaluationBlocked, RETRYABLE, manifest, research_contract, source_identity
+from .briefing import (PlannerSession, PlannerView, PlanningSlice, TicketBrief,
+                       checked_draft, complete_ticket_plan, material_origin, research_context, research_scope)
+from .budget import DEFAULT_PAIRS, evaluation_shortfall, execution_budget, limit_reached, physical_limit
+from .eval import BaselineUnavailable, EvaluationBlocked, RETRYABLE, VERIFIED, manifest, research_contract, source_identity
 from .feedback import run_diagnostic
+from .metric_track import metric_track, paired_reference_for_track, recorded_metric_units
 from .objectives import assess
-from .providers import ProviderError, merge_usage_totals, usage_totals
+from .providers import ProviderError, merge_usage_totals, select_effort, usage_totals
 from .store import encode, new_id, now
+from .work_activity import WorkActivities
+from .workboard import (authorized as work_authorized, ready_model_retries, suspend as suspend_work,
+                        unassigned_answers, work_status)
 
 
 _CONTROLS = {
@@ -30,8 +34,32 @@ _CONTROLS = {
 _TERMINAL = {"complete": "completed", "blocked": "blocked", "paused": "paused",
              "failed": "failed", "stopped": "stopped"}
 _IGNORED_RUNS = RETRYABLE | {"running", "protected_changed"}
+_DIAGNOSTIC_REFERENCES = {"environment_unavailable", "timed_out"}
 _CLOSED_PLANS = {"succeeded", "output_limit", "context_limit", "budget_reserved", "no_progress"}
 TICKET_MODEL_CYCLE = ContextVar("ticket_model_cycle", default=None)
+
+
+def model_account_unavailable(error):
+    return (error.category == "authentication"
+            or error.code in {"insufficient_quota", "billing_hard_limit_reached"})
+
+
+def retryable_model_error(error):
+    return (not model_account_unavailable(error) and error.category in {"transient", "output_incomplete"}
+            and error.code not in {"invalid_request_error", "invalid_parameter"}
+            and not getattr(error, "work_retry_exhausted", False)
+            and type(error.retry_at) in (float, int) and math.isfinite(error.retry_at))
+
+
+def ticket_role_model(options, role):
+    """Use the work's own role, including when another participant wakes it."""
+    selected = options.get("model_id") if role == "main" else (options.get("role_models") or {}).get(role)
+    return select_effort(selected, (options.get("model_efforts") or {}).get(role)) if selected else None
+
+
+def can_reference_run(run):
+    """Allow settled diagnostic failures in an explicit planning request."""
+    return run["status"] not in _IGNORED_RUNS or run["status"] in _DIAGNOSTIC_REFERENCES
 
 
 @contextmanager
@@ -73,7 +101,7 @@ def _cycle(row):
     return result
 
 
-def _run_summary(run):
+def _run_summary(run, *, metric_spec=None):
     if not run:
         return None
     evidence = run["evidence"]
@@ -86,8 +114,17 @@ def _run_summary(run):
                   source_available=run["source_available"] if "source_available" in run else delivery.source_available(run),
                   stages=[{key: stage[key] for key in ("name", "exit_code", "timed_out", "cancelled") if key in stage}
                           for stage in stages])
+    if version := run.get("manifest", {}).get("version_id"):
+        result["version_id"] = version
+    if metric_spec is not None and isinstance(result["metrics"], dict):
+        units = recorded_metric_units(run, metric_spec)
+        result["metric_units"] = {name: units.get(name) for name in result["metrics"]}
+    elif units := run.get("manifest", {}).get("measurement", {}).get("metric_units"):
+        result["metric_units"] = units
     paired = evidence.get("paired")
-    if evidence.get("comparison_context"):
+    if evidence.get("unit_overrides"):
+        result["comparison_context_digest"] = _digest([evidence.get("comparison_context"), evidence["unit_overrides"]])
+    elif evidence.get("comparison_context"):
         result["comparison_context_digest"] = _digest(evidence["comparison_context"])
     for key in ("promoted", "measurement_issues", "promotion_issues", "probe"):
         if key in evidence:
@@ -155,6 +192,10 @@ class Tickets:
         self.planner = planner or TicketPlanner(complete)
         self._coder_factory = coder_factory
         self._planning = {}
+        # Private tool payloads only survive a cooperative yield in this process.
+        # The transcript on disk always contains the redacted receipts.
+        self._private_work = {}
+        self.activities = WorkActivities()
         self.thread = None
 
     @staticmethod
@@ -198,15 +239,32 @@ class Tickets:
                               result=json_set(result,'$.status','stale','$.verified',json('false'),
                                               '$.interruption','scheduler_restarted')
                               WHERE status='running'""")
+            self.runtime.actions.expire_work()
+            self.models_changed()
             self.thread = threading.Thread(target=self._schedule, name="ascendfirst-ticket-scheduler", daemon=True)
             self.thread.start()
             return self.thread
+
+    def models_changed(self):
+        """Wake only queued tickets whose affected role can run with the new settings."""
+        with self.runtime._condition:
+            with self.store.transaction() as db:
+                rows = db.execute("""SELECT c.ticket_id,c.attempt_no FROM cycles c JOIN tickets t
+                    ON t.id=c.ticket_id AND t.attempt_no=c.attempt_no WHERE t.status='queued'
+                    AND json_extract(c.progress,'$.wait_reason')='model_unavailable'""").fetchall()
+                for row in rows:
+                    ticket = self.store.ticket(row["ticket_id"], db=db)
+                    if ready_model_retries(self.runtime, ticket, db):
+                        db.execute("""UPDATE cycles SET progress=json_set(progress,'$.retry_at',0)
+                            WHERE ticket_id=? AND attempt_no=?""", (row["ticket_id"], row["attempt_no"]))
+            self.runtime._condition.notify_all()
 
     def _recoverable(self, db, ticket, cycle, *, manual=False):
         """Only pick up an idle draft or a recorded baseline decision."""
         progress = cycle["progress"]
         baseline_pending = not ticket.get("baseline_run_id") and progress.get("baseline_recovery", {}).get("pending")
-        draft_ready = (ticket.get("baseline_run_id") and cycle["plan"].get("status") in
+        initialized = ticket.get("baseline_run_id") or ticket["spec"].get("work_protocol") == 2
+        draft_ready = (initialized and cycle["plan"].get("status") in
                        _CLOSED_PLANS | {"running", "interrupted", "sliced", "not_requested"})
         if (cycle["status"] != ticket["status"] or not progress.get("started_at")
                 or not (baseline_pending or draft_ready) or not ticket["spec"].get("execution_grant")
@@ -223,6 +281,8 @@ class Tickets:
 
     def close(self, timeout=2):
         with self.runtime._condition:
+            self._private_work.clear()
+            self.activities.clear()
             for ticket_id in tuple(self._planning):
                 self._discard_planning(ticket_id)
             active = self.runtime._active
@@ -246,8 +306,12 @@ class Tickets:
 
     def publish(self, ticket):
         with self.runtime._condition:
+            if ticket.get("spec", {}).get("work_protocol") == 2:
+                self.runtime.actions.expire_work(ticket["id"])
             self.runtime.events.emit("ticket.updated", ticket, ticket["id"])
             self.runtime._condition.notify_all()
+        if ticket.get("status") == "queued" and ticket.get("spec", {}).get("work_protocol") == 2:
+            self.runtime.questions.wake.set()
         return ticket
 
     def inputs(self, ticket_id, *, cut=None, db=None):
@@ -278,11 +342,68 @@ class Tickets:
                     encode(cycle["progress"] if progress is None else progress), status or cycle["status"],
                     cycle["ticket_id"], cycle["attempt_no"]))
 
-    def _observations(self, ticket):
-        return self.store.run_summaries(ticket["id"], include_comparisons=True,
-                                        comparison_run_id=ticket["champion_run_id"])
+    def _observations(self, ticket, *, track_reference_id=None):
+        options = {"include_comparisons": True, "comparison_run_id": ticket["champion_run_id"]}
+        if track_reference_id is not None:
+            options["track_reference_id"] = track_reference_id
+        return self.store.run_summaries(ticket["id"], **options)
 
-    def detail(self, ticket_id):
+    def focused_detail(self, ticket_id, *, db=None):
+        """Read live status and worker context without materializing the full history."""
+        if db is None:
+            with self.store.transaction() as transaction:
+                return self.focused_detail(ticket_id, db=transaction)
+        return self.detail(ticket_id, focused=True)
+
+    def decision_detail(self, ticket_id, *, draft_hash=None):
+        """Pin the decision and its completion cursor to the same database snapshot."""
+        with self.store.transaction() as db:
+            detail = self.detail(ticket_id, focused=True, scheduling=True)
+            detail["_wait_cursor"] = self.store.run_cursor(db, ticket_id)
+            if draft_hash:
+                # An old draft can be absent from the recent window and both anchors.
+                match = self.store.latest_draft_run_id(ticket_id, draft_hash, measured=True)
+                if match and not any(row["id"] == match for row in detail["runs"]):
+                    detail["runs"].extend(_run_summary(r) for r in self.store.run_summaries(ticket_id, run_ids=[match]))
+                    detail["runs"].sort(key=lambda row: (row["created_at"], row["id"]))
+            return detail
+
+    def _focused_observations(self, ticket, inputs, *, recent_limit=16):
+        ticket_id, champion_id = ticket["id"], ticket["champion_run_id"]
+        options = {"include_comparisons": True, "comparison_run_id": champion_id}
+        recent = self.store.run_summaries(ticket_id, limit=recent_limit, **options)
+        selected = {run["id"]: run for run in recent}
+
+        def include(ids):
+            missing = [run_id for run_id in ids if run_id and run_id not in selected]
+            if missing:
+                selected.update((run["id"], run) for run in self.store.run_summaries(ticket_id, run_ids=missing, **options))
+
+        baseline_id = ticket["baseline_run_id"]
+        include((baseline_id, champion_id))
+        if baseline := selected.get(baseline_id):
+            proof = baseline["evidence"].get("performance_baseline")
+            if isinstance(proof, dict) and isinstance(proof.get("initial_run_id"), str):
+                include((proof["initial_run_id"],))
+
+        def pair_runs(winner, origin):
+            yield from reversed(recent)
+            if not recent:
+                return
+            before = recent[0]["created_at"], recent[0]["id"]
+            while candidates := self.store.paired_run_ids(ticket_id, winner["source_hash"], origin["id"], before,
+                                                          limit=16, verified_status=VERIFIED):
+                page = self.store.run_summaries(ticket_id, run_ids=[item["id"] for item in candidates], **options)
+                yield from reversed(page)
+                before = candidates[-1]["created_at"], candidates[-1]["id"]
+
+        def repair_witness(origin, original_hash, contract_digest):
+            return self.store.earlier_baseline_witness(origin, original_hash, contract_digest, VERIFIED)
+
+        runs = sorted(selected.values(), key=lambda run: (run["created_at"], run["id"]))
+        return runs, assess(ticket, inputs, runs, pair_runs=pair_runs, repair_witness=repair_witness)
+
+    def detail(self, ticket_id, *, focused=False, scheduling=False, include_metric_track=False):
         ticket = self.store.ticket(ticket_id)
         if ticket is None:
             raise KeyError(ticket_id)
@@ -290,16 +411,39 @@ class Tickets:
         current = next((item for item in reversed(cycles) if item["attempt_no"] == ticket["attempt_no"]), None)
         progress = current["progress"] if current else {}
         inputs = self.inputs(ticket_id)
-        full_runs = self._observations(ticket)
-        assessment = assess(ticket, inputs, full_runs)
-        runs = [_run_summary(run) for run in full_runs]
+        waiting = (ticket["status"] == "queued" and current and
+                   (inputs[-1]["seq"] if inputs else 0) == progress.get("wait_cut", current["cut"]))
+        if focused:
+            full_runs, assessment = self._focused_observations(ticket, inputs, recent_limit=1 if scheduling else 16)
+        else:
+            track_reference_id = paired_reference_for_track(ticket) if include_metric_track else None
+            full_runs = self._observations(ticket, track_reference_id=track_reference_id)
+            assessment = assess(ticket, inputs, full_runs)
+        metric_spec = ticket["spec"] if include_metric_track and not focused else None
+        runs = [_run_summary(run, metric_spec=metric_spec) for run in full_runs]
         baseline = next((run for run in runs if run["id"] == ticket["baseline_run_id"]), None)
-        deliveries = self.store.query("SELECT * FROM deliveries WHERE ticket_id=? ORDER BY attempt_no DESC, rowid DESC",
-                                      (ticket_id,))
-        for delivery in deliveries:
-            delivery["manifest"] = json.loads(delivery["manifest"])
-        consumed = {"cycles": sum(self._started(item) for item in cycles), "evals": len(runs),
-                    "physical_runs": sum(run["units"] for run in runs),
+        champion = next((run for run in runs if run["id"] == ticket["champion_run_id"]), None)
+        versions = {f"{name}_version_id": run["version_id"] for name, run in
+                    (("baseline", baseline), ("champion", champion)) if run and run.get("version_id")}
+        if focused:
+            if scheduling:
+                last = self.store.one("""SELECT * FROM deliveries WHERE ticket_id=?
+                                         ORDER BY attempt_no DESC,rowid DESC LIMIT 1""", (ticket_id,))
+                if last:
+                    last["manifest"] = json.loads(last["manifest"])
+                delivery_fields = {"last_delivery": last}
+            else:
+                delivery_fields = self.store.one("SELECT count(*) AS delivery_count FROM deliveries WHERE ticket_id=?", (ticket_id,))
+            run_counts = self.store.one("SELECT count(*) AS evals,coalesce(sum(units),0) AS physical_runs "
+                                        "FROM runs WHERE ticket_id=?", (ticket_id,))
+        else:
+            deliveries = self.store.query("SELECT * FROM deliveries WHERE ticket_id=? ORDER BY attempt_no DESC, rowid DESC",
+                                          (ticket_id,))
+            for delivery in deliveries:
+                delivery["manifest"] = json.loads(delivery["manifest"])
+            delivery_fields = {"deliveries": deliveries, "last_delivery": deliveries[0] if deliveries else None}
+            run_counts = {"evals": len(runs), "physical_runs": sum(run["units"] for run in runs)}
+        consumed = {"cycles": sum(self._started(item) for item in cycles), **run_counts,
                     "model_calls": sum(item["progress"].get("model_calls", 0) for item in cycles),
                     "repairs": sum(item["progress"].get("repairs", 0) for item in cycles)}
         roles = {}
@@ -310,28 +454,36 @@ class Tickets:
         model_usage = {"by_role": roles, "total": totals,
                        "unmetered_logical_calls": max(0, consumed["model_calls"] - totals["logical_calls"])}
         budget = self.budget(ticket)
+        derived_pairs = ticket["spec"].get("derived_physical_pairs")
         comparison_budget = None
         if assessment["needs_baseline_pair"]:
             pairs = _pairs(ticket) or DEFAULT_PAIRS
             comparison_budget = {"pairs": pairs, "evals": 1, "physical_runs": 2 * pairs,
                                  "shortfall": evaluation_shortfall(budget, consumed["evals"],
                                                                    consumed["physical_runs"], 2 * pairs)}
-        return {**ticket, "budget": budget, "consumed": consumed, "model_usage": model_usage,
+        track = {"metric_track": metric_track(ticket, full_runs, assessment)} if include_metric_track and not focused else {}
+        return {**ticket, **versions, **track, "budget": budget, "consumed": consumed, "model_usage": model_usage,
                 "comparison_budget": comparison_budget,
                 "can_resume_draft": self._can_resume_draft(ticket, cycles),
                 "timing": self._timing(ticket, progress),
-                "retry_at": _stamp(progress.get("retry_at")) if ticket["status"] == "queued" else None,
-                "wait_reason": progress.get("wait_reason") if ticket["status"] == "queued" else None,
+                "retry_at": _stamp(progress.get("retry_at")) if waiting else None,
+                "wait_reason": progress.get("wait_reason") if waiting else None,
                 "stop_reason": progress.get("stop_reason") if ticket["status"] not in {"queued", "running"} else None,
-                "physical_eval_ceiling": physical_limit(budget["max_evals"], _pairs(ticket)) if "max_evals" in budget else None,
+                "physical_eval_ceiling": physical_limit(budget["max_evals"], derived_pairs if derived_pairs is not None
+                                                        else _pairs(ticket)) if "max_evals" in budget else None,
                 "baseline_status": baseline["status"] if baseline else "unmeasured",
                 "current_phase": progress.get("phase", "baseline") if ticket["status"] == "running" else ticket["status"],
-                "deliveries": deliveries, "last_delivery": deliveries[0] if deliveries else None,
+                **delivery_fields,
                 "blocked_reason": (progress.get("blocked_reason") or ticket["summary"])
                 if ticket["status"] == "blocked" else None,
-                "inputs": inputs, "cycles": cycles, "runs": runs, "assessment": assessment}
+                "inputs": inputs, "cycles": cycles, "runs": runs, "assessment": assessment,
+                **(work_status(self.store, ticket_id, self.runtime._redact,
+                               self.activities if not focused and ticket["status"] == "running" else None)
+                   if not scheduling and ticket["spec"].get("work_protocol") == 2 else {})}
 
     def _discard_planning(self, ticket_id):
+        self._private_work.pop(ticket_id, None)
+        self.activities.clear(ticket_id)
         if pending := self._planning.pop(ticket_id, None):
             self.runtime.providers.forget_context(pending.scope)
 
@@ -342,11 +494,19 @@ class Tickets:
             active[1].set()
 
     def _set_state(self, db, ticket, status, *, summary=None, progress=None):
+        cycle = self._cycle_at(ticket["id"], ticket["attempt_no"], db)
         if status not in {"queued", "running"}:
             self._discard_planning(ticket["id"])
-        cycle = self._cycle_at(ticket["id"], ticket["attempt_no"], db)
+            if ticket["spec"].get("work_protocol") == 2:
+                exhausted = status == "delivered" and (progress or {}).get("outcome") == "budget"
+                settled_cut = (cycle["cut"] if cycle and status == "completed" and (progress or {}).get("close_ticket")
+                               else None)
+                suspend_work(db, ticket["id"], discard=status in {"completed", "delivered", "stopped"} and not exhausted,
+                             settled_cut=settled_cut, preserve_waiting=status == "paused")
         if cycle and (cycle["status"] != "queued" or status not in {"paused", "stopped", "queued"}):
             record = {**cycle["progress"], **(progress or {}), "phase": status}
+            if not (progress or {}).get("scheduler_yield"):
+                record.pop("scheduler_yield", None)
             if status == "queued" and record.get("retry_same_attempt"):
                 record["phase"] = "recovering"
             if status in {"completed", "delivered", "stopped", "failed"}:
@@ -402,16 +562,26 @@ class Tickets:
                 if (action["kind"] == "resume_ticket" and ticket["status"] in {"blocked", "failed", "delivered"}
                         and not self._can_resume_draft(ticket, self._cycles(ticket_id, db))):
                     raise ValueError("No recoverable draft within the remaining cycle budget. Check the ticket and its last run.")
+                current_work = ticket["spec"].get("work_protocol") == 2
+                if current_work and ticket["status"] == status and action["kind"] in {"pause_ticket", "resume_ticket"}:
+                    return ticket
                 event = self.store.add_input(ticket_id, action["id"], action["kind"], {}, db=db)
-                if action["kind"] == "resume_ticket" and ticket["status"] == "paused" and continuation.extended(ticket):
+                if action["kind"] == "resume_ticket" and ticket["status"] == "paused":
                     cycle = self._cycle_at(ticket_id, ticket["attempt_no"], db)
-                    if self._recoverable(db, ticket, cycle, manual=True):
+                    wait = cycle["progress"].get("wait_reason")
+                    work_wait = current_work and wait in {"no_new_evidence", "work_dependency", "model_unavailable"}
+                    if (work_wait or continuation.extended(ticket)) and self._recoverable(db, ticket, cycle, manual=True):
                         # A pure pause/resume sequence does not invalidate the
                         # draft, refund calls or bring a Retry-After forward.
-                        progress = {**cycle["progress"], "phase": "recovering", "recovered": True}
+                        progress = cycle["progress"].copy()
+                        # New evidence starts a funded review, even when the wait survived a pause.
+                        if not (work_wait and wait == "no_new_evidence"):
+                            progress.update(phase="recovering", recovered=True)
                         progress.pop("interruption", None)
-                        if progress.get("wait_reason"):
+                        if wait:
                             progress["wait_cut"] = event["seq"]
+                        if wait == "model_unavailable" and ready_model_retries(self.runtime, ticket, db):
+                            progress["retry_at"] = 0
                         self._save_cycle(db, cycle, cut=event["seq"], progress=progress)
                 if ticket["status"] != status:
                     ticket = self._queue(db, ticket) if status == "queued" else self._set_state(db, ticket, status)
@@ -429,6 +599,7 @@ class Tickets:
                 details = {key: args[key] for key in ("originals", "changes") if args.get(key)}
                 body = {"message": message, **details} if details else message
                 self.store.add_input(ticket_id, action["id"], "steer", body, db=db)
+                suspend_work(db, ticket_id, discard=True)
                 status = ("queued" if ticket["status"] in {"running", "blocked", "delivered", "completed"}
                           else ticket["status"])
                 if ticket["status"] == "running":
@@ -468,6 +639,7 @@ class Tickets:
                            (action_id, action_id, _digest([params, binding, policy_rev]), ticket_id, encode(params),
                             encode(binding), policy_rev, encode({"ticket_id": ticket_id}), stamp, stamp))
                 self.store.add_input(ticket_id, action_id, "replan", body, db=db)
+                suspend_work(db, ticket_id, discard=True)
                 if ticket["status"] == "running":
                     cycle = self._cycle_at(ticket_id, ticket["attempt_no"], db)
                     self._save_cycle(db, cycle, status="paused",
@@ -480,9 +652,98 @@ class Tickets:
     def _queue_head(self):
         return continuation.queue_head(self.store, time.time())
 
+    def yield_if_ready(self):
+        if (waiting := self._queue_head()) and waiting["wake"] <= time.time():
+            raise continuation.FairYield
+
+    @staticmethod
+    def yielded(ticket):
+        return "queued", ticket["summary"], {"scheduler_yield": True, "retry_same_attempt": True}
+
     @staticmethod
     def _started(cycle):
         return bool(cycle["progress"].get("started_at") or cycle["status"] not in {"queued", "blocked"})
+
+    @staticmethod
+    def _anchors(ticket):
+        return [ticket["baseline_run_id"], ticket["champion_run_id"]]
+
+    def _wait_snapshot(self, detail):
+        if "_wait_cursor" in detail:
+            return {**detail["_wait_cursor"], "wait_anchors": self._anchors(detail),
+                    "wait_basis": continuation.selection_basis(detail, detail["runs"])}
+        # A legacy planning session has a full, possibly older view of the ledger.
+        completed = [row["id"] for row in detail["runs"] if row["status"] != "running"]
+        through = self.store.one("""SELECT coalesce(max(r.rowid),0) AS observed FROM json_each(?) item
+            CROSS JOIN runs r ON r.id=item.value WHERE r.ticket_id=?""", (encode(completed), detail["id"]))
+        return {"wait_through": through["observed"],
+                "wait_running": [row["id"] for row in detail["runs"] if row["status"] == "running"],
+                "wait_basis": continuation.evidence_basis(detail, detail["runs"])}
+
+    def _signals(self, ticket_id, ids, measurements):
+        rows = [_run_summary(r) for r in self.store.run_summaries(ticket_id, run_ids=ids)]
+        references = {(row.get("paired") or {}).get("reference_run_id") for row in rows}
+        references.discard(None)
+        sources = {}
+        if references:
+            sources = {row["id"]: row["source_hash"] for row in self.store.query(
+                """SELECT r.id,r.source_hash FROM json_each(?) i CROSS JOIN runs r ON r.id=i.value
+                WHERE r.ticket_id=?""", (encode(list(references)), ticket_id))}
+        return {(key, value): run_id for run_id, key, value in continuation.observation_signals(
+            rows, sources, measurements=measurements)}
+
+    def _new_observations(self, db, ticket_id, arrivals, measurements):
+        """Look back only for prior observations of the same source. A failed
+        control can belong to a different candidate, so include those failures."""
+        incoming = self._signals(ticket_id, arrivals, measurements)
+        if not incoming:
+            return []
+        # An exact match also proves that the coarser class was seen before.
+        exact = {key for key, value in incoming if value is not None}
+        pending = {(key, value) for key, value in incoming if value is not None or key not in exact}
+        cursor = self.store.prior_observations(
+            db, ticket_id, measured={incoming[item] for item in pending if item[1] is not None},
+            subjects={key[1] for key, value in pending if value is None},
+            failed_controls={key[1] for key, _ in pending if key[0] == "failure"})
+        while pending and (page := cursor.fetchmany(32)):
+            if ids := {row[0] for row in page} - arrivals:
+                pending.difference_update(self._signals(ticket_id, ids, measurements))
+        return [run_id for signal, run_id in incoming.items() if signal in pending]
+
+    def _wake_evidence(self, db, ticket, cycle, waiting, cut):
+        """Return the review key and evidence references only for new facts."""
+        progress = cycle["progress"]
+        ticket_id = ticket["id"]
+        anchors = self._anchors(ticket)
+        arrivals = (self.store.completed_since(db, ticket_id, progress)
+                    if progress.get("wait_through") is not None else set())
+        measurements = waiting == "no_new_evidence"
+        if "wait_anchors" not in progress:
+            # Old waits hashed all observations. Validate once against that exact
+            # definition before advancing them to the incremental representation.
+            rows = self._observations(ticket)
+            assessment = assess(ticket, self.inputs(ticket_id, cut=cut, db=db), rows)
+            runs = [_run_summary(row) for row in rows]
+            current = {**ticket, "assessment": assessment}
+            basis = continuation.evidence_basis(current, runs)
+            if basis != progress.get("wait_basis") or measurements and continuation.has_new_measurements(runs, arrivals):
+                return basis, [row["id"] for row in runs if row["id"] in arrivals][-8:]
+            progress.update(wait_anchors=anchors, wait_basis=continuation.selection_basis(current, runs))
+        elif arrivals or anchors != progress["wait_anchors"]:
+            runs, assessment = self._focused_observations(ticket, self.inputs(ticket_id, cut=cut, db=db), recent_limit=1)
+            basis = continuation.selection_basis({**ticket, "assessment": assessment}, runs)
+            if basis != progress["wait_basis"]:
+                refs = [row["id"] for row in runs if row["id"] in arrivals]
+                if proof := assessment.get("evidence_run_id"):
+                    refs.append(proof)
+            elif arrivals:
+                refs = self._new_observations(db, ticket_id, arrivals, measurements)
+            else:
+                refs = []
+            if basis != progress["wait_basis"] or refs:
+                return _digest([basis, sorted(arrivals)]), refs[-8:]
+            progress["wait_anchors"] = anchors
+        return None
 
     def _claim(self, ticket_id):
         with self.store.transaction() as db:
@@ -499,24 +760,28 @@ class Tickets:
                 return self._set_state(db, ticket, "blocked", summary=reason, progress={"stop_reason": reason}), None
             progress = cycle["progress"]
             waiting = progress.get("wait_reason") if cut == progress.get("wait_cut", cycle["cut"]) else None
-            if waiting == "no_new_evidence":
-                observations = self._observations(ticket)
-                assessment = assess(ticket, self.inputs(ticket_id, cut=cut, db=db), observations)
-                runs = [_run_summary(row) for row in observations]
-                if progress.get("wait_basis") == continuation.evidence_basis({**ticket, "assessment": assessment}, runs):
+            review_refs = []
+            if waiting == "no_new_evidence" or (waiting == "work_dependency" and progress.get("retry_at")):
+                changed = self._wake_evidence(db, ticket, cycle, waiting, cut)
+                if not changed:
                     return self._defer(db, ticket, cycle, waiting, stamp, deadline), None
+                basis, review_refs = changed
+                if waiting == "work_dependency":
+                    progress["dependency_evidence"] = {"basis": basis, "refs": review_refs}
             elif waiting and progress.get("retry_at", 0) > stamp:
                 return None
             limits = self.budget(ticket)
             if ((continuation.extended(ticket) or "max_cycles" not in limits)
                     and not continuation.storage_available(self.store.state_dir)):
                 return self._defer(db, ticket, cycle, "waiting_storage", stamp, deadline), None
-            for key in ("retry_at", "wait_reason", "wait_basis", "wait_count", "wait_cut", "wait_through", "retry_same_attempt"):
+            for key in ("retry_at", "wait_reason", "wait_detail", "wait_basis", "wait_count", "wait_cut",
+                        "wait_through", "wait_running", "wait_anchors", "retry_same_attempt"):
                 progress.pop(key, None)
             if cycle["progress"].get("phase") == "recovering" and cut == cycle["cut"]:
                 # Same grant, input cut and cycle. Never reset the counters or clock.
                 ticket = self.store.update_ticket(ticket_id, db=db, status="running", expected_version=ticket["version"])
-                self._save_cycle(db, cycle, status="running")
+                resume = progress if progress.get("scheduler_yield") else None
+                self._save_cycle(db, cycle, status="running", progress=resume)
                 return ticket, cut
             if sum(self._started(item) for item in cycles) >= limits.get("max_cycles", math.inf):
                 reason = "Authorized ticket cycle budget is exhausted"
@@ -530,6 +795,8 @@ class Tickets:
                 ticket = self.store.update_ticket(ticket_id, db=db, status="running", expected_version=ticket["version"])
             progress = {**cycle["progress"], **resume, "phase": "baseline", "started_at": now(),
                         "model_calls": 0, "repairs": 0}
+            if review_refs:
+                progress["review_run_ids"] = review_refs
             self._save_cycle(db, cycle, cut=cut, status="running", progress=progress)
             return ticket, cut
 
@@ -540,15 +807,10 @@ class Tickets:
                     "retry_at": continuation.next_check(reason, count, stamp, deadline)}
         progress["wait_cut"] = db.execute("SELECT coalesce(max(seq),0) FROM inputs WHERE ticket_id=?",
                                           (ticket["id"],)).fetchone()[0]
-        if reason == "no_new_evidence":
-            progress["wait_through"] = self._observed_through(db, ticket["id"])
+        if reason in {"no_new_evidence", "work_dependency"}:
+            progress.update(self.store.run_cursor(db, ticket["id"]))
         self._save_cycle(db, cycle, progress=progress)
         return ticket
-
-    @staticmethod
-    def _observed_through(db, ticket_id):
-        return db.execute("SELECT coalesce(max(rowid),0) FROM runs WHERE ticket_id=? AND status!='running'",
-                          (ticket_id,)).fetchone()[0]
 
     @staticmethod
     def _previous_draft(cycle):
@@ -628,7 +890,7 @@ class Tickets:
                                      FROM cycles WHERE ticket_id=?""", (ticket_id,)).fetchone()[0]
                 if used >= limits["max_model_calls"]:
                     raise CycleLimit("Authorized ticket total model calls budget is exhausted")
-            if progress.get(counter, 0) >= limits[ceiling]:
+            if limit_reached(limits, ceiling, progress.get(counter, 0)):
                 raise CycleLimit(f"Authorized ticket {counter.replace('_', ' ')} budget is exhausted")
             self._save_cycle(db, cycle, progress={**progress, **(progress_update or {}),
                                                    counter: progress.get(counter, 0) + 1})
@@ -636,8 +898,10 @@ class Tickets:
 
     @staticmethod
     def _relevant(ticket, runs, explicit=()):
-        selected = {ticket["baseline_run_id"], ticket["champion_run_id"], *explicit}
-        return [run for run in runs if run["status"] not in _IGNORED_RUNS and run["id"] in selected]
+        selected = {ticket["baseline_run_id"], ticket["champion_run_id"]}
+        requested = set(explicit)
+        return [run for run in runs if ((run["id"] in selected and run["status"] not in _IGNORED_RUNS)
+                                        or (run["id"] in requested and can_reference_run(run)))]
 
     @staticmethod
     def _plan_identity(ticket, inputs, evidence, *, draft_hash=None, question=None):
@@ -648,7 +912,7 @@ class Tickets:
                         "scope": research_scope(ticket["id"], inputs),
                         "evidence": evidence, "draft": draft_hash, "question": question})
 
-    def _plan_intent(self, cycles, inputs, runs):
+    def _plan_intent(self, cycles, inputs, runs=None):
         accepted = next((cycle for cycle in reversed(cycles) if cycle["plan"].get("status") in _CLOSED_PLANS), None)
         previous = accepted["plan"] if accepted else None
         handled = previous.get("handled_input_seq", 0) if previous else 0
@@ -659,9 +923,12 @@ class Tickets:
         source = next((cycle for cycle in reversed(cycles) if cycle["attempt_no"] >= earliest
                        and cycle["progress"].get("outcome") == "request_plan"), None)
         request = source["progress"].get("request_plan") if source else None
+        if request and runs is None:
+            runs = self.store.query("""SELECT r.id,r.status FROM json_each(?) ref CROSS JOIN runs r
+                ON r.id=ref.value WHERE r.ticket_id=?""", (encode(request["evidence_refs"]), source["ticket_id"]))
         if request and (any(item["seq"] > source["cut"] and item["kind"] == "steer" for item in inputs)
                         or not set(request["evidence_refs"]) <= {
-                            run["id"] for run in runs if run["status"] not in _IGNORED_RUNS}):
+                            run["id"] for run in runs if can_reference_run(run)}):
             request = None
         changes = [item for item in inputs if item["kind"] in {"steer", "replan"} and item["seq"] > handled]
         if changes:
@@ -680,26 +947,30 @@ class Tickets:
         ticket_id, attempt = ticket["id"], ticket["attempt_no"]
         brief = TicketBrief(ticket_id, cut, ticket["goal"], inputs)
         facts.update(goal=brief.goal, approved_inputs=brief.model_inputs())
+        if view is not None and (origin := material_origin(view.material_snapshot)):
+            facts["materials"] = origin
         limits = self.budget(ticket)
         progress = self._cycle_at(ticket_id, attempt)["progress"]
-        available = limits["max_model_calls_per_cycle"] - progress.get("model_calls", 0)
-        remaining = limits.get("max_model_calls", math.inf) - facts["consumed"]["model_calls"]
+        cycle_calls = progress.get("model_calls", 0)
+        total_calls = facts["consumed"]["model_calls"]
         last_cycle = facts["consumed"]["cycles"] >= limits.get("max_cycles", math.inf)
 
         def reserve():
-            nonlocal available, remaining
+            nonlocal cycle_calls, total_calls
             if view is not None:
                 # Reserve the engineer's last authorized call. A scheduling
                 # slice alone is not the end of the consultation.
-                if remaining <= 1 or last_cycle and available <= 1:
+                if (limit_reached(limits, "max_model_calls", total_calls + 1)
+                        or last_cycle and limit_reached(limits, "max_model_calls_per_cycle", cycle_calls + 1)):
                     raise ConsultationLimit
-                if available <= 0:
+                if limit_reached(limits, "max_model_calls_per_cycle", cycle_calls):
                     raise PlanningSlice
-            available -= 1
-            remaining -= 1
-            return self._reserve(ticket_id, attempt, cut, cancel, "model_calls", "max_model_calls_per_cycle")
+            reserved = self._reserve(ticket_id, attempt, cut, cancel, "model_calls", "max_model_calls_per_cycle")
+            cycle_calls += 1
+            total_calls += 1
+            return reserved
 
-        return self.planner.plan(brief.present(facts), ticket["options"].get("model_id"),
+        return self.planner.plan(brief.present(facts), self.runtime.role_model("planner", ticket["options"]),
                                  brief=brief, view=view, reserve_model_call=reserve,
                                  deadline_at=self.store.ticket_deadline(ticket), cancel=cancel.is_set)
 
@@ -707,8 +978,7 @@ class Tickets:
         ticket = self.store.ticket(ticket_id)
         cycles = [cycle for cycle in self._cycles(ticket_id) if cycle["attempt_no"] < attempt]
         inputs = self.inputs(ticket_id, cut=cut)
-        runs = self._observations(ticket)
-        previous, intent = self._plan_intent(cycles, inputs, runs)
+        previous, intent = self._plan_intent(cycles, inputs)
         scope = research_scope(ticket_id, inputs)
         if previous and previous.get("scope") != scope:
             # A restart retains user instructions and any valid pending question.
@@ -718,7 +988,10 @@ class Tickets:
             self._phase(ticket_id, attempt, cut, cancel, "coder", previous or {"status": "not_requested"})
             return (previous or {}).get("result", {})
         event, reason, request = intent
-        evidence = [_run_summary(r) for r in self._relevant(ticket, runs, request["evidence_refs"] if request else ())]
+        refs = request["evidence_refs"] if request else ()
+        selected = [row for row in (*self._anchors(ticket), *refs) if row]
+        runs = self.store.run_summaries(ticket_id, run_ids=selected)
+        evidence = [_run_summary(r) for r in self._relevant(ticket, runs, refs)]
         draft = checked_draft(self.store, ticket_id, attempt, draft)
         draft_hash = source_identity(manifest(draft))
         key = self._plan_identity(ticket, inputs, evidence, draft_hash=draft_hash,
@@ -732,10 +1005,8 @@ class Tickets:
                           and cycle["plan"].get("review_basis") == (request or {}).get("review_basis")
                           and cycle["plan"].get("status") not in {"interrupted", "running", "sliced"}), None)
         if matching is not None:
-            if matching["status"] not in _CLOSED_PLANS:
-                raise EvaluationBlocked("This exact plan request was already attempted. Use a different reason to retry.")
-            # A fresh request may revisit a consultation that ran out of room.
-            # Reuse completed advice and never spin on an automatic retry.
+            # Reuse the recorded outcome, including failures. A new explicit
+            # replan may retry a failed consultation without changing its question.
             if event != "replan" or matching["status"] == "succeeded" or handled <= matching.get("handled_input_seq", 0):
                 reused = {**matching, "handled_input_seq": handled}
                 self._phase(ticket_id, attempt, cut, cancel, "coder", reused)
@@ -754,11 +1025,13 @@ class Tickets:
                 self._discard_planning(ticket_id)
             session = self._planning.pop(ticket_id, None) or PlannerSession(identity)
         try:
-            detail = self.detail(ticket_id)
+            detail = self.decision_detail(ticket_id, draft_hash=draft_hash)
             view = PlannerView(self.runtime, ticket, draft, scope, session)
+            view.after_group = self.yield_if_ready
             facts = {**research_context(detail, inputs, draft_hash, calculation=calculation.available()),
                      "ticket_id": ticket_id,
-                     "assessment": assess(ticket, inputs, runs),
+                     "assessment": (detail["assessment"] if inputs == detail["inputs"] else
+                                    self._focused_observations(ticket, inputs, recent_limit=1)[1]),
                      "attempt_no": attempt, "plan_key": key, "reason": reason,
                      "unresolved": request["unresolved"] if request else "",
                      "contract": research_contract(ticket["spec"].get("contract", {})), "budget": self.budget(ticket),
@@ -773,7 +1046,7 @@ class Tickets:
             if event == "research_review":
                 facts["phase"] = event
             result = self._consult(ticket, cut, cancel, inputs, facts, view)
-        except PlanningSlice:
+        except (PlanningSlice, continuation.FairYield) as interruption:
             with self.runtime._condition:
                 try:
                     self._phase(ticket_id, attempt, cut, cancel, "planning", {**plan, "status": "sliced"})
@@ -781,13 +1054,13 @@ class Tickets:
                     self.runtime.providers.forget_context(session.scope)
                     raise
                 self._planning[ticket_id] = session
+            if isinstance(interruption, continuation.FairYield):
+                raise
             return {}
         except Exception as error:
             status = None
             if isinstance(error, ConsultationLimit):
                 status = "budget_reserved"
-            elif isinstance(error, PlanningStalled):
-                status = "no_progress"
             elif isinstance(error, ProviderError):
                 if error.category == "output_incomplete" and error.code in {"length", "max_tokens"}:
                     status = "output_limit"
@@ -826,7 +1099,7 @@ class Tickets:
             raise CycleLimit("Authorized ticket physical run budget is exhausted")
         if consumed["model_calls"] >= limits.get("max_model_calls", math.inf):
             raise CycleLimit("Authorized ticket total model calls budget is exhausted")
-        if not limits["max_model_calls_per_cycle"]:
+        if limits.get("max_model_calls_per_cycle") == 0:
             raise CycleLimit("Authorized ticket model call budget is exhausted")
 
     def previous_consultation(self, detail, references, question, draft):
@@ -837,31 +1110,33 @@ class Tickets:
         return next((plan for cycle in reversed(detail["cycles"]) if (plan := cycle["plan"]).get("key") == key
                      and plan.get("status") in _CLOSED_PLANS), None)
 
-    def _request_plan(self, detail, outcome, draft):
+    def _request_plan(self, detail, outcome):
         reason, references, unresolved = (outcome.get(key) for key in ("reason", "evidence_refs", "unresolved"))
         if (not isinstance(reason, str) or not reason.strip() or not isinstance(unresolved, str) or not unresolved.strip()
                 or not isinstance(references, list) or not references
                 or any(not isinstance(run_id, str) or not run_id for run_id in references)
                 or len(set(references)) != len(references)):
             raise EvaluationBlocked("TicketCoder requested a plan without a reason and concrete run references")
-        available = {run["id"] for run in detail["runs"] if run["status"] not in _IGNORED_RUNS}
+        available = {run["id"] for run in detail["runs"] if can_reference_run(run)}
         if not set(references) <= available:
-            raise EvaluationBlocked("TicketCoder requested a plan with unknown or stale run references")
-        if self.previous_consultation(detail, references, unresolved, draft):
-            raise EvaluationBlocked("TicketCoder repeated a question without new run evidence or a changed draft")
+            raise EvaluationBlocked("TicketCoder requested a plan with unavailable run references")
         return {"reason": self.runtime._redact(reason), "evidence_refs": references,
                 "unresolved": self.runtime._redact(unresolved.strip())}
 
-    def _check_result(self, ticket_id, attempt, cut, cancel):
-        detail = self.detail(ticket_id)
+    def _check_result(self, ticket_id, attempt, cut, cancel, *, focused=False):
+        read = self.decision_detail if focused else self.detail
+        detail = read(ticket_id)
         cost = detail["comparison_budget"]
         if not cost or cost["shortfall"] or self._time_remaining(detail, None) <= 0:
             return detail
         self._phase(ticket_id, attempt, cut, cancel, "comparison")
-        run = self.runtime.evaluator.compare_champion_to_baseline(detail, cancel=cancel.is_set)
+        def interrupted():
+            return cancel.is_set() or (detail["spec"].get("work_protocol") == 2
+                                       and not work_authorized(self.runtime, detail))
+        run = self.runtime.evaluator.compare_champion_to_baseline(detail, cancel=interrupted)
         self.store.index_run(run)
         self.runtime.events.emit("run.recorded", run, ticket_id)
-        return self.detail(ticket_id)
+        return read(ticket_id)
 
     def _prepare(self, claimed, cut, cancel):
         """Prepare a draft or return a scheduled baseline retry within the same grant."""
@@ -896,7 +1171,7 @@ class Tickets:
                     self.store.index_run(failure.run)
                     self.runtime.events.emit("run.recorded", failure.run, ticket_id)
             run, diagnostic = failure.run, failure.diagnostic
-            used = self.detail(ticket_id)["consumed"]
+            used = self.decision_detail(ticket_id)["consumed"]
             contract = claimed["spec"]["contract"]
             cause = _digest([diagnostic["code"], diagnostic.get("stage"), diagnostic["error"]])
             if self._time_remaining(claimed, None) <= 0:
@@ -905,7 +1180,8 @@ class Tickets:
                     or (contract["target"]["type"] == "ssh" and run["evidence"].get("cleanup", {}).get("status") != "confirmed")
                     or used["evals"] >= limits.get("max_evals", math.inf)
                     or used["physical_runs"] >= limits.get("max_physical_runs", math.inf)
-                    or len(seen) >= min(limits["max_repairs_per_cycle"], limits["max_model_calls_per_cycle"])):
+                    or limit_reached(limits, "max_repairs_per_cycle", len(seen))
+                    or limit_reached(limits, "max_model_calls_per_cycle", len(seen))):
                 raise failure
             if extended and (record.get("action"), record.get("failed_run_id")) != ("consult", run["id"]):
                 record = {"failed_run_id": run["id"], "action": "consult", "pending": True, "seen": sorted(seen)}
@@ -948,27 +1224,49 @@ class Tickets:
         ticket_id, attempt = claimed["id"], claimed["attempt_no"]
         cycle = self._cycle_at(ticket_id, attempt)
         recovering = cycle["progress"].get("phase") == "recovering"
-        if recovering:
+        if recovering or claimed["spec"].get("work_protocol") == 2:
             self.runtime._control_binding("resume_ticket", ticket_id)
-            if claimed["baseline_run_id"]:
+            if recovering and claimed["baseline_run_id"]:
                 self.runtime.evaluator.validate_recovery(claimed)
-        draft = self._prepare(claimed, cut, cancel)
+        if claimed["spec"].get("work_protocol") == 2:
+            def interrupted():
+                return cancel.is_set() or not work_authorized(self.runtime, claimed)
+            # Once a run exists, diagnosis and preparation are separate. Reading
+            # the failed attempt or resuming a session must never retry a stage.
+            failed = (not claimed["baseline_run_id"] and
+                      self.store.one("SELECT id FROM runs WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1", (ticket_id,)))
+            if failed:
+                draft = self.runtime.evaluator.inspect_baseline(claimed, interrupted)
+            else:
+                try:
+                    draft = self.runtime.evaluator.prepare(ticket_id, cancel=interrupted)
+                except BaselineUnavailable as failure:
+                    self.store.index_run(failure.run)
+                    self.runtime.events.emit("run.recorded", failure.run, ticket_id)
+                    draft = self.runtime.evaluator.inspect_baseline(claimed, interrupted)
+        else:
+            draft = self._prepare(claimed, cut, cancel)
         if isinstance(draft, tuple):
             return draft
         ticket = self.store.ticket(ticket_id)
-        if ticket is None or not ticket["baseline_run_id"]:
+        if ticket is None or not ticket["baseline_run_id"] and ticket["spec"].get("work_protocol") != 2:
             raise EvaluationBlocked("An actual baseline run must be recorded before ticket coding")
+        initial_detail = None
         if ticket["baseline_run_id"] != claimed["baseline_run_id"]:
             baseline = self.store.run(ticket["baseline_run_id"])
             if baseline is None or baseline["ticket_id"] != ticket_id:
                 raise EvaluationBlocked("The baseline does not belong to this ticket")
             self.store.index_run(baseline)
             self.runtime.events.emit("run.recorded", baseline, ticket_id)
-            assessment = self.detail(ticket_id)["assessment"]
+            initial_detail = self.decision_detail(ticket_id)
+            assessment = initial_detail["assessment"]
             if (assessment["status"] == "met" and not assessment["continue_research"]
                     and not (attempt == 1 and ticket["spec"].get("initial_draft"))):
                 return self._deliver(ticket_id, attempt, cut, cancel, assessment["champion_run_id"],
                                      delivery.describe_met(assessment))
+        if ticket["spec"].get("work_protocol") == 2:
+            from .work import run_work
+            return run_work(self, ticket, cut, cancel, draft, initial_detail=initial_detail)
         if recovering and cycle["plan"].get("status") in _CLOSED_PLANS | {"not_requested"}:
             self._phase(ticket_id, attempt, cut, cancel, "coder")
             plan = cycle["plan"].get("result", {})
@@ -983,8 +1281,9 @@ class Tickets:
         # A planner-only allocation must not fabricate an empty Coder turn or
         # splice an extra instruction into either agent's transcript.
         current = self._cycle_at(ticket_id, attempt)
-        if current["progress"].get("model_calls", 0) >= self.budget(ticket)["max_model_calls_per_cycle"]:
-            self._continuation_allowed(self.detail(ticket_id))
+        limits = self.budget(ticket)
+        if limit_reached(limits, "max_model_calls_per_cycle", current["progress"].get("model_calls", 0)):
+            self._continuation_allowed(self.decision_detail(ticket_id))
             return "queued", ticket["summary"], {"outcome": "planning", "resume_draft": True,
                                                  "interruption": "model_call_limit"}
         exec_model = lambda: self._reserve(ticket_id, attempt, cut, cancel, "model_calls", "max_model_calls_per_cycle")
@@ -992,7 +1291,7 @@ class Tickets:
         stage = lambda run_id, note: self._publish_stage(ticket_id, attempt, cut, cancel, run_id, note)
         coder = self._factory()(self.runtime, ticket_id, cancel.is_set, attempt_no=attempt, input_cut=cut,
                                 plan=plan, draft=draft, reserve_model_call=exec_model, reserve_repair=repair, save_stage=stage,
-                                max_model_calls=self.budget(ticket)["max_model_calls_per_cycle"])
+                                max_model_calls=limits.get("max_model_calls_per_cycle"))
         outcome = coder.run()
         if not isinstance(outcome, dict):
             raise EvaluationBlocked("TicketCoder did not report a structured outcome")
@@ -1033,14 +1332,13 @@ class Tickets:
             if name == "request_plan" or outcome.get("resume_draft"):
                 record["resume_draft"] = True
             if name == "request_plan":
-                record["request_plan"] = self._request_plan(detail, outcome, draft)
+                record["request_plan"] = self._request_plan(detail, outcome)
             try:
                 self._continuation_allowed(detail)
             except CycleLimit as error:
                 return "blocked", str(error), record
-            if (name == "continue" and outcome.get("activity") is not None
-                    and continuation.ordinary_without_cycle_limit(detail, detail["budget"])):
-                return self._ordinary_continuation(detail, outcome["activity"], summary, draft, record)
+            if name == "continue" and outcome.get("activity") is not None:
+                record["activity"] = outcome["activity"]
             return "queued", summary, record
         if name == "deliver":
             return self._deliver(ticket_id, attempt, cut, cancel, outcome.get("run_id"), summary)
@@ -1052,9 +1350,10 @@ class Tickets:
 
     def _publish_stage(self, ticket_id, attempt, cut, cancel, run_id, summary):
         """Publish without ending the model exchange. Final results still settle atomically."""
-        detail = self._check_result(ticket_id, attempt, cut, cancel)
+        detail = self._check_result(ticket_id, attempt, cut, cancel, focused=True)
         if detail["current_phase"] == "comparison":
-            self._phase(ticket_id, attempt, cut, cancel, "coder")
+            phase = "work" if detail["spec"].get("work_protocol") == 2 else "coder"
+            self._phase(ticket_id, attempt, cut, cancel, phase)
         try:
             self._continuation_allowed(detail, needs_evaluation=True, new_cycle=False)
         except CycleLimit:
@@ -1066,6 +1365,8 @@ class Tickets:
         prepared = delivery.prepare(self.store, detail, run_id, inputs=detail["inputs"])
         with self.store.transaction() as db:
             current, cycle = self._active(db, ticket_id, attempt, cut, cancel)
+            if current["spec"].get("work_protocol") == 2 and not work_authorized(self.runtime, current, db):
+                raise EvaluationBlocked("Project authorization changed before publishing this stage")
             saved, created = prepared.publish(db, current)
             if created:
                 self._save_cycle(db, cycle, progress={**cycle["progress"], "delivery_id": saved["id"]})
@@ -1080,30 +1381,12 @@ class Tickets:
         stamp = time.time()
         deadline = self.store.ticket_deadline(detail)
         record = {"outcome": "wait", "wait_reason": "no_new_evidence", "wait_count": 1,
-                  "wait_basis": continuation.evidence_basis(detail, detail["runs"]),
+                  **self._wait_snapshot(detail),
                   "retry_at": continuation.next_check("no_new_evidence", 0, stamp, deadline)}
         if detail["assessment"]["continue_research"]:
             self._stage(detail, record)
         else:
             record["resume_draft"] = True
-        return "queued", summary, record
-
-    def _ordinary_continuation(self, detail, activity, summary, draft, record):
-        cycles = detail["cycles"]
-        current = cycles[-1]
-        basis = continuation.evidence_basis(detail, detail["runs"])
-        source = source_identity(manifest(draft))
-        record.update(observations=basis, working_source=source, activity=activity)
-        reviewed = current["plan"]
-        if (reviewed.get("review_basis"), reviewed.get("draft_hash"), reviewed.get("review_activity"),
-                reviewed.get("review_cut")) == (basis, source, activity, current["cut"]):
-            return self._wait_for_evidence(detail, summary)
-        if len(cycles) > 1 and cycles[-2]["cut"] == current["cut"]:
-            previous = cycles[-2]["progress"]
-            if all(previous.get(key) == record[key] for key in ("observations", "working_source", "activity")):
-                review = continuation.review_request(detail, summary, basis)
-                review["review_activity"] = activity
-                record.update(outcome="request_plan", resume_draft=True, request_plan=review)
         return "queued", summary, record
 
     def _research(self, detail, name, outcome, summary, draft):
@@ -1112,21 +1395,15 @@ class Tickets:
             raise EvaluationBlocked("Stage delivery requires the current verified champion")
         basis = continuation.evidence_basis(detail, detail["runs"])
         current = detail["cycles"][-1]
-        previous = detail["cycles"][-2] if len(detail["cycles"]) > 1 else {}
-        prior = previous.get("progress", {}) if previous.get("cut") == current["cut"] else {}
         record = {"outcome": name, "observations": basis}
         if name == "request_plan" or (name == "continue" and outcome.get("resume_draft")):
             record["resume_draft"] = True
         if name == "request_plan":
-            record["request_plan"] = self._request_plan(detail, outcome, draft)
+            record["request_plan"] = self._request_plan(detail, outcome)
         if name == "continue":
             record["working_source"] = source_identity(manifest(draft))
             if outcome.get("activity"):
                 record["activity"] = outcome["activity"]
-        repeat = prior.get("observations") == basis and (
-            name == "deliver" and continuation.has_current_stage(detail)
-            or name == "continue" and prior.get("working_source") == record["working_source"]
-            and prior.get("activity") == record.get("activity"))
         try:
             # Explicit analysis can continue after device budget runs out. A
             # delivery or conclusion can settle when no evaluation remains.
@@ -1136,10 +1413,10 @@ class Tickets:
             self._stage(detail, record)
             status = "delivered" if detail["champion_run_id"] else "blocked"
             return status, summary if status == "delivered" else str(error), record
-        if name == "complete" or repeat or outcome.get("interruption") == "repeated_request":
+        if name == "complete":
             # An explicit conclusion after a verified stage can stand on its
-            # own. Stalls and unmet commitments still deserve a second look.
-            resolved = (name == "complete" and continuation.has_current_stage(detail)
+            # own. Unmet commitments still deserve a second look.
+            resolved = (continuation.has_current_stage(detail)
                         and (detail["assessment"]["status"] == "met" or (
                             detail["assessment"]["status"] == "unspecified"
                             and detail["champion_run_id"] != detail["baseline_run_id"])))
@@ -1154,10 +1431,10 @@ class Tickets:
 
     def _deliver(self, ticket_id, attempt, cut, cancel, run_id, summary):
         self._phase(ticket_id, attempt, cut, cancel, "delivery")
-        detail = self.detail(ticket_id)
-        if cancel.is_set() or detail["status"] != "running" or detail["attempt_no"] != attempt:
-            raise InterruptedError("Delivery superseded")
-        prepared = delivery.prepare(self.store, detail, run_id, inputs=detail["inputs"])
+        with self.store.transaction() as db:
+            ticket, _ = self._active(db, ticket_id, attempt, cut, cancel)
+            inputs = self.inputs(ticket_id, db=db)
+        prepared = delivery.prepare(self.store, ticket, run_id, inputs=inputs)
         record = {"outcome": "deliver", "prepared": prepared}
         return "delivered", summary, record
 
@@ -1187,11 +1464,40 @@ class Tickets:
                 raise ValueError("A cycle cannot finish in the running state")
             saved = None
             if "prepared" in progress:
+                if ticket["spec"].get("work_protocol") == 2 and not work_authorized(self.runtime, ticket, db):
+                    raise EvaluationBlocked("Project authorization changed before delivery")
                 progress = progress.copy()
                 saved, _ = progress.pop("prepared").publish(db, ticket)
                 progress["delivery_id"] = saved["id"]
-            if progress.get("wait_reason") == "no_new_evidence":
-                progress["wait_through"] = self._observed_through(db, ticket["id"])
+            if progress.get("wait_reason") == "no_new_evidence" and "wait_through" not in progress:
+                progress.update(self.store.run_cursor(db, ticket["id"]))
+            if progress.get("wait_reason") == "work_dependency" and db.execute(
+                    """SELECT 1 FROM work_events e JOIN json_each(?) i
+                       ON e.operation_key='dependency-answer:' || i.value
+                       WHERE e.ticket_id=? LIMIT 1""",
+                    (encode(progress["dependency_ids"]), ticket["id"])).fetchone():
+                # An answer can arrive after the scheduler looked at the dependency.
+                progress["retry_at"] = 0
+            if progress.get("wait_reason") in {"work_approval", "work_command", "model_unavailable"} and db.execute(
+                    """SELECT 1 FROM work_items w WHERE w.ticket_id=? AND w.input_cut=? AND
+                       (w.status='queued' OR (w.status='waiting' AND EXISTS(
+                         SELECT 1 FROM json_each(w.result,'$.pending') p JOIN actions a ON a.id=p.value
+                         WHERE a.status NOT IN ('pending','running')))) LIMIT 1""",
+                    (ticket["id"], cut)).fetchone():
+                # A directed answer or command decision arrived before the wait.
+                progress["retry_at"] = 0
+            wait = progress.get("wait_reason")
+            if wait == "model_unavailable" and ready_model_retries(self.runtime, ticket, db):
+                progress["retry_at"] = 0
+            if (ticket["spec"].get("work_protocol") == 2 and wait in {
+                    "no_new_evidence", "work_dependency", "work_approval", "work_command", "model_unavailable"}
+                    and (unassigned_answers(self.store, ticket["id"], cut, db=db) or db.execute(
+                        """SELECT 1 FROM work_items WHERE ticket_id=? AND input_cut=? AND status='queued' LIMIT 1""",
+                        (ticket["id"], cut)).fetchone())):
+                # Keep the stage and let a reply that raced with settlement run immediately.
+                progress["retry_at"] = 0
+                if wait == "no_new_evidence":
+                    progress.update(wait_reason=None, retry_same_attempt=True)
             return self._set_state(db, ticket, status, summary=summary, progress=progress), saved
 
     def _retry_model(self, claimed, error):
@@ -1203,14 +1509,23 @@ class Tickets:
                     or not self._recoverable(db, ticket, cycle)):
                 return None
             deadline = self.store.ticket_deadline(ticket, db=db)
-        detail = self.detail(ticket_id)
+        detail = self.decision_detail(ticket_id)
         progress = cycle["progress"]
+        calls = detail["consumed"]["model_calls"]
+        if ticket["spec"].get("work_protocol") != 2 and not continuation.extended(ticket):
+            last_retry = next((prior["progress"]["model_retry_call"] for prior in reversed(detail["cycles"])
+                               if prior["cut"] == cycle["cut"] and "model_retry_call" in prior["progress"]), None)
+            if last_retry is not None and calls <= last_retry + 1:
+                # The legacy serial session already retried the interrupted progress.
+                return None
         count = progress.get("model_retries", 0)
-        wake = continuation.next_check("model_unavailable", count, time.time(), deadline, earliest=error.retry_at)
+        wake = getattr(error, "work_retry_at", None)
+        if wake is None:
+            wake = continuation.next_check("model_unavailable", count, time.time(), deadline, earliest=error.retry_at)
         if deadline is not None and wake >= deadline:
             raise CycleLimit("Authorized ticket time budget cannot accommodate the next model retry")
         limits = detail["budget"]
-        same = progress.get("model_calls", 0) < limits["max_model_calls_per_cycle"]
+        same = not limit_reached(limits, "max_model_calls_per_cycle", progress.get("model_calls", 0))
         if not same:
             if not ticket["baseline_run_id"]:
                 raise CycleLimit("Authorized ticket model calls budget is exhausted")
@@ -1219,10 +1534,11 @@ class Tickets:
             raise CycleLimit("Authorized ticket total model calls budget is exhausted")
         return "queued", self.runtime._redact(str(error)), {
             "outcome": "continue", "resume_draft": bool(ticket["baseline_run_id"]), "retry_same_attempt": same,
-            "wait_reason": "model_unavailable", "retry_at": wake, "model_retries": count + 1}
+            "wait_reason": "model_unavailable", "retry_at": wake, "model_retries": count + 1,
+            "model_retry_call": calls}
 
     def _error_outcome(self, error):
-        status = "blocked" if isinstance(error, (ActionConflict, EvaluationBlocked)) else "failed"
+        status = "blocked" if isinstance(error, (ActionConflict, EvaluationBlocked, PermissionError)) else "failed"
         if isinstance(error, ProviderError) and error.category in {"input_overflow", "request_too_large"}:
             status = "blocked"
         if isinstance(error, InterruptedError):
@@ -1236,8 +1552,10 @@ class Tickets:
     def _execute(self, claimed, cut, cancel):
         try:
             return self._drive(claimed, cut, cancel)
+        except continuation.FairYield:
+            return self.yielded(claimed)
         except ProviderError as error:
-            if error.retry_at is not None and continuation.extended(claimed) and not cancel.is_set():
+            if retryable_model_error(error) and not cancel.is_set():
                 if retry := self._retry_model(claimed, error):
                     return retry
             raise

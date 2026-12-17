@@ -203,8 +203,10 @@ class LocalMaterialsTest(unittest.TestCase):
         skill, = self.knowledge.skills(root)
         self.assertEqual(skill["tags"], ["NPU", "custom"])
         self.assertEqual(self.knowledge.read(skill["virtual_path"], root=root)["content"], source)
+        files = {path for path, _ in self.knowledge.files(root)}
+        self.assertIn(skill["virtual_path"], files)
         self.knowledge.toggle_skill(skill["id"], False, root=root)
-        self.assertEqual(list(self.knowledge.files(root)), [])
+        self.assertEqual({path for path, _ in self.knowledge.files(root)}, files - {skill["virtual_path"]})
         self.knowledge.add_skill(folder)
         self.knowledge.toggle_skill(skill["id"], True)
         self.assertEqual(self.knowledge.read(skill["path"])["content"], source)

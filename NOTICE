@@ -1,9 +1,25 @@
-# AscendFIRst Web
+# AscendFIRst Web 署名与许可
 
 Copyright (c) 2026 AscendFIRst contributors
 
-AscendFIRst 自研代码按 MIT 许可分发，全文见 `LICENSE`。本声明适用于源码包、Python wheel 和 Windows、macOS、Linux 解压包。
+## 本次发行
 
-预构建的 Web 界面含 MIT、BSD-2-Clause 和 BSD-3-Clause 组件。Temml 的间接来源包括 KaTeX、Perseus 和早期 React 辅助函数。`ascendfirst/context.py` 内的二分查找与 openJiuwen 的一段代码相同，相关部分保留 Apache-2.0 说明。具体范围、版权和许可全文见 `UPSTREAM.md` 与 `frontend/THIRD-PARTY-NOTICES.txt`。再分发时请一并保留适用的声明。
+本声明适用于 AscendFIRst 本机 Web 工作台的源码包、Python wheel 及 Windows、macOS、Linux 解压包。AscendFIRst 自研代码采用 MIT，许可全文见 `LICENSE`。第三方材料保留原许可，再分发时请一并保留适用的声明。发行包包含 Python 本机服务、预构建的 Web 界面及对应启动文件。解压包另含 CPU 向量加法示例。
 
-历史研究使用过的 SDK 源码、文档库、参考工程和赛事原件均不随本版本分发。
+浏览器端随包组件包括 Vue、markdown-it、highlight.js、lowlight、Temml、eventsource-parser、openJiuwen JiuwenSwarm 的流式增量合并器及构建产物中使用的相关依赖。Temml 也包含源自 KaTeX、Perseus 和早期 React 辅助函数的代码。准确版本、版权署名和许可文本见 `frontend/THIRD-PARTY-NOTICES.txt`。
+
+`ascendfirst/context.py` 中的二分查找与 openJiuwen agent-core v0.1.20 的 `openjiuwen/harness/moa/proposal.py` 中的片段相同。Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. 该片段采用 Apache-2.0，适用的许可全文见 `frontend/THIRD-PARTY-NOTICES.txt`。
+
+网页正文提取和链接筛选根据 openJiuwen agent-core v0.1.22 的 fetch_webpage.py 与 free_search.py 改编。命令输出的有界读取改编自 openJiuwen iCode (Chrys) 的 output_capture.py。Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. 本部分采用 Apache-2.0。上游文件与修改说明见 `UPSTREAM.md`。
+
+工作会话压缩中的历史选择和摘要提取改编自 openJiuwen agent-core v0.1.22 的 FullCompactProcessor。Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. 本部分采用 Apache-2.0，适配说明见 `UPSTREAM.md`。
+
+模型事件流解码器改编自 httpx-sse 0.4.3 与 HTTPX。Florimond Manca、Encode OSS Ltd 的署名及相应的 MIT 和 BSD-3-Clause 许可全文见 `ascendfirst/provider_sse.py` 及 `frontend/THIRD-PARTY-NOTICES.txt`。
+
+项目自编的算子技能参考了 CANNBot 和 CANNBot Skills 的工作流。上游的插件、技能原件、SDK 和外部知识服务不随本版本分发。有关上游条款和适用范围见 `UPSTREAM.md`。
+
+## 历史上游
+
+asc-devkit、openJiuwen agent-core、CANNBot、CANNBot Skills、AutoResearch 及赛事材料列作历史来源。早期版本审阅或使用的固定版本、上游署名与许可见 `UPSTREAM.md`。
+
+历史研究使用过的 SDK 源码、外部文档库、参考工程和赛事原件均未收入上述发行包。

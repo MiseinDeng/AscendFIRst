@@ -19,4 +19,4 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 cd desktop/src-tauri
 cargo build --release
 ```
-编译产物位于 `desktop/src-tauri/target/release/ascendfirst-desktop.exe`，也可直接双击根目录的 `打开桌面客户端.cmd` 启动。
+编译完成后，可直接运行 `desktop/src-tauri/target/release/ascendfirst-desktop.exe`。

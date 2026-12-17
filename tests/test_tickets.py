@@ -10,7 +10,7 @@ from ascendfirst.actions import ActionService
 from ascendfirst.eval import VERIFIED, source_identity
 from ascendfirst.runtime import EventHub
 from ascendfirst.store import Store, encode, new_id, now
-from ascendfirst.tickets import Tickets
+from ascendfirst.tickets import Tickets, ticket_role_model
 
 
 def digest(text):
@@ -56,10 +56,14 @@ class RuntimeFixture:
         self._active = None
         self.planner_calls = []
 
+    def role_model(self, role, initial=None):
+        return ticket_role_model(initial or {}, role)
+
     def complete(self, messages, tools, model_id, purpose, **_):
         assert purpose == "ticket_planner"
         assert {item["name"] for item in tools} <= {
-            "list_files", "read_file", "search_files", "read_run", "history_read", "read_ticket_input"}
+            "list_files", "read_file", "search_files", "read_run", "history_read", "read_ticket_input",
+            "analyze_profile", "compare_outputs", "list_official_docs", "read_official_doc"}
         self.planner_calls.append(messages)
         return {"content": '{"steps":["Read the frozen contract and run facts."]}'}
 
@@ -103,7 +107,7 @@ class TicketControllerTests(unittest.TestCase):
         return self.service.control({"ticket_id": ticket_id}, {"id": action, "kind": kind, "bindings": {}})
 
     def test_first_baseline_question_gets_advice_once_and_continuation_keeps_it(self):
-        ticket = self.ticket(max_cycles=3)
+        ticket = self.ticket(max_cycles=4)
         store, self_outer = self.store, self
 
         class Coder:
@@ -120,14 +124,15 @@ class TicketControllerTests(unittest.TestCase):
                 self.reserve()
                 if self.attempt_no == 2:
                     return {"outcome": "continue", "summary": "One explicitly requested cycle"}
+                if self.attempt_no == 4:
+                    return {"outcome": "complete", "summary": "The earlier advice was available and reviewed."}
                 return {"outcome": "request_plan", "reason": "Same old evidence",
                         "evidence_refs": [self.ticket["baseline_run_id"]], "unresolved": "Still the same baseline"}
 
         self.controller(Coder).start()
-        blocked = self.wait_status(ticket, "blocked")
-        self.assertIn("without new run evidence", blocked["blocked_reason"])
+        outcome = self.wait_status(ticket, "completed")
         self.assertEqual(len(self.runtime.planner_calls), 1)
-        self.assertEqual([cycle["progress"]["model_calls"] for cycle in blocked["cycles"]], [1, 2, 1])
+        self.assertEqual([cycle["progress"]["model_calls"] for cycle in outcome["cycles"]], [1, 2, 1, 1])
         self.assertFalse(self.store.messages(f'ticket:{ticket["id"]}'))
 
     def test_new_explicit_coder_evidence_can_replan_and_delivery_sleeps(self):
@@ -225,7 +230,7 @@ class TicketControllerTests(unittest.TestCase):
         self.assertEqual(detail["cycles"][-1]["plan"]["key"], detail["cycles"][-2]["plan"]["key"])
         self.assertEqual([row["kind"] for row in detail["inputs"]], ["replan", "replan"])
 
-    def test_failed_plan_is_never_sent_twice_with_same_key_and_reason(self):
+    def test_user_can_retry_failed_plan_with_the_same_reason_and_reuse_success(self):
         ticket = self.ticket(max_cycles=4)
         complete = self.runtime.complete
 
@@ -247,10 +252,9 @@ class TicketControllerTests(unittest.TestCase):
         self.service.replan(ticket["id"], reason)
         self.wait_status(ticket, "blocked")
         self.service.replan(ticket["id"], reason)
-        repeated = self.wait_status(ticket, "blocked")
-        self.assertIn("already attempted", repeated["blocked_reason"])
-        self.assertEqual(len(self.runtime.planner_calls), 1)
-        self.service.replan(ticket["id"], "Use the same evidence to reconsider the unresolved result")
+        self.wait_status(ticket, "completed")
+        self.assertEqual(len(self.runtime.planner_calls), 2)
+        self.service.replan(ticket["id"], reason)
         self.wait_status(ticket, "completed")
         self.assertEqual(len(self.runtime.planner_calls), 2)
 

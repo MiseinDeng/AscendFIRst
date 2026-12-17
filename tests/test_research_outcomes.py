@@ -15,6 +15,8 @@ else:
 
 
 class OutcomeTests(WorkspaceCase):
+    work_protocol = 1  # Replay the original serial handoff protocol.
+
     def setUp(self):
         super().setUp()
         (self.project_dir / "variant").write_text("100", encoding="utf-8")

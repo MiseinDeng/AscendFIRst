@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from . import __version__
 from .runtime import Runtime
-from .server import ROOT, WorkspaceServer
+from .server import ROOT, RequestError, WorkspaceServer
 from .store import new_id
 
 
@@ -54,7 +55,7 @@ def active_url(state_dir):
             connection.request("GET", "/api/session")
             response = connection.getresponse()
             if response.status == 200:
-                session = json.loads(response.read(65536))
+                session = json.loads(response.read(1024 * 1024))
                 if (session.get("service") == "AscendFIRst" and session.get("version")
                         and session.get("workspace_id") == workspace_id
                         and Path(session["state_dir"]).resolve() == state_dir):
@@ -94,6 +95,25 @@ def local_browser():
         os.environ.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER"))
 
 
+def tray_resource(installed):
+    directory = Path(__file__).resolve().with_name("windows") if installed else ROOT
+    return directory / "AscendFIRst.exe"
+
+
+def launch_tray(binary, args, *, installed):
+    command = [str(binary), "--port", str(args.port), "--state-dir", str(args.state_dir.expanduser().resolve())]
+    if args.no_browser:
+        command.append("--no-open")
+    if args.no_terminal:
+        command.append("--no-terminal")
+    env = {**os.environ, "ASCENDFIRST_PYTHON": os.path.abspath(sys.executable),
+           "ASCENDFIRST_INSTALLED": "1" if installed else "0"}
+    subprocess.Popen(command, cwd=binary.parent, env=env, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    return 0
+
+
 def serve(args):
     state_dir = args.state_dir.expanduser().resolve()
     if url := active_url(state_dir):
@@ -111,9 +131,32 @@ def serve(args):
         raise
 
 
+def _watch_tray(server, handle):
+    """An unexpected tray exit must not strand an idle server or cancel work."""
+    import _winapi
+
+    try:
+        while not server.stopping.is_set():
+            if _winapi.WaitForSingleObject(handle, 500) == _winapi.WAIT_OBJECT_0:
+                break
+    finally:
+        _winapi.CloseHandle(handle)
+    while not server.stopping.is_set():
+        try:
+            server.begin_shutdown()
+        except RequestError:
+            server.stopping.wait(1)
+        else:
+            server.shutdown()
+            return
+
+
 def _serve_locked(state_dir, args):
     with workspace_lock(state_dir):
-        runtime = Runtime(state_dir, web_dir=args.web_dir)
+        # Only the process that acquired the workspace can become a tray child.
+        # Keep a kernel handle rather than polling a PID that Windows could reuse.
+        tray_pid = os.environ.pop("ASCENDFIRST_TRAY_PID", None)
+        runtime = Runtime(state_dir, web_dir=args.web_dir, enable_terminal=not args.no_terminal)
         try:
             with WorkspaceServer(runtime, args.port) as server:
                 port_file = state_dir / "workspace-port"
@@ -124,6 +167,11 @@ def _serve_locked(state_dir, args):
                 finally:
                     temp_file.unlink(missing_ok=True)
                 try:
+                    if os.name == "nt" and tray_pid:
+                        import _winapi
+                        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(tray_pid))
+                        threading.Thread(target=_watch_tray, args=(server, handle),
+                                         name="workspace-tray", daemon=True).start()
                     display(server.url, False)
                     if not args.no_browser:
                         # A text browser can wait for the page before returning.
@@ -154,13 +202,21 @@ def main(argv=None, *, launcher=False, installed=False):
     default_state = os.environ.get("ASCENDFIRST_STATE_DIR") or (user_state_dir() if installed else ROOT / ".state")
     start.add_argument("--state-dir", type=Path, default=Path(default_state), help="指定持久工作区目录")
     start.add_argument("--port", type=int, default=8765, help="回环端口，默认 8765，0 表示自动选择")
+    start.add_argument("--no-terminal", action="store_true", help="关闭主对话的持久终端工具")
     start.add_argument("--no-open", "--no-browser", dest="no_browser", action="store_true",
-                       help="仅打印本机地址，不自动打开浏览器")
+                       help="不自动打开浏览器")
+    start.add_argument("--tray", action="store_true", help="在 Windows 托盘中运行工作台")
     args = parser.parse_args(argv)
     args.no_browser = args.no_browser or not local_browser()
     args.web_dir = Path(__file__).resolve().with_name("web") if installed else ROOT / "web"
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
+    if args.tray:
+        if sys.platform != "win32":
+            start.error("--tray 仅支持 Windows。")
+        binary = tray_resource(installed)
+        if not binary.is_file():
+            start.error("找不到 Windows 托盘启动器 AscendFIRst.exe。请使用完整安装包或构建源码启动器。")
     if installed:
         for filename in ("index.html", "app.js", "style.css"):
             if not (args.web_dir / filename).is_file():
@@ -175,6 +231,8 @@ def main(argv=None, *, launcher=False, installed=False):
             os.umask(0o077)
     logging.basicConfig(level=logging.INFO)
     try:
+        if args.tray:
+            return launch_tray(binary, args, installed=installed)
         return serve(args)
     except OSError as error:
         print(f"AscendFIRst startup failed: {error}", file=sys.stderr)

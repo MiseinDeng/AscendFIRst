@@ -200,6 +200,8 @@ class EnvironmentJourneys(WorkspaceCase):
         with patch.dict(os.environ, {"PROGRAMDATA": "configured", "MODEL_PASSWORD": "never"}):
             ssh, env = ssh_client("lab")
             self.assertIn("BatchMode=yes", ssh)
+            for option in ("-a", "-x", "ControlMaster=no", "ControlPath=none", "ClearAllForwardings=yes"):
+                self.assertIn(option, ssh)
             self.assertIn("PROGRAMDATA", env)
             self.assertNotIn("MODEL_PASSWORD", env)
 

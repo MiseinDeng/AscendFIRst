@@ -12,6 +12,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import takewhile
 from pathlib import Path
+from unittest.mock import patch
 
 if __package__:
     from .test_server import WorkspaceCase
@@ -64,18 +65,34 @@ def tool_group(*requested):
     return {"choices": [{"message": {"content": "", "tool_calls": calls}, "finish_reason": "tool_calls"}]}
 
 
+SUMMARY_PREFIX = "Earlier work summary (context only):\n"
+
+
+def work_summary(request):
+    return next((row["content"] for row in request["messages"]
+                 if row["role"] == "user" and (row.get("content") or "").startswith(SUMMARY_PREFIX)), None)
+
+
+def compact_source(request):
+    return json.loads(request["messages"][-1]["content"])["source"]
+
+
 class ModelPeer(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
     def do_POST(self):
-        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        tools = {item["function"]["name"] for item in payload.get("tools", [])}
-        role = "main_chat" if "read_ticket" in tools else "ticket_coder" if "run_eval" in tools else "ticket_planner"
+        wire = self.rfile.read(int(self.headers["Content-Length"]))
+        payload = json.loads(wire)
         with self.server.guard:
-            self.server.captures[role].append(payload)
-            queue = self.server.scripts[role]
-            entry = queue.popleft() if queue else self.server.responders.get(role)
+            dispatch = self.server.dispatches.get(hashlib.sha256(wire).digest())
+            entry = None
+            if dispatch is not None:
+                role, conversation = dispatch
+                self.server.captures[role].append(payload)
+                self.server.calls.append((role, conversation, payload))
+                queue = self.server.scripts[role]
+                entry = queue.popleft() if queue else self.server.responders.get(role)
         if entry is None:
             status, body = 400, {"error": {"code": "unexpected_request"}}
         else:
@@ -95,12 +112,14 @@ class ModelPeer(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
-class PrefixJourneys(WorkspaceCase):
+class HTTPPrefixCase(WorkspaceCase):
     def setUp(self):
         super().setUp()
         self.peer = peer = ThreadingHTTPServer(("127.0.0.1", 0), ModelPeer)
-        peer.scripts = {role: deque() for role in ("main_chat", "ticket_coder", "ticket_planner")}
+        peer.scripts = {role: deque() for role in ("main_chat", "ticket_coder", "ticket_planner", "compact")}
         peer.captures = {role: [] for role in peer.scripts}
+        peer.calls = []
+        peer.dispatches = {}
         peer.responders = {}
         peer.guard = threading.Lock()
         peer.coder_waiting = threading.Event()
@@ -114,6 +133,24 @@ class PrefixJourneys(WorkspaceCase):
         self.profile = {"id": "fixture", "model": "fixture", "protocol": "openai_compatible",
                         "base_url": f"http://127.0.0.1:{peer.server_port}", "context_window": 65536}
         self.runtime.providers.save(self.profile)
+        send = self.runtime.providers.send
+
+        def capture_purpose(validated, **kwargs):
+            # Associate the unchanged HTTP request with its real gateway call in the test process.
+            prepared = validated.prepared
+            identity = hashlib.sha256(prepared.wire_bytes).digest()
+            with peer.guard:
+                self.assertNotIn(identity, peer.dispatches)
+                peer.dispatches[identity] = prepared.purpose, prepared.conversation
+            try:
+                return send(validated, **kwargs)
+            finally:
+                with peer.guard:
+                    del peer.dispatches[identity]
+
+        patcher = patch.object(self.runtime.providers, "send", new=capture_purpose)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.user_index = 0
 
     def queue(self, role, body, *, hold=False):
@@ -180,6 +217,29 @@ class PrefixJourneys(WorkspaceCase):
                     "acceptance": {"primary_metric": "blocks"}}
         (self.project_dir / "ascendfirst.json").write_text(json.dumps(contract), encoding="utf-8")
         return self.request("POST", "/api/projects", {"root": str(self.project_dir)})
+
+
+class PrefixJourneys(HTTPPrefixCase):
+    work_protocol = 1
+
+    def single_compaction(self, role):
+        compact, = self.peer.captures["compact"]
+        self.assertEqual([row["role"] for row in compact["messages"]], ["system", "user"])
+        self.assertFalse(compact.get("tools"))
+        self.assertIsNone(json.loads(compact["messages"][-1]["content"])["previous_summary"])
+        index = next(i for i, (purpose, _, _) in enumerate(self.peer.calls) if purpose == "compact")
+        self.assertIsNone(self.peer.calls[index][1])
+        before, after = self.peer.calls[index - 1], self.peer.calls[index + 1]
+        self.assertEqual((before[0], after[0]), (role, role))
+        self.assertEqual(before[1], after[1])
+        self.assertIsNotNone(before[1])
+        self.assertIsNotNone(work_summary(after[2]))
+        self.assertNotIn(b"Older context is outside this page.", encoded(after[2]))
+        self.assertTrue(observation(before[2], after[2])["same_tool_schema"])
+        source = compact_source(compact)
+        self.assertTrue(source)
+        self.assertTrue(all(row["role"] in {"assistant", "tool"} and row.get("locator") for row in source))
+        return source, after[2]
 
     def test_main_chat_and_same_cycle_coder_append_around_cpu_evaluation(self):
         project = self.vector_project()
@@ -328,46 +388,50 @@ class PrefixJourneys(WorkspaceCase):
         self.assertEqual(json.loads(after_second_stage["content"])["delivery_id"], second["id"])
         record("stage_delivery_keeps_coder_exchange", [self.append_only(a, b) for a, b in zip(coder, coder[1:])])
 
-    def test_coder_reads_an_earlier_consumed_tool_group_after_same_cycle_paging(self):
+    def test_coder_reads_an_earlier_consumed_tool_group_after_same_cycle_compaction(self):
         project = self.vector_project()
         notes = {}
         for index in range(20):
             path = f"notes-{index:02d}.txt"
-            notes[path] = f"Recorded input check for fixture {index:02d}.\n" + (f"Sample {index:02d} retained. " * 35)
+            count = 35 if index < 2 else 165
+            notes[path] = f"Recorded input check for fixture {index:02d}.\n" + (f"Sample {index:02d} retained. " * count)
             (self.project_dir / path).write_text(notes[path], encoding="utf-8", newline="\n")
-        self.runtime.providers.save({**self.profile, "hot_cap": 9000})
+        self.runtime.providers.save({**self.profile, "context_window": 56000})
         pending = iter(zip(tuple(notes)[::2], tuple(notes)[1::2]))
-        history = []
+        history = {}
+        goal = "Read the input checks and refer back to earlier observations as needed."
+
+        def summarize(request):
+            old = next(row for row in compact_source(request) if row.get("tool_call_id") in notes)
+            history["locator"] = old["locator"]
+            return reply("Earlier input checks are available at " + old["locator"])
 
         def respond(request):
             messages = request["messages"]
             if messages[-1].get("tool_call_id") == "reopen-consumed":
-                return tool_reply("finish", "end-paged-cycle", summary="The original check was recovered.")
-            if not history:
-                for message in messages:
-                    content = message.get("content") or ""
-                    if message["role"] == "user" and content.startswith("[Older context is outside this page."):
-                        match = re.search(r"Original entries: (\[[^\n]+?\])", content)
-                        if match:
-                            locator = json.loads(match.group(1))[0]
-                            history.append((locator, request))
-                            return tool_reply("history_read", "reopen-consumed", locator=locator, radius=0)
+                return tool_reply("finish", "end-compacted-cycle", summary="The original check was recovered.")
+            if work_summary(request):
+                history["resumed"] = request
+                return tool_reply("history_read", "reopen-consumed", locator=history["locator"], radius=0)
             paths = next(pending, None)
             if paths is None:
-                return tool_reply("finish", "end-without-page", summary="The fixture did not find a recoverable page.")
+                return tool_reply("finish", "end-without-compaction", summary="The fixture did not compact its history.")
             return tool_group(*[("read_file", path, {"path": path}) for path in paths])
 
-        for _ in range(12):
-            self.queue("ticket_coder", respond)
-        ticket = self.request("POST", "/api/tickets", {"project_id": project["id"],
-            "goal": "Read the input checks and refer back to earlier observations as needed."})
+        self.queue("compact", summarize)
+        self.peer.responders["ticket_coder"] = (respond, False)
+        ticket = self.request("POST", "/api/tickets", {"project_id": project["id"], "goal": goal})
         final = self.settled_ticket(f"/api/tickets/{ticket['id']}")
         self.assertEqual(final["consumed"]["cycles"], 1)
         self.assertEqual(self.peer.captures["ticket_planner"], [])
-        self.assertTrue(history, "Coder never received a recoverable page within this cycle")
-        (locator, paged), = history
         coder = self.peer.captures["ticket_coder"]
-        self.assertEqual(coder[-2], paged)
+        source, resumed = self.single_compaction("ticket_coder")
+        self.assertEqual(final["consumed"]["model_calls"], len(coder) + 1)
+        self.assertEqual(coder[-2], resumed)
+        self.assertEqual(history["resumed"], resumed)
+        locator = history["locator"]
+        self.assertIn(locator, work_summary(resumed))
+        self.assertIn(goal, [row["content"] for row in resumed["messages"] if row["role"] == "user"])
         response = coder[-1]["messages"][-1]
         self.assertEqual(response["tool_call_id"], "reopen-consumed")
         result = json.loads(response["content"])
@@ -375,6 +439,7 @@ class PrefixJourneys(WorkspaceCase):
         original = next(row for row in result["messages"] if row["locator"] == locator)
         self.assertEqual(original["role"], "tool")
         old_id = original["tool_call_id"]
+        self.assertIn(old_id, [row.get("tool_call_id") for row in source if row.get("locator") == locator])
         self.assertEqual(json.loads(original["content"])["content"], notes[old_id])
         original_payload = next(request["messages"] for request in coder[:-2]
                                 if any(row.get("tool_call_id") == old_id for row in request["messages"]))
@@ -386,20 +451,26 @@ class PrefixJourneys(WorkspaceCase):
                      if row.get("tool_call_id") in ids}
         self.assertEqual(recovered, {row["tool_call_id"]: row["content"] for row in original_payload
                                      if row.get("tool_call_id") in ids})
-        self.assertFalse(any(row.get("tool_call_id") in ids for row in paged["messages"]))
+        self.assertFalse(any(row.get("tool_call_id") in ids for row in resumed["messages"]))
         self.assertFalse(any(row.get("tool_call_id") in ids for row in coder[-1]["messages"]))
+        assistant, *receipts = resumed["messages"][-3:]
+        self.assertEqual(len(assistant["tool_calls"]), 2)
+        self.assertEqual([call["id"] for call in assistant["tool_calls"]],
+                         [row["tool_call_id"] for row in receipts])
+        self.append_only(resumed, coder[-1])
 
-    def test_planner_pages_its_own_evidence_and_hands_only_advice_back_to_coder(self):
+    def test_planner_compacts_its_own_evidence_and_hands_only_advice_back_to_coder(self):
         project = self.vector_project()
         notes = self.project_dir / "review-notes"
         notes.mkdir()
         private_marker = "PLANNER-READ-CHECKS-65"
         for index in range(24):
+            count = 35 if index == 0 else 120
             (notes / f"case-{index:02d}.txt").write_text(
-                f"{private_marker}: reference check for input group {index}.\n" + ("Independent sample matched. " * 65),
+                f"{private_marker}: reference check for input group {index}.\n" + ("Independent sample matched. " * count),
                 encoding="utf-8", newline="\n",
             )
-        self.runtime.providers.save({**self.profile, "hot_cap": 10000})
+        self.runtime.providers.save({**self.profile, "context_window": 56000})
         goal = "Check the vector operator and preserve its numerical interface."
         first_advice = "The archived checks agree. Keep the vector interface and validate empty input."
         second_advice = "Check the current empty-input behavior against the recorded baseline."
@@ -408,6 +479,12 @@ class PrefixJourneys(WorkspaceCase):
         findings = {}
         pending = None
 
+        def summarize(request):
+            old = next(row for row in compact_source(request)
+                       if row.get("tool_call_id", "").startswith("planner-read-"))
+            findings["locator"] = old["locator"]
+            return reply("Archived reference checks are available at " + old["locator"])
+
         def first_consultation(request):
             nonlocal pending
             messages = request["messages"]
@@ -415,21 +492,16 @@ class PrefixJourneys(WorkspaceCase):
             if last.get("tool_call_id") == "planner-reopen":
                 findings["recovered"] = json.loads(last["content"])
                 return reply(first_advice)
-            for row in messages:
-                body = row.get("content") or ""
-                if row["role"] == "user" and body.startswith("[Older context is outside this page."):
-                    match = re.search(r"Original entries: (\[[^\n]+?\])", body)
-                    if match:
-                        locator = json.loads(match.group(1))[0]
-                        findings.update(locator=locator, paged=request)
-                        return tool_reply("history_read", "planner-reopen", locator=locator, radius=0)
+            if work_summary(request):
+                findings["resumed"] = request
+                return tool_reply("history_read", "planner-reopen", locator=findings["locator"], radius=0)
             if pending is None:
                 if last.get("tool_call_id") != "planner-list-notes":
                     return tool_reply("list_files", "planner-list-notes", path="review-notes")
                 pending = iter(entry["path"] for entry in json.loads(last["content"]) if not entry["directory"])
             path = next(pending, None)
             if path is None:
-                return reply("All notes were read before a recoverable page was offered.")
+                return reply("All notes were read before history was compacted.")
             return tool_reply("read_file", f"planner-read-{Path(path).stem}", path=path)
 
         def independent_consultation(request):
@@ -454,34 +526,40 @@ class PrefixJourneys(WorkspaceCase):
 
         with self.peer.guard:
             self.peer.responders["ticket_planner"] = (first_consultation, False)
+        self.queue("compact", summarize)
         first_coder = len(self.peer.captures["ticket_coder"])
         self.queue("ticket_coder", tool_reply("finish", "use-first-advice", summary="Ready to use the test advice."))
         self.request("POST", route + "/replan", {"reason": explicit_request})
         advised = self.settled_ticket(route)
-        self.assertIn("paged", findings, "Planner completed its read loop without a recoverable page notice")
+        source, resumed = self.single_compaction("ticket_planner")
+        self.assertEqual(findings["resumed"], resumed)
         planner = self.peer.captures["ticket_planner"]
+        self.assertEqual(advised["consumed"]["model_calls"], len(planner) + len(self.peer.captures["ticket_coder"]) + 1)
         self.assertTrue(any(c["plan"].get("status") == "sliced" for c in advised["cycles"]))
         self.assertTrue(all(c["progress"]["model_calls"] <= 2 for c in advised["cycles"]))
-        page_index = planner.index(findings["paged"])
-        self.assertGreater(page_index, 2)
+        compact_index = planner.index(resumed)
+        self.assertGreater(compact_index, 2)
         stats = [self.append_only(before, after) for i, (before, after) in enumerate(zip(planner, planner[1:]), 1)
-                 if i != page_index]
-        change = observation(planner[page_index - 1], planner[page_index])
+                 if i != compact_index]
+        change = observation(planner[compact_index - 1], resumed)
         self.assertTrue(change["same_tool_schema"])
-        self.assertGreaterEqual(change["common_messages"], 2)
-        record("planner_across_slices", {"within_page": stats, "page_change": change})
-        paged = findings["paged"]["messages"]
+        self.assertGreaterEqual(change["common_messages"], 1)
+        retained_task = next(row for row in planner[0]["messages"]
+                             if row["role"] == "user" and explicit_request in (row.get("content") or ""))
+        self.assertIn(retained_task, resumed["messages"])
+        record("planner_across_slices", {"within_live_context": stats, "compact_change": change})
         recovered = findings.get("recovered", {})
         locator = findings["locator"]
         self.assertEqual(recovered.get("locator"), locator, recovered.get("error"))
         original = next(row for row in recovered["messages"] if row["locator"] == locator)
         self.assertEqual(original["role"], "tool")
         prior_id = original["tool_call_id"]
+        self.assertIn(prior_id, [row.get("tool_call_id") for row in source if row.get("locator") == locator])
         first_receipt = next(row for request in planner for row in request["messages"]
                              if row.get("tool_call_id") == prior_id)
         self.assertEqual(original["content"], first_receipt["content"])
         self.assertIn(private_marker, original["content"])
-        self.assertFalse(any(row.get("tool_call_id") == prior_id for row in paged))
+        self.assertFalse(any(row.get("tool_call_id") == prior_id for row in resumed["messages"]))
 
         continued = self.peer.captures["ticket_coder"][first_coder:]
         self.assertTrue(continued)
@@ -508,88 +586,101 @@ class PrefixJourneys(WorkspaceCase):
         self.assertIn(second_advice.encode(), encoded(further[0]))
         self.assertNotIn(private_marker.encode(), encoded(further))
         self.assertEqual(final["baseline_run_id"], first["baseline_run_id"])
+        self.assertEqual(len(self.peer.captures["compact"]), 1)
         self.assertEqual(self.runtime.tickets_service._planning, {})
         self.assertFalse(any(key[0] == "ticket_planner" for key in self.runtime.providers._contexts))
 
-    def test_coder_keeps_an_already_paged_prefix_when_continuing_in_a_new_cycle(self):
+    def test_coder_keeps_a_compacted_prefix_when_continuing_in_a_new_cycle(self):
         project = self.vector_project()
         notes = self.project_dir / "recorded-checks"
         notes.mkdir()
         for index in range(20):
             (notes / f"validation-{index:02d}.txt").write_text(
-                f"Validation notes for dataset {index}.\n" + ("Inspected and matched. " * 65),
+                f"Validation notes for dataset {index}.\n" + ("Inspected and matched. " * 145),
                 encoding="utf-8", newline="\n",
             )
-        hot_cap = 16000
-        self.runtime.providers.save({**self.profile, "hot_cap": hot_cap})
+        self.runtime.providers.save({**self.profile, "context_window": 56000})
         transitions = {}
         pending = None
+        goal = "Check the recorded input validations for this vector operator and carry the usable notes forward."
+        summary = "Recorded validations matched. Keep the approved scope when starting the next cycle."
 
-        def continue_after_paging(request):
+        def continue_after_compaction(request):
             nonlocal pending
-            messages = request["messages"]
-            last = messages[-1]
+            last = request["messages"][-1]
             if "before" in transitions:
                 transitions["after"] = request
-                return tool_reply("finish", "finish-carried-page", summary="The approved checks carried into this cycle.")
-            if any(row["role"] == "user" and (row.get("content") or "").startswith(
-                    "[Older context is outside this page.") for row in messages):
+                return tool_reply("finish", "finish-carried-summary", summary="The approved checks carried into this cycle.")
+            if work_summary(request):
                 transitions["before"] = request
-                return tool_reply("continue_cycle", "carry-page", summary="Carry these checks into the next cycle.")
+                return tool_reply("continue_cycle", "carry-summary", summary="Carry these checks into the next cycle.")
             if pending is None:
                 if last.get("tool_call_id") != "list-recorded-checks":
                     return tool_reply("list_files", "list-recorded-checks", path="recorded-checks")
                 pending = iter(entry["path"] for entry in json.loads(last["content"]) if not entry["directory"])
             paths = [path for path in (next(pending, None), next(pending, None)) if path is not None]
             if not paths:
-                return tool_reply("finish", "finish-without-page", summary="No page boundary was reached.")
+                return tool_reply("finish", "finish-without-compaction", summary="History did not compact.")
             return tool_group(*[("read_file", Path(path).stem, {"path": path}) for path in paths])
 
         with self.peer.guard:
-            self.peer.responders["ticket_coder"] = (continue_after_paging, False)
+            self.peer.responders["ticket_coder"] = (continue_after_compaction, False)
+        self.queue("compact", reply(summary))
         ticket = self.request("POST", "/api/tickets", {"project_id": project["id"],
-            "goal": "Check the recorded input validations for this vector operator and carry the usable notes forward.",
+            "goal": goal,
             "options": {"budget_grant": {"max_cycles": 2, "max_evals": 2}}})
         final = self.settled_ticket(f"/api/tickets/{ticket['id']}")
-        self.assertIn("after", transitions, "Coder did not resume after reaching an actual page boundary")
+        source, resumed = self.single_compaction("ticket_coder")
+        self.assertIn("after", transitions, "Coder did not resume its next cycle with a compacted history")
         self.assertEqual(final["consumed"]["cycles"], 2)
+        self.assertEqual(final["consumed"]["model_calls"], len(self.peer.captures["ticket_coder"]) + 1)
         self.assertEqual(final["cycles"][0]["progress"]["outcome"], "continue")
         self.assertEqual(self.peer.captures["ticket_planner"], [])
         before, after = transitions["before"], transitions["after"]
+        self.assertEqual(before, resumed)
         stats = self.append_only(before, after)
+        self.assertEqual(work_summary(after), SUMMARY_PREFIX + summary)
+        self.assertIn(goal, [row["content"] for row in after["messages"] if row["role"] == "user"])
+        compacted_ids = {row["tool_call_id"] for row in source if row["role"] == "tool"}
+        self.assertTrue(compacted_ids)
+        self.assertFalse(any(row.get("tool_call_id") in compacted_ids for row in after["messages"]))
         self.assertEqual(after["messages"][-1]["role"], "user")
         orientation, new_facts = after["messages"][-1]["content"].split("\n", 1)
         self.assertEqual(orientation, "Recorded inputs for this cycle:")
         self.assertEqual(json.loads(new_facts)["attempt_no"], 2)
-        continue_call, carried, facts = after["messages"][-3:]
-        self.assertEqual(continue_call["tool_calls"][0]["id"], "carry-page")
-        self.assertEqual(carried["tool_call_id"], "carry-page")
-        old_conversation = [row for row in before["messages"] if row["role"] != "system"]
-        self.assertLess(len(encoded([*old_conversation, continue_call, carried, facts])), hot_cap)
-        record("coder_paged_prefix_across_cycles", stats)
+        continue_call, carried = after["messages"][-3:-1]
+        self.assertEqual(continue_call["tool_calls"][0]["id"], "carry-summary")
+        self.assertEqual(carried["tool_call_id"], "carry-summary")
+        record("coder_compacted_prefix_across_cycles", stats)
 
-    def test_published_stage_survives_paging_and_a_scheduler_boundary(self):
+    def test_published_stage_survives_compaction_and_a_scheduler_boundary(self):
         project = self.reduction_project()
         for i in range(20):
             (self.project_dir / f"notes-{i}.txt").write_text(
-                f"Reference {i}. " + "Saved per-input totals. " * 80, encoding="utf-8")
-        self.runtime.providers.save({**self.profile, "hot_cap": 16000})
+                f"Reference {i}. " + "Saved per-input totals. " * 160, encoding="utf-8")
+        self.runtime.providers.save({**self.profile, "context_window": 56000})
         self.queue("ticket_coder", tool_group(
             ("write_file", "block", {"path": "plan.json", "content": '{"block": 4}'}),
             ("run_eval", "verify", {})))
         self.queue("ticket_coder", tool_reply("deliver", "save", summary="两块归约的核验版已留存。"))
-        paged = []
+        inspected = []
+
+        def summarize(request):
+            delivery = next(row for row in compact_source(request) if row.get("tool_call_id") == "save")
+            receipt = json.loads(delivery["content"])
+            return reply(f"Published stage {receipt['delivery_id']} references verified run {receipt['run_id']}.")
+
+        self.queue("compact", summarize)
 
         def inspect(request):
-            messages = request["messages"]
-            notice = next((row["content"] for row in messages if row["role"] == "user"
-                           and row["content"].startswith("[Older context is outside this page.")), None)
-            if paged:
+            if inspected:
                 return tool_reply("finish", "end", summary="核对已交付的版本后，等待新的数据。")
-            if notice and not any(row.get("tool_call_id") == "save" for row in messages):
-                paged.append(notice)
-                return tool_reply("read_file", "after-page", path="plan.json")
+            if work_summary(request):
+                inspected.append(request)
+                return tool_reply("read_file", "after-compaction", path="plan.json")
             index = len(self.peer.captures["ticket_coder"]) - 3
+            if index >= 20:
+                return tool_reply("finish", "end-without-compaction", summary="History did not compact.")
             return tool_reply("read_file", f"check-{index}", path=f"notes-{index}.txt")
 
         self.peer.responders["ticket_coder"] = (inspect, False)
@@ -597,19 +688,33 @@ class PrefixJourneys(WorkspaceCase):
             "goal": "请持续缩减归约中间结果。保留通过核验的版本，然后和各批输入记录核对。",
             "options": {"continue_research": True, "budget_grant": {"max_model_calls_per_cycle": 1,
                         "max_cycles": 20, "max_evals": 5}}})
-        final = self.wait_until(lambda: self.request("GET", f"/api/tickets/{task['id']}"),
-                                lambda row: row["wait_reason"] or row["status"] not in {"queued", "running"})
+        route = f"/api/tickets/{task['id']}"
+        final = self.wait_until(lambda: self.request("GET", route),
+                                lambda row: row["wait_reason"] or row["status"] not in {"queued", "running"}, timeout=25)
         self.assertEqual(final["wait_reason"], "no_new_evidence", final["summary"])
         stage, = final["deliveries"]
         self.assertEqual(stage["run_id"], final["champion_run_id"])
         self.assertEqual(final["consumed"]["evals"], 2)
-        notice, = paged
-        self.assertIn(stage["id"], notice)
-        self.assertIn(stage["run_id"], notice)
-        self.assertNotIn("两块归约的核验版", notice)
-        before, after = self.peer.captures["ticket_coder"][-2:]
-        self.assertEqual(after["messages"][-1]["tool_call_id"], "after-page")
-        record("published_stage_after_paging", self.append_only(before, after))
+        source, resumed = self.single_compaction("ticket_coder")
+        self.assertEqual(inspected, [resumed])
+        self.assertTrue(any(row.get("tool_call_id") == "save" for row in source))
+        summary = work_summary(resumed)
+        self.assertIn(stage["id"], summary)
+        self.assertIn(stage["run_id"], summary)
+        self.assertNotIn("两块归约的核验版", summary)
+        self.assertFalse(any(row.get("tool_call_id") == "save" for row in resumed["messages"]))
+        coder = self.peer.captures["ticket_coder"]
+        self.assertEqual(final["consumed"]["model_calls"], len(coder) + 1)
+        self.assertTrue(all(row["progress"]["model_calls"] <= 1 for row in final["cycles"]))
+        before, after = coder[-2:]
+        self.assertEqual(before, resumed)
+        self.assertEqual(after["messages"][-1]["tool_call_id"], "after-compaction")
+        self.assertEqual(json.loads(after["messages"][-1]["content"])["content"].strip(), '{"block": 4}')
+        raw = self.request("GET", f"{route}/deliveries/{stage['id']}", raw=True)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), stage["digest"])
+        with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
+            self.assertEqual(json.loads(bundle.read("source/plan.json")), {"block": 4})
+        record("published_stage_after_compaction", self.append_only(before, after))
 
     def test_an_invalid_batch_on_the_last_call_of_a_slice_can_be_corrected_on_the_next(self):
         project = self.vector_project()
@@ -896,7 +1001,7 @@ class PrefixJourneys(WorkspaceCase):
         card = self.request("POST", "/api/memory", {"topic": "Temporary office rule", "body": marker, "pinned": True})
         before = self.chat("Read the temporary preference.", tool_reply("read_memory", "old-pin", card_id=card["id"]))[-1]
         seen = [message for message in before["messages"] if marker.encode() in encoded(message)]
-        self.assertEqual({message["role"] for message in seen}, {"system", "tool"})
+        self.assertEqual({message["role"] for message in seen}, {"user", "tool"})
         self.request("PUT", "/api/memory/" + card["id"], {"enabled": False, "expected_version": card["version"]})
         after, = self.chat("Use the latest authorized preference.")
         stats = observation(before, after)

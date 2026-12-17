@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from math import isfinite
 
 
-PER_CYCLE = {"max_model_calls_per_cycle": 40, "max_repairs_per_cycle": 1}
+PER_CYCLE = {"max_model_calls_per_cycle", "max_repairs_per_cycle"}
 ORDINARY_LIMITS = {"max_cycles": None, "max_evals": None}
 TOTALS = {"max_cycles", "max_evals", "max_physical_runs", "max_model_calls", "max_seconds"}
 DEFAULT_PAIRS = 3
@@ -15,6 +15,12 @@ def physical_limit(evals, pairs):
     return 1 + (evals - 1) * max(1, 2 * pairs) if evals else 0
 
 
+def pair_capacity(configured, criteria):
+    """A relative objective can require the evaluator's default baseline comparison."""
+    return configured or (DEFAULT_PAIRS if any(term.get("op") == "improve_percent"
+                                               for term in criteria.values()) else 0)
+
+
 def timed(limits):
     return "max_seconds" in limits or "deadline_at" in limits
 
@@ -22,11 +28,10 @@ def timed(limits):
 def execution_budget(request, *, pairs=0, defaults=None, continuous=False):
     if not isinstance(request, dict):
         raise ValueError("A ticket budget must be an object")
-    unknown = request.keys() - TOTALS - PER_CYCLE.keys() - {"deadline_at"}
+    unknown = request.keys() - TOTALS - PER_CYCLE - {"deadline_at"}
     if unknown:
         raise ValueError("Unsupported ticket budget fields: " + ", ".join(sorted(unknown)))
-    # Per-cycle slices keep the draft alive. Totals exist only when configured.
-    limits = dict(PER_CYCLE)
+    limits = {}
     ordinary = not continuous and not timed(request)
     for key, value in (defaults or {}).items():
         if value is not None and (key in PER_CYCLE or ordinary and key in ORDINARY_LIMITS):
@@ -51,11 +56,9 @@ def execution_budget(request, *, pairs=0, defaults=None, continuous=False):
 
 def fits(requested, cap, *, extended=False):
     """A quantity limit can narrow an open allowance, never remove an explicit bound."""
-    if not requested:
+    if (cap.keys() & (TOTALS | PER_CYCLE | {"deadline_at"})) - requested.keys():
         return False
-    if (cap.keys() & (TOTALS | {"deadline_at"})) - requested.keys():
-        return False
-    optional = TOTALS | {"deadline_at"} if extended else TOTALS - {"max_seconds"}
+    optional = PER_CYCLE | (TOTALS | {"deadline_at"} if extended else TOTALS - {"max_seconds"})
     return all(v <= cap[k] if k in cap else k in optional for k, v in requested.items())
 
 
@@ -70,11 +73,15 @@ def allowance(defaults, policy, request):
 
 def budget_ceiling(contract, policy, *, pairs=0):
     """Keep every explicit limit when workspace and project scopes overlap."""
-    keys = (contract.keys() | policy.keys()) & (TOTALS | PER_CYCLE.keys() | {"deadline_at"})
+    keys = (contract.keys() | policy.keys()) & (TOTALS | PER_CYCLE | {"deadline_at"})
     limits = {key: min(source[key] for source in (contract, policy) if key in source) for key in keys}
     if "max_evals" in limits:
         limits.setdefault("max_physical_runs", physical_limit(limits["max_evals"], pairs))
     return limits
+
+
+def limit_reached(limits, key, used):
+    return key in limits and used >= limits[key]
 
 
 def evaluation_shortfall(budget, evaluations, runs, planned_runs):

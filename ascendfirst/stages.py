@@ -2,8 +2,36 @@
 
 import ast
 import json
+import math
 
 from .feedback import ToolProblem
+
+
+PROTOCOL_FIELDS = ("input_set", "input_set_digest", "measurement_protocol", "repeat_spec", "environment_bindings",
+                   "trusted_execution", "trusted_execution_paths", "budget")
+_INLINE_FIELDS = {"name", "root", "writable", "stages", "python_check", "metrics", "target", "acceptance",
+                  *PROTOCOL_FIELDS}
+_ACCEPTANCE_FIELDS = {"require_verify", "require_comparison_context", "primary_metric", "max_metric",
+                      "max_regression_percent", "min_improvement_percent", "comparison_anchor", "paired_pairs"}
+
+
+def validate_inline_fields(data):
+    """Diagnose the supplied envelope before interpreting stage code or reserving an action."""
+    unknown = sorted(data.keys() - _INLINE_FIELDS)
+    issues = [{"kind": "unknown", "field": "arguments.contract." + field} for field in unknown]
+    messages = ["Unused contract fields: " + ", ".join(unknown)] if unknown else []
+    rules = data.get("acceptance", {})
+    if not isinstance(rules, dict):
+        issues.insert(0, {"kind": "type", "field": "arguments.contract.acceptance", "expected_types": ["object"]})
+        messages.insert(0, "contract.acceptance must be an object of comparison rules, not a description.")
+    elif extra := sorted(rules.keys() - _ACCEPTANCE_FIELDS):
+        issues.extend({"kind": "unknown", "field": "arguments.contract.acceptance." + key} for key in extra)
+        messages.append("Unknown acceptance rules: " + ", ".join(extra))
+    if issues:
+        raise ToolProblem("unknown_contract_fields" if unknown else "invalid_acceptance", " ".join(messages),
+                          "Omit unused fields. Keep the check and metrics. Omit acceptance or use a rules object. "
+                          "User instructions are already retained. Extra goals belong in options.criteria.",
+                          argument_issues=issues, acceptance_fields=sorted(_ACCEPTANCE_FIELDS), execution_state="not_run")
 
 
 def resolve_scripts(contract, read_copy):
@@ -26,12 +54,7 @@ def resolve_scripts(contract, read_copy):
 
 
 def validate_inline_checks(data, contract):
-    """An inline check needs an explicit way to return a verdict to its caller."""
-    unknown = data.keys() - contract.as_dict().keys() - {"python_check"}
-    if unknown:
-        raise ToolProblem("unknown_contract_fields", "Unused contract fields: " + ", ".join(sorted(unknown)),
-                          "Use writable, python_check or stages for the execution contract. "
-                          "The user goal travels separately. Goals are assessed using options.criteria.")
+    """Check explicit report channels before binding an inline contract."""
     checks = 0
     for name, stage in contract.stages.items():
         step = stage if isinstance(stage, dict) else {"command": stage}
@@ -51,6 +74,21 @@ def validate_inline_checks(data, contract):
         raise ToolProblem("missing_verification", "No verification stage in the inline contract.",
                           "Supply python_check defining check(source_dir, work_dir) returning bool or a report, "
                           "or a verify=true stage with a verified boolean in {result_path} or stdout_json.")
+
+    # Any stage using a result file can report metrics at runtime. With only
+    # stdout adapters, metrics can reach the evaluator only through their mappings.
+    if contract.metrics and all(isinstance(stage, dict) and "stdout_json" in stage
+                                for stage in contract.stages.values()):
+        mapped = {metric for stage in contract.stages.values() for metric in stage["stdout_json"].get("metrics", {})}
+        missing = [(index, metric["name"]) for index, metric in enumerate(contract.metrics)
+                   if metric["name"] not in mapped]
+        if missing:
+            raise ToolProblem("unmapped_metrics", "The stdout adapters omit declared metrics.",
+                              "Map each missing name in a stage's stdout_json.metrics to the emitted field, or add "
+                              "a stage that writes finite numbers in the metrics object to {result_path}.",
+                              missing_metrics=[name for _, name in missing], execution_state="not_run",
+                              argument_issues=[{"kind": "unmapped_metric", "field": f"arguments.contract.metrics[{index}].name"}
+                                               for index, _ in missing])
 
 
 def _constant_true_check(script):
@@ -101,7 +139,7 @@ def contract_stages(data):
     if "python_check" not in data:
         return ordered_stages(data.get("stages"))
     hint = ("Supply Python source defining check(source_dir, work_dir). Both are pathlib.Path objects. "
-            "Return a boolean or a JSON object with a boolean verified field. Do not invoke check yourself.")
+            "Return bool for correctness or {verified: bool, metrics: {declared_name: finite_number}}.")
     code = data["python_check"]
     if not isinstance(code, str):
         raise ToolProblem("invalid_check", "python_check must be source text.", hint)
@@ -137,18 +175,42 @@ result.write_text(json.dumps(report, allow_nan=False), encoding="utf-8")
     return stages
 
 
-def validate_stdout_fields(stage, metrics, verify):
+def validate_stdout_fields(stage, metrics, verify, *, field="arguments.contract.stages.stdout_json"):
+    def reject(suffix, kind, message, step, **details):
+        raise ToolProblem("invalid_stdout_mapping", message, step, execution_state="not_run",
+                          argument_issues=[{"kind": kind, "field": field + suffix, **details}])
+
     mapping = stage["stdout_json"]
-    if not isinstance(mapping, dict) or not mapping or set(mapping) - {"verified", "metrics"}:
-        raise ValueError("stdout_json maps verified to a boolean field and metrics to {metric: numeric_field}")
+    if not isinstance(mapping, dict):
+        reject("", "type", "stdout_json must be an object.",
+               "Map verified to a boolean field and metrics to an object of metric names and output fields.",
+               expected_types=["object"])
+    if mapping.keys() - {"verified", "metrics"}:
+        reject("", "unknown", "stdout_json contains unsupported keys.",
+               "Keep only verified and metrics in stdout_json. Put individual metric mappings under metrics.")
     columns = mapping.get("metrics", {})
-    if not isinstance(columns, dict) or set(columns) - metrics:
-        raise ValueError("stdout_json.metrics must map declared metric names to JSON field names")
-    if verify != ("verified" in mapping):
-        raise ValueError("Set verify=true and map stdout_json.verified on each verification stage")
-    keys = [*columns.values(), *([mapping["verified"]] if verify else [])]
-    if not keys or any(not isinstance(name, str) or not name.strip() for name in keys):
-        raise ValueError("stdout_json requires non-empty field names")
+    if not isinstance(columns, dict):
+        reject(".metrics", "type", "stdout_json.metrics must be an object.",
+               "Use declared metric names as keys and the script's output fields as values.", expected_types=["object"])
+    if unknown := columns.keys() - metrics:
+        reject(".metrics", "unknown_metric", "stdout_json.metrics names undeclared metrics.",
+               "Use names from contract.metrics or declare the intended metrics there.",
+               unknown_metrics=sorted(map(str, unknown)), available_metrics=sorted(metrics))
+    if verify and "verified" not in mapping:
+        reject(".verified", "required", "A verification stage needs stdout_json.verified.",
+               "Supply the top-level JSON field emitted as a boolean verdict by this stage.")
+    if not verify and "verified" in mapping:
+        reject(".verified", "unexpected", "stdout_json.verified is set on a non-verification stage.",
+               "Remove this mapping or set verify=true if this stage independently verifies correctness.")
+    if verify and (not isinstance(mapping["verified"], str) or not mapping["verified"].strip()):
+        reject(".verified", "type", "stdout_json.verified requires a non-empty field name.",
+               "Use the exact name of the top-level JSON boolean field.", expected_types=["string"])
+    if any(not isinstance(name, str) or not name.strip() for name in columns.values()):
+        reject(".metrics", "type", "stdout_json.metrics requires non-empty field names.",
+               "Map each metric to a JSON field name or a dotted path to a nested field.", expected_types=["string"])
+    if not verify and not columns:
+        reject(".metrics", "required", "The stdout adapter has no fields to read.",
+               "Map a declared metric or remove stdout_json from this stage.")
 
 
 def read_stdout(stage, text):
@@ -167,8 +229,38 @@ def read_stdout(stage, text):
             issue = "missing" if field not in data else f"of type {type(value).__name__}"
             raise ValueError(f"stdout_json.verified expects a JSON boolean at top-level field {field!r}, which is {issue}")
         report["verified"] = value
-    report["metrics"] = {metric: data.get(field) for metric, field in mapping.get("metrics", {}).items()}
+    fields = mapping.get("metrics", {})
+    report["metrics"] = {}
+    for metric, field in fields.items():
+        try:
+            report["metrics"][metric] = _stdout_metric(data, field, metric)
+        except ValueError:
+            # Failed correctness checks can legitimately stop before timing.
+            if report.get("verified") is not False:
+                raise
+    if isinstance(units := data.get("metric_units"), dict):
+        report["metric_units"] = {key: units.get(key, units.get(field)) for key, field in fields.items()
+                                  if key in units or field in units}
     return report
+
+
+def _stdout_metric(data, field, metric):
+    # A literal top-level key keeps its meaning even when it contains dots.
+    missing = object()
+    value = data.get(field, missing)
+    if value is missing and "." in field:
+        value = data
+        for key in field.split("."):
+            value = value.get(key, missing) if isinstance(value, dict) else missing
+            if value is missing:
+                break
+    try:
+        if type(value) in (int, float) and math.isfinite(value):
+            return value
+    except OverflowError:
+        pass
+    issue = "missing" if value is missing else "not a finite JSON number"
+    raise ValueError(f"stdout_json.metrics maps {metric!r} to JSON field {field!r}, which is {issue}.")
 
 
 def read_report(text):

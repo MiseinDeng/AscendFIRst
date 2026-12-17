@@ -8,7 +8,7 @@ const frontend = fileURLToPath(new URL('../', import.meta.url));
 const web = join(frontend, '..', 'web');
 const assets = ['app.js', 'style.css', 'index.html'];
 const eveAssets = [...assets, 'project-intake.js'];
-const retiredNames = new RegExp(['cann' + 'bot', 'auto' + 'research', 'jiu' + 'wen', 'co' + 'dex', 'lu' + 'na'].join('|'), 'i');
+const retiredNames = new RegExp(['cann' + 'bot', 'auto' + 'research', 'jiu' + 'wen', 'lu' + 'na'].join('|'), 'i');
 const lockPath = join(frontend, '.publish.lock');
 const read = (directory, files) => Promise.all(files.map(name => readFile(join(directory, name))));
 

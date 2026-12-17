@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from 'vue';
+import { workActivityFeed, workUpdates } from '../features/evidence/workActivity';
 import { isWorkspaceId } from '../api/ids';
 import { connect, messageFor, readEventStream, request, type Bootstrap, type Connection,
   type DesktopDiagnostics, type WorkspaceEvent } from '../api/workspace';
@@ -9,9 +10,13 @@ import { DesktopNotifications } from '../platform/desktop-notifications';
 import { activeTasks, emptyActivity, getActivity, taskLink, taskSubtitle, taskTarget,
   type Task, type TaskTarget } from '../features/chat/activity';
 import { useChat } from '../features/chat/chat';
+import { useMainTurn } from '../features/chat/useMainTurn';
+import { webFeed } from '../features/chat/webFeed';
+import TurnProcess from '../features/chat/TurnProcess.vue';
+import ReplyText from '../features/chat/ReplyText.vue';
 import ProposalCard from '../features/chat/ProposalCard.vue';
 import TicketHandoff from '../features/chat/TicketHandoff.vue';
-import type { Approval } from '../features/chat/approval';
+import { isWorkApproval, type Approval } from '../features/chat/approval';
 import { useSideChats } from '../features/chat/side-chat';
 import IntakeControl from '../features/intake/IntakeControl.vue';
 import { listProjects, type IntakeTarget } from '../features/intake/intake';
@@ -27,8 +32,8 @@ import WebWorkbench from './WebWorkbench.vue';
 
 const web = ref<InstanceType<typeof WebWorkbench>>();
 
-const chat = useChat(!desktop.available);
-const { ordered, handoffsByMessage, history, inFlight, latest } = chat;
+const chat = useChat(true, !desktop.available, !desktop.available, !desktop.available);
+const { handoffsByMessage, history, inFlight, activeTurn } = chat;
 const connection = shallowRef<Connection>();
 const sides = useSideChats(connection);
 const { active: side, tabs: sideTabs, activeId: sideId, creating: sideCreating, error: sideError } = sides;
@@ -41,9 +46,9 @@ const knownApprovals = computed(() => Object.values(approvals.value));
 const workspaceRevision = ref(0);
 watch(chat.epoch, () => {
   if (desktop.available) return;
-  // Pending decisions belong to the workspace. Old receipts belong to the old chat.
+  // A new chat does not change the work approvals owned by a ticket.
   approvals.value = Object.fromEntries(knownApprovals.value
-    .filter(item => ['pending', 'running'].includes(item.status)).map(item => [item.id, item]));
+    .filter(item => isWorkApproval(item) || ['pending', 'running'].includes(item.status)).map(item => [item.id, item]));
 }, { flush: 'sync' });
 const pending = computed(() => knownApprovals.value.filter(item => item.status === 'pending'));
 const liveTasks = computed(() => activeTasks(activity.value.tasks));
@@ -55,11 +60,25 @@ const capsule = computed(() => [liveTasks.value.length ? `${liveTasks.value.leng
 const connecting = ref(true);
 const connectionError = ref('');
 const chatError = ref('');
+const mainTurn = useMainTurn(chat, connection, connecting, queueChat, message => { chatError.value = message; });
+const { preview, previewTurn, processes, finalizing, status: turnStatus, stoppingTurn, stopTurn } = mainTurn;
+// The native shell owns its approval cards and keeps handoffs attached to the
+// question. It shares the ordered process and stream with the Web workbench.
+const ordered = computed(() => webFeed(chat.rows.value.filter(row => row.role !== 'approval'),
+  [], new Map(), turnId => processes.value.has(turnId), previewTurn.value));
+const chatSyncError = ref('');
+const activityError = ref('');
+const streamError = ref('');
+const updateError = computed(() => chatError.value || chatSyncError.value || activityError.value || streamError.value);
 const chatNotice = ref('');
 const activityRead = ref(false);
+const activityAt = ref<number>();
 const taskRevision = ref(0);
+const assignmentFeed = workActivityFeed();
+if (!desktop.available) provide(workUpdates, assignmentFeed.subscribe);
 const materialRevision = ref(0);
 const settingsRevision = ref(0);
+const decisionsRevision = ref(0);
 const submitting = ref(false);
 const readingOlder = ref(false);
 const drawerOpen = ref(false);
@@ -160,8 +179,11 @@ function applyApproval(item: Approval) {
   if (old && old.digest === item.digest && old.status !== 'pending' &&
     (item.status === 'pending' || (item.status === 'running' && old.status !== 'running'))) return;
   approvals.value[item.id] = item;
-  if (!desktop.available && item.status === 'succeeded' && old?.status !== 'succeeded' &&
-      ['workspace', 'save_contract', 'create_ticket'].includes(item.kind)) workspaceRevision.value++;
+  if (item.status === 'succeeded' && old?.status !== 'succeeded' &&
+      ['workspace', 'save_contract', 'create_ticket'].includes(item.kind)) {
+    workspaceRevision.value++;
+    decisionsRevision.value++;
+  }
 }
 
 function locateApproval(id: string) {
@@ -172,14 +194,15 @@ function locateApproval(id: string) {
 async function refreshApproval(current: Connection, id: string) {
   try {
     const approval = await request<Approval>(`/approvals/${id}`, current);
-    if (connection.value === current && approval.id === id) applyApproval(approval);
+    if (connection.value === current && !hidden && approval.id === id) applyApproval(approval);
   } catch { /* The next activity snapshot or approval event will reconcile the card. */ }
 }
 
 async function refreshActivity(current: Connection) {
   const snapshot = await getActivity(current);
-  if (current !== connection.value) return;
+  if (current !== connection.value || hidden) return;
   activity.value = snapshot;
+  activityAt.value = Date.now();
   notificationObserver.observe(current.id, snapshot);
   activityRead.value = true;
   const ids = new Set(snapshot.approvals.map(item => item.id));
@@ -192,18 +215,26 @@ async function refreshActivity(current: Connection) {
 }
 
 async function queueChat(current: Connection) {
+  if (current !== connection.value || hidden) return;
   chatPending = true;
-  if (readingChat) return;
+  if (readingChat || connecting.value) return;
   readingChat = true;
   try {
     while (chatPending && current === connection.value && !hidden) {
       chatPending = false;
       const follow = !web.value && !side.value && nearBottom();
+      const wasStopping = chat.activeTurn.value?.stopping;
       await chat.changes(current);
+      if (current !== connection.value || hidden) return;
+      chatSyncError.value = '';
+      if (!wasStopping && chat.activeTurn.value?.stopping) decisionsRevision.value++;
       if (follow) scrollBottom();
     }
   } catch (error) {
-    if (current === connection.value) chatError.value = messageFor(error);
+    if (current === connection.value && !hidden) {
+      chatSyncError.value = messageFor(error);
+      retryConnection();
+    }
   } finally {
     readingChat = false;
     if (chatPending && connection.value && connection.value !== current && !hidden) void queueChat(connection.value);
@@ -211,16 +242,21 @@ async function queueChat(current: Connection) {
 }
 
 async function queueActivity(current: Connection) {
+  if (current !== connection.value || hidden) return;
   activityPending = true;
-  if (readingActivity) return;
+  if (readingActivity || connecting.value) return;
   readingActivity = true;
   try {
     while (activityPending && current === connection.value && !hidden) {
       activityPending = false;
       await refreshActivity(current);
+      if (current === connection.value && !hidden) activityError.value = '';
     }
   } catch (error) {
-    if (current === connection.value) chatError.value = messageFor(error);
+    if (current === connection.value && !hidden) {
+      activityError.value = messageFor(error);
+      retryConnection();
+    }
   } finally {
     readingActivity = false;
     if (activityPending && connection.value && connection.value !== current && !hidden) void queueActivity(connection.value);
@@ -253,7 +289,11 @@ function startUpdates(current: Connection) {
     if (event.type === 'resync.required') { void connectWorkspace(); return; }
     if (event.id <= cursor) return;
     cursor = event.id;
+    if (event.type === 'work.activity' && !desktop.available) assignmentFeed.accept(event);
     if (event.type === 'chat.updated') void queueChat(current);
+    if (event.type === 'chat.updated' && (event.payload.reason === 'question' || event.payload.status === 'interrupted')) {
+      decisionsRevision.value++;
+    }
     if (event.type.startsWith('approval.')) {
       const id = event.payload.id ?? event.payload.approval_id;
       if (isWorkspaceId(id)) {
@@ -268,7 +308,10 @@ function startUpdates(current: Connection) {
           // automatic actions' arguments or guessing which turn they belong to.
           autoRefresh = window.setTimeout(() => {
             autoRefresh = undefined;
-            if (connection.value === current) workspaceRevision.value++;
+            if (connection.value === current) {
+              workspaceRevision.value++;
+              decisionsRevision.value++;
+            }
           }, 800);
         }
       }
@@ -281,8 +324,15 @@ function startUpdates(current: Connection) {
     if (event.type === 'memory.updated') materialRevision.value += 1;
     if (event.type === 'settings.updated') settingsRevision.value += 1;
   };
-  void readEventStream(current, cursor, epoch, control.signal, accept).catch(() => {}).finally(() => {
-    if (!control.signal.aborted && current === connection.value) retryConnection();
+  void readEventStream(current, cursor, epoch, control.signal, accept, () => {
+    if (control.signal.aborted || current !== connection.value) return;
+    streamError.value = '';
+    reconnectDelay = 750;
+  }).catch(() => {}).finally(() => {
+    if (!control.signal.aborted && current === connection.value) {
+      streamError.value = '实时更新已断开，正在重连。';
+      retryConnection();
+    }
   });
 }
 
@@ -298,29 +348,39 @@ async function connectWorkspace(boot?: Bootstrap) {
     const current = await connect(boot);
     if (hidden || revision !== generation) return;
     const previous = connection.value;
-    if (previous && (current.id !== previous.id || current.eventEpoch !== previous.eventEpoch)) {
-      sides.clear();
+    const sameWorkspace = previous?.id === current.id;
+    if (previous && (!sameWorkspace || current.eventEpoch !== previous.eventEpoch)) sides.clear();
+    if (previous && !sameWorkspace) {
       approvals.value = {};
       announcedApprovals.clear();
       chat.clear();
-      if (current.id !== previous.id) {
-        binding.value = undefined;
-        focusTarget.value = undefined;
-        activity.value = emptyActivity();
-      }
+      binding.value = undefined;
+      focusTarget.value = undefined;
+      activity.value = emptyActivity();
+      activityAt.value = undefined;
+      activityRead.value = false;
+      chatError.value = '';
     }
     connection.value = current;
     try { sidebarPreference.value = localStorage.getItem(sidebarKey(current.id)) !== 'closed'; }
     catch { /* Local layout storage is optional. */ }
-    const [, , registered] = await Promise.all([chat.load(current),
-      desktop.available ? refreshActivity(current) : queueActivity(current),
+    const [, , registered] = await Promise.all([sameWorkspace ? chat.resume(current) : chat.load(current),
+      refreshActivity(current),
       desktop.available ? listProjects(current) : undefined]);
     if (revision !== generation || hidden) return;
     if (registered && binding.value && !registered.projects.some(project => project.id === binding.value?.id && !project.archived)) {
       binding.value = undefined;
     }
     connectionError.value = '';
-    reconnectDelay = 750;
+    chatSyncError.value = '';
+    activityError.value = '';
+    if (previous) {
+      // Snapshot consumers must re-read when resuming past missed invalidations.
+      taskRevision.value++;
+      materialRevision.value++;
+      settingsRevision.value++;
+      decisionsRevision.value++;
+    }
     startUpdates(current);
     if (initial && desktop.available) {
       const target = taskTarget(location.hash);
@@ -333,7 +393,14 @@ async function connectWorkspace(boot?: Bootstrap) {
     connectionError.value = messageFor(error);
     retryConnection();
   } finally {
-    if (revision === generation) connecting.value = false;
+    if (revision === generation) {
+      connecting.value = false;
+      const current = connection.value;
+      if (current && !connectionError.value && !hidden) {
+        if (chatPending) void queueChat(current);
+        if (activityPending) void queueActivity(current);
+      }
+    }
   }
 }
 
@@ -391,7 +458,7 @@ async function forward() {
     await sides.forward(forwardSource.value, forwardDraft.value);
     forwardPanel.value?.close();
     chooseTab('');
-    chatNotice.value = '转交已排队，将写入主聊原文。需要回复时，请在主聊发送消息。';
+    chatNotice.value = '转交已排队，将写入主对话原文。需要回复时，请在主对话发送消息。';
     if (connection.value) await queueChat(connection.value);
   } catch (error) { forwardError.value = messageFor(error); }
   finally { forwarding.value = false; }
@@ -404,7 +471,7 @@ async function resetChat() {
     await request('/chat/reset', connection.value, {});
     await chat.load(connection.value);
     chooseTab('');
-    chatNotice.value = '已开始新的主聊上下文，原始历史仍然保留。';
+    chatNotice.value = '已开始新的主对话上下文，原始历史仍然保留。';
   } catch (error) { chatError.value = messageFor(error); }
 }
 
@@ -655,6 +722,9 @@ function onPageShow(event: PageTransitionEvent) {
 
 watch([preferences, dark], () => void syncAppearance(), { immediate: true });
 watch(sidebarOverlay, () => { sidebarOverlayOpen.value = false; });
+watch(preview, () => {
+  if (desktop.available && !side.value && nearBottom()) scrollBottom();
+});
 watch(() => [side.value?.messages.length, side.value?.busy], () => { if (side.value) scrollBottom(); });
 
 onMounted(() => {
@@ -689,10 +759,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <WebWorkbench v-if="!desktop.available" ref="web" :key="connection?.id" :connection="connection"
-    :connecting="connecting" :connection-error="connectionError" :chat="chat" :chat-error="chatError"
+  <WebWorkbench v-if="!desktop.available" ref="web" :key="connection?.id" :connection="connection" :main-turn="mainTurn"
+    :connecting="connecting" :connection-error="connectionError" :chat="chat" :chat-error="updateError"
     :approvals="knownApprovals" :activity="activity" :activity-read="activityRead" :workspace-revision="workspaceRevision"
+    :activity-at="activityAt" :activity-error="activityError || streamError" @read-work="connection && queueActivity(connection)"
     :settings-revision="settingsRevision" :task-revision="taskRevision" :material-revision="materialRevision"
+    :decisions-revision="decisionsRevision"
     :preferences="preferences" :preference-error="preferenceError" @preference="changePreferences"
     @connect="connectWorkspace()" @approval="applyApproval" @refresh="() => {
       if (connection) { taskRevision++; void queueActivity(connection); }
@@ -729,14 +801,14 @@ onBeforeUnmount(() => {
       @dragover="browserDrag" @drop="browserDrop" @dragleave="dragging = false">
       <header class="chat-top">
         <nav class="chat-tabs" aria-label="对话页签">
-          <button class="text-button" type="button" :aria-pressed="!sideId" @click="chooseTab('')">主聊</button>
+          <button class="text-button" type="button" :aria-pressed="!sideId" @click="chooseTab('')">主对话</button>
           <div v-for="item in sideTabs" :key="item.id" class="side-tab">
             <button class="text-button" type="button" :aria-pressed="item.id === sideId" @click="chooseTab(item.id)">{{ item.title }}</button>
             <button class="text-button tab-close" type="button" :aria-label="`关闭${item.title}`" @click="sides.close(item.id)">×</button>
           </div>
-          <button class="text-button" type="button" :disabled="!connection || connecting || sideCreating" @click="newSide">新建侧聊</button>
+          <button class="text-button" type="button" :disabled="!connection || connecting || sideCreating" @click="newSide">新建临时对话</button>
         </nav>
-        <p v-if="side" class="side-notice">临时只读探索。关闭页签时清除对话。文件写入、工单操作和记忆管理可在主聊进行。</p>
+        <p v-if="side" class="side-notice">临时对话仅供只读探索，关闭页签后清除。文件写入、工单操作和记忆管理可在主对话进行。</p>
         <div v-if="connectionError" class="offline" role="status">
           <strong>工作台暂时无法连接</strong><span>{{ connectionError }}</span>
           <div class="panel-actions"><button class="secondary" :disabled="connecting" @click="connectWorkspace()">重试连接</button>
@@ -744,13 +816,13 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <section ref="stream" class="stream" :aria-label="side?.title ?? '主聊对话'">
+      <section ref="stream" class="stream" :aria-label="side?.title ?? '主对话'">
         <template v-if="side">
-          <div v-if="!side.messages.length" class="empty"><p>这段侧聊仅在当前页签中保留。</p></div>
+          <div v-if="!side.messages.length" class="empty"><p>这段临时对话仅在当前页签中保留。</p></div>
           <div v-else class="messages">
             <article v-for="(message, index) in side.messages" :key="index" class="message" :class="message.role" data-context-selection>
               <p>{{ message.content }}</p>
-              <button type="button" class="text-button" @click="editForward(message.content)">转交主聊</button>
+              <button type="button" class="text-button" @click="editForward(message.content)">转交主对话</button>
             </article>
             <p v-if="side.busy" class="stage" role="status"><span class="pulse" aria-hidden="true"></span> 正在生成答复</p>
             <p v-if="side.notice" role="status">{{ side.notice }}</p>
@@ -764,18 +836,24 @@ onBeforeUnmount(() => {
           <div v-if="ordered.length || knownApprovals.length || inFlight" class="messages">
             <button v-if="history" class="text-button history" :disabled="readingOlder" @click="loadOlder">更早的消息</button>
             <template v-for="message in ordered" :key="message.id">
-              <article v-if="!message.ticketId" class="message" :class="message.role" tabindex="-1"
-                data-context-selection :data-message-id="message.id">
-                <small v-if="message.forwarded">来自侧聊</small><p>{{ message.text }}</p>
+              <TurnProcess v-if="message.role === 'activity'" :activity="processes.get(message.turn_id)!"
+                :finalizing="finalizing === message.turn_id" />
+              <article v-else-if="message.role === 'preview'" class="message assistant web-streaming" aria-label="正在生成的回复" aria-busy="true">
+                <ReplyText :text="preview" streaming />
               </article>
-              <TicketHandoff v-for="handoff in handoffsByMessage.get(message.id)" :key="handoff.id"
-                :ticket-id="handoff.ticketId" :message-id="handoff.id" :turn-id="handoff.turn_id" :text="handoff.text"
-                :task="tasksById.get(handoff.ticketId)" :connection="connection" @open="followTask($event, handoff.ticketId)" />
+              <template v-else-if="message.role === 'assistant' || message.role === 'user'">
+                <article v-if="!message.ticket_id" class="message" :class="message.role" tabindex="-1"
+                  data-context-selection :data-message-id="message.id">
+                  <small v-if="message.meta?.origin === 'forwarded'">来自临时对话</small>
+                  <ReplyText v-if="message.role === 'assistant' && !message.meta?.kind && typeof message.content === 'string'"
+                    :text="message.content" hide-copy />
+                  <p v-else>{{ message.content }}</p>
+                </article>
+                <TicketHandoff v-for="handoff in handoffsByMessage.get(message.id)" :key="handoff.id"
+                  :ticket-id="handoff.ticketId" :message-id="handoff.id" :turn-id="handoff.turn_id" :text="handoff.text"
+                  :task="tasksById.get(handoff.ticketId)" :connection="connection" @open="followTask($event, handoff.ticketId)" />
+              </template>
             </template>
-            <p v-if="inFlight" class="stage" role="status"><span class="pulse" aria-hidden="true"></span>
-              {{ latest?.status === 'running' ? '正在生成答复' : '消息已排队' }}
-            </p>
-            <p v-else-if="['failed', 'interrupted'].includes(latest?.status ?? '')" class="error" role="status">本轮处理已中断。</p>
             <div v-for="approval in knownApprovals" :key="approval.id" :id="`approval-${approval.id}`">
               <ProposalCard :approval="approval" :connection="connection" :disabled="connecting || !!connectionError" @update="applyApproval" />
             </div>
@@ -784,6 +862,11 @@ onBeforeUnmount(() => {
       </section>
 
       <div class="dock">
+        <div v-if="!side && (activeTurn || turnStatus)" class="web-turn">
+          <p v-if="turnStatus" class="web-note" role="status"><span v-if="inFlight" class="pulse" aria-hidden="true"></span>{{ turnStatus }}</p>
+          <button v-if="activeTurn && !activeTurn.stopping" class="web-quiet web-stop" type="button"
+            title="停止当前回复，后台工单继续运行" :disabled="connecting || !!connectionError || stoppingTurn" @click="stopTurn">停止本轮</button>
+        </div>
         <aside v-if="drawerOpen && !side" id="activity-drawer" class="drawer" aria-labelledby="activity-title">
           <div class="panel-head"><h2 id="activity-title">任务与待审批事项</h2>
             <button class="icon-button" aria-label="关闭任务概览" @click="drawerOpen = false">×</button></div>
@@ -794,8 +877,8 @@ onBeforeUnmount(() => {
         </aside>
         <button v-if="capsule && !side" class="activity" :aria-expanded="drawerOpen" aria-controls="activity-drawer"
           @click="drawerOpen = !drawerOpen"><span class="pulse" aria-hidden="true"></span>{{ capsule }}</button>
-        <p v-if="(side ? side.error : chatError) || sideError" class="error composer-error" role="alert">
-          {{ (side ? side.error : chatError) || sideError }}</p>
+        <p v-if="(side ? side.error : updateError) || sideError" class="error composer-error" role="alert">
+          {{ (side ? side.error : updateError) || sideError }}</p>
         <p v-if="chatNotice && !side" class="side-notice" role="status">{{ chatNotice }}</p>
         <form class="composer" :data-dragging="dragging ? 'true' : undefined" @submit.prevent="send">
           <div v-if="binding && !side" class="target-chip"><span>工程 · {{ binding.title || binding.id }}</span>
@@ -813,7 +896,7 @@ onBeforeUnmount(() => {
     <section v-if="focusTarget" class="evidence-pane" aria-label="证据与交付视窗" :inert="sidebarCovering || undefined">
       <div class="evidence-toolbar">
         <button ref="evidenceBack" class="text-button" type="button" @click="closeTask">← 返回对话</button>
-        <button class="text-button" type="button" @click="referenceTask">引用到主聊</button>
+        <button class="text-button" type="button" @click="referenceTask">引用到主对话</button>
       </div>
       <EvidenceView v-if="connection" :connection="connection" :task-id="focusTarget.id" :tab="focusTarget.tab"
         :revision="taskRevision" :anchor="focusTarget.anchor" @navigate="openTask" @revise="reviseTask" @updated="() => {
@@ -830,8 +913,8 @@ onBeforeUnmount(() => {
       <button v-for="(label, key) in labels" :key="key" class="text-button" type="button" @click="showPanel(key)">{{ label }}</button>
       <button class="text-button" type="button" @click="workspaceMenu?.close(); show(settings)">工作区设置</button>
       <button v-if="desktop.available" class="text-button" type="button" @click="openDiagnostics">引擎诊断</button>
-      <button class="text-button" type="button" :disabled="!connection" title="开始新的主聊上下文，保留原始历史" @click="resetChat">开始新的主聊</button>
-      <button class="text-button" type="button" :disabled="!connection || inFlight" @click="workspaceMenu?.close(); deleteError = ''; show(deletePanel)">删除主聊历史</button>
+      <button class="text-button" type="button" :disabled="!connection" title="开始新的主对话上下文，保留原始历史" @click="resetChat">开始新的主对话</button>
+      <button class="text-button" type="button" :disabled="!connection || inFlight" @click="workspaceMenu?.close(); deleteError = ''; show(deletePanel)">删除主对话历史</button>
     </div>
   </dialog>
 
@@ -861,7 +944,7 @@ onBeforeUnmount(() => {
 
   <dialog ref="forwardPanel" aria-labelledby="forward-title">
     <form @submit.prevent="forward">
-      <div class="panel-head"><h2 id="forward-title">转交主聊</h2>
+      <div class="panel-head"><h2 id="forward-title">转交主对话</h2>
         <button type="button" class="icon-button" aria-label="取消转交" @click="forwardPanel?.close()">×</button></div>
       <textarea v-model="forwardDraft" class="forward-text" aria-label="转交内容" rows="8" :disabled="forwarding"></textarea>
       <p v-if="forwardError" class="error" role="alert">{{ forwardError }}</p>
@@ -870,9 +953,9 @@ onBeforeUnmount(() => {
   </dialog>
   <dialog ref="deletePanel" aria-labelledby="delete-title">
     <form @submit.prevent="deleteHistory">
-      <div class="panel-head"><h2 id="delete-title">删除主聊历史</h2>
+      <div class="panel-head"><h2 id="delete-title">删除主对话历史</h2>
         <button type="button" class="icon-button" aria-label="取消删除" @click="deletePanel?.close()">×</button></div>
-      <p>将永久删除主聊消息及其历史记录。该操作无法撤销。</p>
+      <p>将永久删除主对话消息及其历史记录。该操作无法撤销。</p>
       <p v-if="deleteError" class="error" role="alert">{{ deleteError }}</p>
       <div class="panel-actions"><button class="secondary" type="submit" :disabled="deleting">确认删除</button></div>
     </form>

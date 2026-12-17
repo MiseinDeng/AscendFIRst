@@ -216,7 +216,9 @@ class ActionTests(unittest.TestCase):
     def test_a10_wrong_parameter_shapes_never_reach_validator_or_handler(self):
         self.actions.register("run_command", lambda *_: self.fail("Invalid input reached validator"),
                               lambda *_: self.fail("Invalid input executed"))
-        for arguments in ([], {**self.command, "command": ["probe"]}, {**self.command, "timeout": True},
+        for arguments in ([], {**self.command, "command": []}, {**self.command, "command": [""]},
+                          {**self.command, "command": ["probe", 1]}, {**self.command, "command": ["probe", "\0"]},
+                          {**self.command, "timeout": True},
                           {**self.command, "timeout": float("inf")}, {**self.command, "runner_path": "custom.py"},
                           {**self.command, "role": "user"}):
             with self.subTest(arguments=arguments), self.assertRaises(ValueError):

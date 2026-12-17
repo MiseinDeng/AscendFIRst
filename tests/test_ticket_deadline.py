@@ -76,6 +76,8 @@ class SlowModel(BaseHTTPRequestHandler):
 
 
 class TicketDeadlineTests(WorkspaceCase):
+    work_protocol = 1  # Replay the original serial handoff protocol.
+
     def setUp(self):
         super().setUp()
         example = Path(__file__).resolve().parents[1] / "examples" / "vector_add"

@@ -13,6 +13,7 @@ from unittest.mock import patch
 from ascendfirst import delivery
 from ascendfirst.actions import ExecutionGrant
 from ascendfirst.eval import Evaluator, ProjectContract, manifest, source_identity
+from ascendfirst.probe_status import execution_checks
 from ascendfirst.store import Store
 
 
@@ -123,6 +124,8 @@ class RemoteSnapshotTest(unittest.TestCase):
                 return {**result, "exit_code": 255, "stderr": "remote cleanup could not be reached"}
             result["stdout"] = re.search(r"ascendfirst-cleanup:[a-z0-9-]+", shell).group() + "\n"
             return result
+        token = re.search(r"ascendfirst-group:[a-z0-9-]+", shell).group()
+        result["stderr"] = f"\n{token} exited 0\n"
         if "mkdir -p" in shell:
             return result
         if "runner.py" in shell:
@@ -167,11 +170,19 @@ class RemoteSnapshotTest(unittest.TestCase):
         return failed
 
     def test_connection_lost_after_upload_keeps_local_work_and_old_delivery(self):
-        self.evaluate_fault("upload_disconnect", "cleanup_unknown")
+        failed = self.evaluate_fault("upload_disconnect", "cleanup_unknown")
+        observed = execution_checks("ssh", failed["evidence"], status=failed["status"])
+        self.assertEqual(observed["connection"]["evidence"], "evaluation_workspace_response")
+        self.assertEqual(observed["file_transfer"]["upload"]["state"], "unknown")
+        self.assertEqual(observed["cleanup"]["state"], "unknown")
 
     def test_connection_lost_after_execution_does_not_publish_the_candidate(self):
         failed = self.evaluate_fault("result_disconnect", "cleanup_unknown")
         self.assertTrue(failed["evidence"]["stages"][0]["report"]["verified"])
+        observed = execution_checks("ssh", failed["evidence"], status=failed["status"])
+        self.assertEqual(observed["file_transfer"]["upload"]["state"], "verified")
+        self.assertEqual(observed["file_transfer"]["download"]["state"], "unknown")
+        self.assertEqual(observed["workload"]["evidence"], "stage_report_present_without_verified_evaluation")
 
     def test_disappearing_work_directory_leaves_a_local_draft_that_can_be_resumed(self):
         failed = self.evaluate_fault("missing_workspace", "environment_unavailable")

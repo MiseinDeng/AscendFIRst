@@ -1,3 +1,5 @@
-# Catalog integrity is computed over the exact deployed bytes.
-knowledge/operator_packs/** text eol=lf
 start.sh text eol=lf
+tools/posix/start.sh text eol=lf
+*.exe binary
+*.ico binary
+frontend/src/vendor/streamDeltaBatcher.ts text eol=lf

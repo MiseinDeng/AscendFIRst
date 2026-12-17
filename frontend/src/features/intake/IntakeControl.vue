@@ -7,11 +7,13 @@ import { budgetLabels, continuousResearchLabel, criterionOps, durationText, exec
   type CriterionDraft, type CriterionOp, type TicketBudget } from '../evidence/ticket';
 import { isAbsolutePath, isFileDrag, listProjects, loadContract, nativeProjectPath, saveContract,
   type IntakeTarget, type ProjectContract, type RegisteredProject } from './intake';
+import { sameWorkspace } from '../settings/unsaved';
 import '../models/management.css';
 
-const props = defineProps<{ connection?: Connection; draft: string; web?: boolean; projectBusy?: boolean }>();
+const props = defineProps<{ connection?: Connection; draft: string; web?: boolean; projectBusy?: boolean;
+  registerAndUse?: boolean }>();
 const emit = defineEmits<{ bind: [target: IntakeTarget]; excerpt: [draft: string]; operatorDraft: [];
-  ticket: [id: string]; registered: [project: RegisteredProject] }>();
+  ticket: [id: string]; registered: [project: RegisteredProject, useInChat: boolean] }>();
 const panel = ref<HTMLDialogElement>();
 const picker = ref<HTMLInputElement>();
 const projects = ref<RegisteredProject[]>([]);
@@ -26,10 +28,10 @@ const budgetReady = ref(false);
 const goal = ref('');
 const cycles = ref<number | string>('');
 const evals = ref<number | string>('');
-const repairs = ref<number | string>(1);
+const repairs = ref<number | string>('');
 const physicalBudget = ref<number | string>('');
-const defaultBudget = ref<{ max_cycles: number | null; max_evals: number | null; max_repairs_per_cycle: number }>(
-  { max_cycles: null, max_evals: null, max_repairs_per_cycle: 1 },
+const defaultBudget = ref<{ max_cycles: number | null; max_evals: number | null; max_repairs_per_cycle: number | null }>(
+  { max_cycles: null, max_evals: null, max_repairs_per_cycle: null },
 );
 type WorkspaceLimits = TicketBudget & { deadline_at?: number };
 const workspaceLimits = ref<WorkspaceLimits>();
@@ -98,7 +100,7 @@ const durationNote = computed(() => {
     if (props.web) return seconds && inheritedDuration.value && seconds > inheritedDuration.value
       ? `填写的时长超过现有上限 ${durationText(inheritedDuration.value)}。点击「授权并创建」即批准本次时长。` : '';
     return seconds && workspaceDuration && seconds > workspaceDuration
-      ? `填写的时长超过主聊自动预授权的 ${durationText(workspaceDuration)}。点击「授权并创建」即批准本次时长。` : '';
+      ? `填写的时长超过主对话自动预授权的 ${durationText(workspaceDuration)}。点击「授权并创建」即批准本次时长。` : '';
   }
   if (props.web) return inheritedDuration.value ? `留空沿用时长上限 ${durationText(inheritedDuration.value)}。`
     : contractDeadline.value ? '' : '未设时长上限。';
@@ -186,7 +188,7 @@ function applyBudget(saved?: ProjectContract) {
   const budget = saved?.budget;
   cycles.value = '';
   evals.value = '';
-  repairs.value = props.web ? '' : budget?.max_repairs_per_cycle ?? defaultBudget.value.max_repairs_per_cycle;
+  repairs.value = props.web ? '' : budget?.max_repairs_per_cycle ?? defaultBudget.value.max_repairs_per_cycle ?? '';
   physicalBudget.value = '';
   researchHours.value = props.web || budget?.max_seconds === undefined ? '' : budget.max_seconds / 3600;
   researchLimits.value = props.web ? {} : Object.fromEntries(
@@ -310,22 +312,27 @@ function choose(id: string) {
   else { project.value = undefined; contract.value = undefined; source.value = ''; }
 }
 
-function register() {
+async function register() {
+  if (busy.value || props.projectBusy) return;
   if (!isAbsolutePath(root.value)) { error.value = '请输入工作台所在设备上的绝对工程目录。'; return; }
-  void operate('正在登记工程…', async (connection, signal) => {
+  const useInChat = !!(props.web && props.registerAndUse);
+  let registered: RegisteredProject | undefined;
+  await operate('正在登记工程…', async (connection, signal) => {
     const item = await request<RegisteredProject>('/projects', connection,
       { root: root.value.trim(), ...(name.value.trim() ? { name: name.value.trim() } : {}) }, { signal });
     signal.throwIfAborted();
     if (!isWorkspaceId(item.id)) throw new Error('服务端返回了无效的工程编号。');
     if (props.web) {
-      emit('registered', item);
+      if (!sameWorkspace(props.connection, connection)) return;
       root.value = name.value = '';
       notice.value = `已登记「${item.name}」。可在输入框下方选择此工程。`;
+      registered = item;
       return;
     }
     projects.value = [...projects.value.filter(old => old.id !== item.id), item];
     await select(item, connection, signal);
   }, true);
+  if (registered) emit('registered', registered, useInChat);
 }
 
 async function pickFolder() {
@@ -498,11 +505,11 @@ defineExpose({ open, handleDesktopDrop, handleBrowserDrop, editWebProject, disca
         <h3>{{ web ? '登记工程' : '工程根目录' }}</h3>
         <p v-if="!web">请只登记信任的工程。默认允许在当前工程副本自动执行命令，程序可使用本机账户访问其他文件和网络。可在设置中改为逐项确认。</p>
         <fieldset class="management-fields" :disabled="web && saving">
-          <label>绝对路径<input v-model="root" required placeholder="工作台可访问的工程目录"></label>
+          <label>绝对路径<input v-model="root" required data-project-registration-path placeholder="工作台可访问的工程目录"></label>
           <label>工程名称<input v-model="name" placeholder="可选，缺省使用目录名"></label>
         </fieldset>
         <div class="management-actions">
-          <button class="secondary" :disabled="!!busy || projectBusy">登记工程</button>
+          <button class="secondary" :disabled="!!busy || projectBusy">{{ web && registerAndUse ? '登记并使用' : '登记工程' }}</button>
           <button v-if="!web && desktop.available" class="text-button" type="button" :disabled="!!busy" @click="pickFolder">选择本地目录</button>
           <template v-if="!web">
             <button class="text-button" type="button" @click="picker?.click()">读取文本或契约</button>
@@ -518,7 +525,7 @@ defineExpose({ open, handleDesktopDrop, handleBrowserDrop, editWebProject, disca
       </label>
       <form v-if="project" class="management-card" @submit.prevent="save">
         <h3>{{ project.name }} · 运行契约</h3>
-        <p v-if="web && noContract" class="management-muted">尚未配置验证规则，仍可在主聊中选择此工程。</p>
+        <p v-if="web && noContract" class="management-muted">尚未配置验证规则，仍可在主对话中选择此工程。</p>
         <label class="management-stack">ascendfirst.json
           <textarea v-model="source" rows="7" spellcheck="false" :disabled="web && (!!busy || projectBusy)" required></textarea>
         </label>

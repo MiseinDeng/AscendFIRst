@@ -95,6 +95,37 @@ class HistoryVisibilityTests(unittest.TestCase):
             return
         self.assertNotIn(marker, json.dumps(page))
 
+    def test_history_tools_explain_invalid_arguments_and_accept_the_returned_locator(self):
+        def observation(messages):
+            return json.loads(messages[-1]["content"])
+
+        def read_quoted(messages):
+            self.locator_value = observation(messages)["messages"][0]["locator"]
+            return answer("", ("quoted", "history_read", {"locator": json.dumps(self.locator_value)}))
+
+        def read_bad_cursor(messages):
+            failure = observation(messages)
+            self.assertEqual(failure["code"], "invalid_locator")
+            self.assertIn("extra quotes", failure["next_step"])
+            return answer("", ("bad-cursor", "history_read", {"locator": self.locator_value,
+                          "cursor": {"source": self.locator_value, "start": 0, "end": 2}}))
+
+        def retry(messages):
+            failure = observation(messages)
+            self.assertEqual(failure["code"], "invalid_cursor")
+            self.assertIn("locator alone", failure["next_step"])
+            return answer("", ("retry", "history_read", {"locator": self.locator_value, "radius": 0}))
+
+        def done(messages):
+            self.assertIn(ORIGINAL, json.dumps(observation(messages)))
+            return answer("Done.")
+
+        self.script(answer("", ("list", "list_user_messages", {})), read_quoted, read_bad_cursor, retry, done)
+        self.runtime.route(ORIGINAL)
+        loop = AgentLoop(self.runtime, "router", "", [])
+        with self.assertRaises(KeyError):
+            loop.history_read({"source": self.locator_value.replace("router/", "other/")})
+
     def test_history_cursor_keeps_original_page_scope_after_a_message_is_appended(self):
         store = self.runtime.store
         earlier = store.add_message("router", "user", "Older original: " + "x" * 800)
@@ -401,7 +432,7 @@ class HistoryVisibilityTests(unittest.TestCase):
                 return answer("", ("read-side-memory", "read_memory", {"card_id": card["id"]}))
             if purpose == "compact":
                 return answer(f"Copied lookup output: {WPS_OLD}" if WPS_OLD in wire else "Independent synopsis.")
-            return answer("Independent side reply.")
+            return answer("Independent side reply." + " A" * 2600)
 
         self.runtime.providers.complete = complete
         side_id = self.runtime.create_side("side-owner")["id"]

@@ -20,6 +20,8 @@ def call(name, identifier, **arguments):
 
 
 class SlicedResearchTests(WorkspaceCase):
+    work_protocol = 1  # Replay the original serial handoff protocol.
+
     def setUp(self):
         super().setUp()
         source = Path(__file__).resolve().parents[1] / "examples" / "vector_add"
@@ -31,10 +33,10 @@ class SlicedResearchTests(WorkspaceCase):
                                lambda detail: detail["wait_reason"] == "no_new_evidence"
                                or detail["status"] not in {"queued", "running"})
 
-    def test_reusing_the_same_measurement_leads_to_one_review_across_small_slices(self):
+    def test_a_coder_can_end_after_reusing_measurements_across_small_slices(self):
         self.check_reused_measurement(2)
 
-    def test_reusing_the_same_measurement_leads_to_one_review_in_an_ordinary_cycle(self):
+    def test_a_coder_can_end_after_reusing_measurements_in_an_ordinary_cycle(self):
         self.check_reused_measurement(40)
 
     def check_reused_measurement(self, cap):
@@ -53,8 +55,10 @@ class SlicedResearchTests(WorkspaceCase):
             for row in messages:
                 if row["role"] == "tool" and row.get("tool_call_id", "").startswith("eval-"):
                     receipts[row["tool_call_id"]] = json.loads(row["content"])
-            self.assertLessEqual(coder_calls, 8, "Repeated results should stop consuming model calls")
-            return call("run_eval", f"eval-{coder_calls}")
+            if coder_calls <= 4:
+                return call("run_eval", f"eval-{coder_calls}")
+            self.assertEqual(coder_calls, 5)
+            return call("finish", "done", summary="I reviewed the repeated result and found no other useful test.")
 
         self.runtime.providers.complete = model
         ticket = self.runtime.create_ticket(self.project, "持续优化算子，保留已验证的成果。", {
@@ -65,6 +69,7 @@ class SlicedResearchTests(WorkspaceCase):
         self.assertEqual(detail["status"], "queued")
         self.assertEqual(detail["summary"], wait_for)
         self.assertEqual(len(reviews), 1)
+        self.assertEqual(coder_calls, 5)
         self.assertIsNone(detail["timing"]["deadline_at"])
         measured = [receipt for receipt in receipts.values() if not receipt["reused"]]
         cached = [receipt for receipt in receipts.values() if receipt["reused"]]
@@ -118,15 +123,18 @@ class SlicedResearchTests(WorkspaceCase):
         self.assertEqual(detail["consumed"]["evals"], 1)
         self.assertEqual(detail["status"], "delivered", detail["summary"])
 
-    def test_a_stuck_adviser_does_not_consume_the_remaining_work_or_fake_an_answer(self):
+    def test_repeated_planner_reads_can_end_with_real_advice(self):
         roles = []
         observations = []
+        advice = "Use the verified shape checks when evaluating another implementation."
 
         def model(messages, *, purpose, **_):
             roles.append(purpose)
-            self.assertLessEqual(len(roles), 7)
+            self.assertLessEqual(len(roles), 8)
             if purpose == "ticket_planner":
-                return call("read_file", f"again-{len(roles)}", path="vector_add.py")
+                if roles.count("ticket_planner") <= 5:
+                    return call("read_file", f"again-{len(roles)}", path="vector_add.py")
+                return {"content": advice}
             observations.append(next(json.loads(row["content"].split("\n", 1)[1]) for row in messages
                                      if row["role"] == "user" and row["content"].startswith("Recorded inputs")))
             if len(observations) == 1:
@@ -141,9 +149,8 @@ class SlicedResearchTests(WorkspaceCase):
             self.runtime.replan_ticket(ticket["id"], reason="先看现有实现还能不能改进。")
         detail = self.settled(ticket["id"])
         self.assertEqual(detail["wait_reason"], "no_new_evidence", detail["summary"])
-        self.assertEqual(roles, ["ticket_planner"] * 3 + ["ticket_coder"] * 2)
-        self.assertEqual(observations[0]["consultation"]["status"], "no_progress")
-        self.assertFalse(observations[0]["plan"])
+        self.assertEqual(roles, ["ticket_planner"] * 6 + ["ticket_coder"] * 2)
+        self.assertEqual(observations[0]["plan"]["approach"], advice)
 
     def test_repeating_the_question_after_a_generation_limit_can_obtain_real_advice(self):
         advice = "The measured baseline is sufficient for this check."

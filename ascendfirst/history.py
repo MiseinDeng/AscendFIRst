@@ -5,6 +5,9 @@ import os
 import re
 from pathlib import Path
 
+from .chat_output import ANSWER_PREFIXES
+from .measurements import command_preview
+
 
 MEMORY_ACTIONS = frozenset({"create_memory", "update_memory", "overwrite_user_memory", "delete_memory", "pin_memory"})
 TICKET_ACTIONS = frozenset({"create_ticket", "steer_ticket", "pause_ticket", "stop_ticket",
@@ -12,6 +15,7 @@ TICKET_ACTIONS = frozenset({"create_ticket", "steer_ticket", "pause_ticket", "st
 MEMORY_READS = frozenset({"read_memory", "memory_search", "search_memory", "memory", "search_materials",
                           "read_reference"})
 LOOKUPS = MEMORY_READS | MEMORY_ACTIONS | {"history_read", "history_search", "read_approval", "list_user_messages"}
+OUTPUT_PAGE_BYTES = 8192
 _HISTORY_LOOKUPS = {"history_read", "history_search"}
 APPROVAL_OUTPUT = {
     "run_command": ("stdout", "stderr"),
@@ -23,7 +27,7 @@ APPROVAL_OUTPUT = {
 
 def source_kind(role, meta):
     """Index only original, displayable records."""
-    if meta.get("kind") == "error" or meta.get("legacy_role") == "approval":
+    if meta.get("kind") == "error" or meta.get("legacy_role") == "approval" or meta.get("display_only"):
         return None
     if role in {"assistant", "user"}:
         return "history"
@@ -71,15 +75,18 @@ def handoff(action):
             return {"status": "completed", "ticket_id": ticket_id, "content": "已交给后台研发。"}
 
 
-def public_approval(value):
+def public_approval(value, *, measurement_conditions=False):
     """Replay a bounded decision summary. The original approval remains in the store."""
     action = value["approval"]
     kind = action.get("kind", action.get("action"))
     fields = ("id", "kind", "action", "status", "digest")
     receipt = action.get("receipt") or value.get("result")
     public = {key: action[key] for key in fields if key in action}
-    if isinstance(receipt, list) and kind in {"list_files", "search_files"}:
-        return {"approval": public, "result": {"entries": len(receipt)}}
+    if (entries := approval_entries(kind, receipt)) is not None:
+        summary = {"entries": len(entries)}
+        if isinstance(receipt, dict):
+            summary.update(coverage=receipt["coverage"], next_step=receipt["next_step"])
+        return {"approval": public, "result": summary}
     if not isinstance(receipt, dict):
         return {"approval": public}
 
@@ -88,7 +95,8 @@ def public_approval(value):
     elif kind in TICKET_ACTIONS:
         fields = ("id", "project_id", "status", "version")
     elif kind == "run_command":
-        fields = ("workspace", "reused_copy", "exit_code", "timed_out", "cancelled", "stdout_chars", "stderr_chars")
+        fields = ("workspace", "reused_copy", "exit_code", "timed_out", "cancelled", "stdout_chars", "stderr_chars",
+                  "session_id", "running", "has_more", "truncated", "started", "process_lifetime", "files")
     elif kind == "workspace":
         fields = ("operation", "id", "name", "status", "version", "project_id", "run_id", "digest",
                   "archived", "cards", "enabled")
@@ -99,6 +107,9 @@ def public_approval(value):
     else:
         fields = ("id", "status", "path", "changed")
     summary = _receipt_fields(receipt, (*fields, "error"))
+    if kind == "run_command" and receipt.get("measurement"):
+        summary["measurement"] = command_preview(receipt["measurement"], lambda s: _command_text(s, action, receipt),
+                                                 conditions=measurement_conditions)
     if kind in {"write_file", "edit_file", "save_contract"} and summary.get("path"):
         root = (action.get("bindings") or {}).get("root")
         path = Path(summary["path"])
@@ -115,10 +126,13 @@ def public_approval(value):
     return {"approval": public, "result": summary}
 
 
-def resolved_output(value, *, to_chat=False):
+def resolved_output(value, *, to_chat=False, page_limit=None):
     """Return the observation for the actual tool call, with larger receipts available by ID."""
     view = public_approval(value)
     action = value["approval"]
+    if action.get("status") == "unknown":
+        view.update(execution_state="unknown",
+                    next_step="The command may have run. Check the receipt and the current state before resubmitting.")
     if to_chat and action.get("bindings", {}).get("_authority", {}).get("role") == "general_coder":
         # The parent can page the command log by approval ID if needed.
         return {**view, "output_tool": "read_approval"}
@@ -126,12 +140,10 @@ def resolved_output(value, *, to_chat=False):
     if not isinstance(receipt, (dict, list)):
         return view
     for field in APPROVAL_OUTPUT.get(action["kind"], ()):
-        if not (isinstance(receipt, list) and field == "entries" or
+        if not (field == "entries" and approval_entries(action["kind"], receipt) is not None or
                 isinstance(receipt, dict) and isinstance(receipt.get(field), str) and receipt[field]):
             continue
-        # Main chat sees the same first page it can request by ID. The isolated
-        # coding contexts can consume larger chunks without expanding chat history.
-        page = approval_output(value, field, 0, limit=1600 if action["kind"] == "run_command" and not to_chat else 280)
+        page = approval_output(value, field, 0, limit=min(OUTPUT_PAGE_BYTES, page_limit or OUTPUT_PAGE_BYTES))
         view.setdefault("result", {})[field] = page
         if to_chat and action["kind"] == "run_command" and page["next_offset"] is not None:
             view["output_tool"] = "read_approval"
@@ -162,24 +174,37 @@ def _receipt_fields(receipt, fields):
             for key in fields if key in receipt and isinstance(value := receipt[key], (int, float, str, type(None)))}
 
 
-def approval_output(value, field, offset, *, limit=280):
+def approval_entries(kind, receipt):
+    if kind in {"list_files", "search_files"} and isinstance(receipt, list):
+        return receipt
+    if (kind == "search_files" and isinstance(receipt, dict) and isinstance(receipt.get("hits"), list)
+            and isinstance(receipt.get("coverage"), dict) and isinstance(receipt.get("next_step"), str)):
+        return receipt["hits"]
+
+
+def approval_output(value, field, offset, *, limit=OUTPUT_PAGE_BYTES):
     action = value["approval"]
     kind = action.get("kind", action.get("action"))
     if field not in APPROVAL_OUTPUT.get(kind, ()) or type(offset) is not int or offset < 0:
         raise ValueError("Select an available approval output field and a nonnegative offset")
     receipt = action.get("receipt") or value.get("result")
-    if isinstance(receipt, list) and field == "entries":
-        output = _text(receipt)
+    if field == "entries" and (entries := approval_entries(kind, receipt)) is not None:
+        output = _text(entries)
     elif isinstance(receipt, dict) and isinstance(receipt.get(field), str):
         output = receipt[field]
         if kind == "run_command":
             output = _command_text(output, action, receipt)
     else:
         raise ValueError("The approval has no output for this field")
-    text = bounded_wire_text(output[offset:offset + limit], limit)
+    return output_page(field, output[offset:offset + limit], offset, None if offset + limit >= len(output)
+                       else offset + limit, limit)
+
+
+def output_page(field, content, offset, next_offset, limit):
+    text = bounded_wire_text(content, limit)
     end = offset + len(text)
     return {"field": field, "offset": offset, "text": text,
-            "next_offset": end if end < len(output) else None}
+            "next_offset": end if len(text) < len(content) else next_offset}
 
 
 def card_ref(card):
@@ -251,10 +276,19 @@ def _text(value):
 
 def bounded_wire_text(value, byte_limit):
     """Leave room for the enclosing result and its second JSON encoding."""
-    text = value[:byte_limit]
-    while text and len(_text(_text(text)).encode("utf-8")) > byte_limit:
-        text = text[:-1]
-    return text
+    end = min(len(value), max(0, byte_limit))
+    def fits(n):
+        return len(_text(_text(value[:n])).encode("utf-8")) <= byte_limit
+    if fits(end):
+        return value[:end]
+    start = 0
+    while start + 1 < end:
+        mid = (start + end) // 2
+        if fits(mid):
+            start = mid
+        else:
+            end = mid
+    return value[:start]
 
 
 def failure_fields(message):
@@ -406,6 +440,8 @@ def transcript(rows, *, recovery=False):
         body = value if role in {"assistant", "tool"} and isinstance(value, dict) else {"content": value}
         message = {**body, "role": role, "locator": locator}
         if role == "assistant":
+            if (prefix := message.pop("reply_prefix", None)) in ANSWER_PREFIXES:
+                message["content"] = prefix + message.get("content", "")
             messages.extend(deferred)
             deferred.clear()
             calls = message.get("tool_calls") or []

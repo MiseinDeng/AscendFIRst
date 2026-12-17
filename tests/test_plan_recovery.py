@@ -13,6 +13,8 @@ else:
 
 
 class PlanRecoveryTests(WorkspaceCase):
+    work_protocol = 1  # Replay the original serial handoff protocol.
+
     reason = "The changed implementation has verified timing evidence."
     question = "Should the remaining evaluation be used for an independent comparison?"
 

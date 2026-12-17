@@ -14,6 +14,8 @@ else:
 
 
 class ResultVisibilityTests(WorkspaceCase):
+    work_protocol = 1  # Replay the original serial handoff protocol.
+
     def setUp(self):
         super().setUp()
         self.launches = self.root / "launches.txt"

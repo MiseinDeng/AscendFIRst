@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { verifyWebWorkbench } from './stage5_web.mjs';
+import { verifyCommentaryTimeline } from './stage5_operations.mjs';
 
 const [origin, ticketId, deliveryId, digest, approvalId, approvalDigest,
   assessmentTicketId, projectId, sameTarget, otherTarget, freezeCases, inlineApprovalId, handoffProjectId,
@@ -289,7 +290,7 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
     assert.match(approvedTarget.text, /registered-check\s+· 独立校验\s+\["fixture-verify"\]/);
     assert.match(approvedTarget.text, /正确性读取 \{result_path\} 中的 verified（布尔值）/);
     assert.match(approvedTarget.facts, /研发时长上限\s+36 小时/);
-    assert.match(approvedTarget.facts, /规划和编码总调用\s+240/);
+    assert.match(approvedTarget.facts, /规划器和编排器总调用\s+240/);
     assert.match(approvedTarget.text, /持续优化，直到叫停/);
     assert(!approvedTarget.text.includes('未设时长上限'));
     assert(!approvedTarget.text.includes('未设总次数上限'));
@@ -310,7 +311,7 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
       ' return { base: panel.querySelectorAll("section.management-card").length, advanced: advanced.open,' +
       ' controls: advanced.querySelectorAll("fieldset input, fieldset select").length,' +
       ' selected: panel.querySelector("input[name=approval-mode]:checked")?.value,' +
-      ' calls: [...advanced.querySelectorAll("label")].find(el=>el.textContent.includes("每轮主聊调用上限"))?.querySelector("input").value,' +
+      ' calls: [...advanced.querySelectorAll("label")].find(el=>el.textContent.includes("每轮主对话调用上限"))?.querySelector("input").value,' +
        ' cycles: [...advanced.querySelectorAll("label")].find(el=>el.textContent.includes("普通工单默认研究周期上限"))?.querySelector("input").value,' +
        ' evals: [...advanced.querySelectorAll("label")].find(el=>el.textContent.includes("普通工单默认逻辑评测上限"))?.querySelector("input").value,' +
       ' modes: [...panel.querySelectorAll("input[name=approval-mode]")].map(input => input.value) }; })()'),
@@ -351,10 +352,11 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
   assert.equal(firstTwo[0].body.client_turn_id, firstTwo[1].body.client_turn_id);
   await until(() => contains('Acceptance reply'), 'Main answer did not appear');
   console.log('E04: dropping HTTP 202 after commit caused retry with the same client turn ID');
+  await verifyCommentaryTimeline({ evaluate, press, fill, seen, until, desktop: true });
 
-  await until(() => press('新建侧聊'), 'Side-chat control unavailable');
+  await until(() => press('新建临时对话'), 'Side-chat control unavailable');
   const openedSide = await until(() => seen('POST', '/api/side-chats')[0], 'Side Chat creation was not sent');
-  await until(() => evaluate('Boolean(document.querySelector(".stream[aria-label=\\\"侧聊 1\\\"]"))'),
+  await until(() => evaluate('Boolean(document.querySelector(".stream[aria-label=\\\"临时对话 1\\\"]"))'),
     'The first side tab did not become active');
   await until(() => fill('Private local side text'), 'Side composer unavailable');
   await until(() => press('发送'), 'Cannot send in the side tab');
@@ -364,7 +366,7 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
   assert(openedSide.client);
   assert.equal(side.client, openedSide.client);
   await until(() => contains('Acceptance reply'), 'Side answer did not appear');
-  await until(() => press('转交主聊'), 'No explicit side-chat forward action');
+  await until(() => press('转交主对话'), 'No explicit side-chat forward action');
   await evaluate('(() => { const field = document.querySelector("textarea[aria-label=转交内容]");' +
     ' field.value = "Only this edited summary"; field.dispatchEvent(new Event("input", { bubbles: true })); })()');
   await until(() => press('确认转交'), 'Cannot confirm side-chat forward');
@@ -373,16 +375,16 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
   assert.equal(forwarded.body.message, 'Only this edited summary');
   await until(() => contains('Only this edited summary'), 'Forwarded text did not reach main chat');
   assert.equal(await contains('Private local side text'), false);
-  await until(() => press('关闭侧聊 1'), 'No side-tab close action');
+  await until(() => press('关闭临时对话 1'), 'No side-tab close action');
   await until(() => seen('DELETE', sideRoot).length, 'Side-tab close did not destroy the session');
-  await until(() => press('新建侧聊'), 'Cannot start a second side tab');
-  await until(() => contains('侧聊 2'), 'Second side tab did not appear');
+  await until(() => press('新建临时对话'), 'Cannot start a second side tab');
+  await until(() => contains('临时对话 2'), 'Second side tab did not appear');
   const pageSessionCount = seen('GET', '/api/session').length;
   await send('Page.reload');
   await until(() => seen('GET', '/api/session').length > pageSessionCount, 'Reload did not request the session');
   await until(() => contains('Browser original message'), 'Main history did not reappear');
   assert.equal(await contains('Private local side text'), false);
-  assert.equal(await contains('侧聊 2'), false);
+  assert.equal(await contains('临时对话 2'), false);
   console.log('E06: browser forwarded only edited text, explicitly destroyed the first tab, and discarded the second on reload');
 
   const ticketTitle = 'Frontend acceptance ticket';
@@ -445,8 +447,8 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
       roles.open = true;
       return roles.innerText;
     })()`);
-    assert.match(roles, /规划 · 逻辑调用 1 次 · HTTP 2 次/);
-    assert.match(roles, /编码 · 逻辑调用 2 次 · HTTP 2 次/);
+    assert.match(roles, /规划器 · 逻辑调用 1 次 · HTTP 2 次/);
+    assert.match(roles, /编排器 · 逻辑调用 2 次 · HTTP 2 次/);
     assert.match(roles, /输出 未报告（0\/2 次上报）/);
     await until(() => press('查看验收证据'), 'Assessment evidence link missing');
     await until(() => contains('运行证据'), 'Assessment evidence link did not open the evidence tab');
@@ -466,7 +468,7 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
     assert.match(archived.summary, /实测计时口径\s+Device event clock/);
     assert(!archived.summary.includes('Boundary'));
     assert.equal(archived.content, archivedProtocol);
-    await until(() => press('在主聊修订条款'), 'Could not start an assessment revision');
+    await until(() => press('在主对话修订条款'), 'Could not start an assessment revision');
     assert.equal(await evaluate(`document.querySelector('[aria-label="消息"]').value.includes('${assessmentTicketId}')`), true);
     await fill('Fixture refine assessment');
     await until(() => press('发送'), 'Could not submit the revision');
@@ -541,7 +543,7 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
         const fields = await evaluate(`(() => [...document.querySelectorAll('#task-status .ticket-form input[type=number]')]
           .map(input => input.closest('label').textContent.trim()))()`);
         assert(fields.includes('研发时长上限（小时）'));
-        assert(fields.includes('规划和编码总调用'));
+        assert(fields.includes('规划器和编排器总调用'));
         assert(!fields.includes('逻辑评测'));
         assert.match(await evaluate('document.querySelector("#task-status").innerText'), /时长从原授权时刻累计。新截止 .*从现在起剩余约/s);
         await until(() => press('追加预算'), 'Could not close the timed budget');
@@ -656,7 +658,7 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
     await evaluate('document.querySelector(".workspace-button").click()');
     await until(() => press('经验记忆'), 'Knowledge panel unavailable');
     await until(() => press('外部资料来源'), 'Sources tab unavailable');
-    await until(() => contains('查官方文档'), 'Official source query unavailable');
+    await until(() => contains('检索昇腾资料'), 'Official source query unavailable');
     await evaluate(`(() => {
       const set = (text, val) => {
         const label = [...document.querySelectorAll('label')].find(item => item.textContent.trim() === text);
@@ -664,9 +666,9 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
         field.value = val;
         field.dispatchEvent(new Event('input', { bubbles: true }));
       };
-      set('Ascend C API 或主题', 'GetBlockIdx'); set('CANN 版本', '7.9.1');
+      set('Ascend C API 或主题', 'GetBlockIdx'); set('CANN 查询版本', '7.9.1');
     })()`);
-    await until(() => press('查官网'), 'Could not submit official source search');
+    await until(() => press('检索'), 'Could not submit official source search');
     await until(() => press('GetBlockIdx'), 'Could not open official source snapshot');
     await until(() => contains('Original official fixture.'), 'Original source excerpt was not displayed');
     await until(() => press('查看已保存的原文'), 'Could not open saved sources');
@@ -708,7 +710,7 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
         input.dispatchEvent(new Event('input', { bubbles: true }));
       }
     })()`);
-    await until(() => contains('填写的时长超过主聊自动预授权的 36 小时。'), 'Explicit authorization did not show the preapproval limit');
+    await until(() => contains('填写的时长超过主对话自动预授权的 36 小时。'), 'Explicit authorization did not show the preapproval limit');
     await until(() => press('授权并创建'), 'Could not submit timed intake');
     const timedCreation = await until(() => seen('POST', '/api/tickets').find(request => request.body?.goal === 'Fixture timed request'),
       'Timed intake did not submit the ticket');
@@ -760,7 +762,7 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
       assert.equal(seen('POST', '/api/chat/messages').find(row => row.body.message === handoffMessage).body.project_id, handoffProjectId);
       assert.equal(pending.duplicate, 1);
       assert(!pending.extraAnswer);
-      await until(() => evaluate('!document.querySelector(".stream > .messages > .stage")'), 'Main chat did not finish at handoff');
+      await until(() => evaluate('!document.querySelector(".dock > .web-turn")'), 'Main chat did not finish at handoff');
       const path = '/api/tickets/' + pending.id;
       assert.equal(seen('GET', path).length, 0, 'Visible handoff fetched per-ticket details');
 
@@ -797,17 +799,23 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
       await until(() => press('绑定到当前对话'), 'Could not restore the handoff project binding');
       const manualMessage = 'Fixture delegate beyond the preapproval';
       await submit(manualMessage);
-      const approvalSelector = await until(() => evaluate(`(() => {
+      const handoffApproval = await until(() => evaluate(`(() => {
         const card = [...document.querySelectorAll('[aria-label="审批：创建工单"]')]
           .find(item => item.textContent.includes('Fixture one-time approval beyond 36 hours'));
-        return card?.closest('[id^="approval-"]')?.id;
+        const wrapper = card?.closest('[id^="approval-"]');
+        const digest = card?.querySelector('.approval-digest code')?.textContent;
+        return wrapper && digest && { wrapperId: wrapper.id, digest };
       })()`), 'Explicitly larger mandate did not require approval');
+      assert.match(handoffApproval.digest, /^[0-9a-f]{64}$/);
       assert.equal(await readHandoff(manualMessage), false);
       await until(() => press('移除工程绑定'), 'Could not unbind the selected project');
       await submit('Fixture ask a separate question before approving');
       await until(() => contains('Fixture ask a separate question before approving'), 'The intervening user message was not saved');
       assert.equal(seen('POST', '/api/chat/messages').at(-1).body.project_id, null);
-      await until(() => decideCard('#' + approvalSelector, '批准'), 'Could not approve the handoff');
+      await until(() => decideCard('#' + handoffApproval.wrapperId, '批准并继续'), 'Could not approve the handoff');
+      const approvalPath = '/api/approvals/' + handoffApproval.wrapperId.slice('approval-'.length) + '/approve';
+      const decision = await until(() => seen('POST', approvalPath)[0], 'Handoff approval did not reach the workspace');
+      assert.deepEqual(decision.body, { expected_digest: handoffApproval.digest, continue_turn: true });
       const manual = await until(() => readHandoff(manualMessage), 'Delayed approval did not attach to the original message');
       assert.notEqual(manual.id, pending.id);
       assert.equal(manual.receipt, '已交给后台研发。');

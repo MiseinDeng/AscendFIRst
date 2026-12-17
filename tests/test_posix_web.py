@@ -13,6 +13,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("package_web", ROOT / "tools/package_web.py")
@@ -36,22 +37,86 @@ class PosixWeb(unittest.TestCase):
         with zipfile.ZipFile(self.windows) as archive:
             windows = {item.filename: (item.external_attr >> 16 & 0o777, archive.read(item))
                        for item in archive.infolist()}
-        for bundle, launcher in [(mac, "AscendFIRst.command"), (linux, "start.sh"), (windows, "打开AscendFIRst.cmd")]:
-            manifest = bundle.pop("AscendFIRst/SHA256SUMS")[1]
+        for bundle, launcher, checksum in [(mac, "AscendFIRst.command", "SHA256SUMS"),
+                                           (linux, "start.sh", "SHA256SUMS"),
+                                           (windows, "AscendFIRst.exe", "resources/SHA256SUMS")]:
+            self.assertEqual(bundle["AscendFIRst/" + checksum][0], 0o644)
+            manifest = bundle.pop("AscendFIRst/" + checksum)[1]
             self.assertEqual(manifest, b"".join(
                 f"{hashlib.sha256(data).hexdigest()}  {name.removeprefix('AscendFIRst/')}\n".encode()
                 for name, (_, data) in sorted(bundle.items())))
             mode, script = bundle.pop("AscendFIRst/" + launcher)
             self.assertEqual(mode, 0o755)
-            source = launcher if bundle is windows else "start.sh"
-            expected = (ROOT / source).read_bytes().replace(b"\r\n", b"\n")
-            self.assertEqual(script, expected.replace(b"\n", b"\r\n") if bundle is windows else expected)
+            if bundle is windows:
+                self.assertEqual(script, (ROOT / launcher).read_bytes())
+                self.assertEqual({Path(name).parts[1] for name in bundle}, {"README.md", "resources"})
+                self.assertFalse(any(Path(name).suffix.lower() in {".cmd", ".sh", ".command"} for name in bundle))
+                self.assertEqual(bundle["AscendFIRst/README.md"][1], (ROOT / "tools/windows/README.md").read_bytes())
+                self.assertIn(b"resources/examples/vector_add", bundle["AscendFIRst/README.md"][1])
+                pe = int.from_bytes(script[60:64], "little")
+                self.assertEqual(script[pe:pe + 4], b"PE\x00\x00")
+                self.assertEqual(int.from_bytes(script[pe + 92:pe + 94], "little"), 2)  # Windows GUI
+                for name in (b"AscendFIRst.TrayB", b"AscendFIRst.TrayBReverse"):
+                    self.assertIn(name, script)
+            else:
+                self.assertEqual(script, (ROOT / "tools/posix/start.sh").read_bytes().replace(b"\r\n", b"\n"))
             self.assertTrue(all(mode == 0o644 for mode, _ in bundle.values()))
             self.assertFalse(any(set(Path(name).parts) & {".state", ".git", "logs", "__pycache__", "node_modules"}
                                  for name in bundle))
         self.assertEqual(mac, linux)
-        self.assertEqual(mac, windows)
+        windows.pop("AscendFIRst/README.md")
+        self.assertTrue(all(name.startswith("AscendFIRst/resources/") for name in windows))
+        self.assertEqual({name.removeprefix("AscendFIRst/"): value for name, value in mac.items()
+                          if name != "AscendFIRst/README.md"},
+                         {name.removeprefix("AscendFIRst/resources/"): value for name, value in windows.items()})
+        for path in ("ascendfirst/terminal.py", "ascendfirst/terminal_sessions.py", "ascendfirst/launch.py",
+                     "ascendfirst/codex_cli.py", "ascendfirst/codex_work.py", "ascendfirst/codex_draft.py",
+                     "ascendfirst/codex_assist_draft.py",
+                     "ascendfirst/source_versions.py", "ascendfirst/version_merge.py", "ascendfirst/work_progress.py",
+                     "ascendfirst/work_activity.py",
+                     "examples/skills/remote-execution/SKILL.md", "docs/knowledge-mcp.md", "docs/work-versions.md",
+                     "ascendfirst/operator_skills/ascendc-performance/references/performance-evidence.md"):
+            self.assertEqual(mac["AscendFIRst/" + path][1], (ROOT / path).read_bytes())
         self.assertEqual(mac["AscendFIRst/web/app.js"][1], (ROOT / "web/app.js").read_bytes())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shell required")
+    def test_launcher_resolves_source_and_package_roots_without_using_the_current_directory(self):
+        source, package = self.base / "source tree", self.base / "extracted package"
+        interpreter = self.base / "fake python"
+        interpreter.write_text("#!/bin/sh\nif [ \"$3\" = -B ] && [ \"$4\" = -c ]; then exit 0; fi\n"
+                               "printf '%s\\n' \"$ASCENDFIRST_STATE_DIR\" \"$@\"\n", encoding="utf-8")
+        interpreter.chmod(0o755)
+        script = (ROOT / "tools/posix/start.sh").read_bytes()
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.base), "ASCENDFIRST_PYTHON": str(interpreter)}
+        for root, launcher in ((source, source / "tools/posix/start.sh"), (package, package / "start.sh")):
+            with self.subTest(layout=root.name):
+                launcher.parent.mkdir(parents=True)
+                launcher.write_bytes(script)
+                (root / "workspace.py").touch()
+                (root / ".state").mkdir()
+                run = subprocess.run(["sh", launcher, "--port", "0"], cwd=self.base, env=env,
+                                     capture_output=True, check=True, timeout=10, encoding="utf-8")
+                state, *arguments = run.stdout.splitlines()
+                self.assertEqual(state, str(root / ".state"))
+                self.assertEqual(arguments[:4], ["-X", "utf8", "-B", str(root / "workspace.py")])
+                self.assertEqual(arguments[-2:], ["--port", "0"])
+
+    def test_packaging_and_import_without_optional_discovery(self):
+        source = self.base / "without-editor"
+        for path in [*packager.FILES, "tools/posix/README.md"]:
+            (source / path).parent.mkdir(parents=True, exist_ok=True)
+            (source / path).write_bytes((ROOT / path).read_bytes())
+        with patch.object(packager, "ROOT", source):
+            content = packager.payload()
+            self.assertNotIn("ascendfirst/vscode.py", content)
+            self.assertIn("ascendfirst/terminal_sessions.py", content)
+            subprocess.run([sys.executable, "-I", "-B", "-c",
+                            "import sys; sys.path.insert(0,'.'); from ascendfirst.runtime import Runtime; "
+                            "from ascendfirst.environments import _discovered; assert not list(_discovered(None))"],
+                           cwd=source, check=True, timeout=20)
+            (source / "ascendfirst/unreviewed.py").write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unreviewed"):
+                packager.payload()
 
     @unittest.skipUnless(os.name == "posix", "POSIX shell and signals required")
     def test_loopback(self):

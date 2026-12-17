@@ -6,9 +6,11 @@ import re
 import unicodedata
 from contextlib import nullcontext
 from itertools import zip_longest
+from pathlib import Path
 from typing import Protocol
 
 from .context import history_read as read_context_history
+from .feedback import ToolProblem
 from .history import source_kind, transcript
 from .store import decode, public_chat_row
 
@@ -26,7 +28,7 @@ _MESSAGE = re.compile(r"(?P<scope>[^/]+)/messages/(?P<seq>[1-9][0-9]*)(?:/result
 class Retriever(Protocol):
     """A backend returns authorized, ranked clip references for literal query branches."""
 
-    def search(self, query, *, scopes, kinds=None, limit=20, explicit=(), clip_chars=360):
+    def search(self, query, *, scopes, kinds=None, limit=20, explicit=(), clip_chars=360, owner_path=None):
         ...
 
 
@@ -183,11 +185,15 @@ class SearchIndex:
             raise ValueError("Invalid search scope or kind")
         return tuple(scope for scope in scopes if not _side(scope)), kinds
 
-    def _branch(self, term, tier, scopes, kinds):
+    def _branch(self, term, tier, scopes, kinds, owner_path=None):
         scope_sql = f"m.scope IN ({_slots(scopes)}) AND m.kind IN ({_slots(kinds)})"
         metadata = "CASE WHEN json_valid(m.norm) THEN m.norm ELSE '{}' END"
         updated = f"json_extract({metadata},'$.updated_at')"
         params = (*scopes, *kinds)
+        if owner_path is not None:
+            prefix = owner_path + "/"
+            scope_sql += " AND (m.owner=? OR substr(m.owner,1,?)=?)"
+            params += (owner_path, len(prefix), prefix)
         if tier == 1:
             sql = f"""SELECT m.*,m.norm AS metadata,-1 AS found_offset,'' AS found
                       FROM fragments m WHERE {scope_sql} AND m.offset=0
@@ -225,14 +231,16 @@ class SearchIndex:
                 return
             offset += len(rows)
 
-    def _explicit(self, ref, scopes, kinds):
+    def _explicit(self, ref, scopes, kinds, owner_path=None):
         if isinstance(ref, str):
             if len(ref) <= MAX_TERM:
-                yield from self._branch(_norm(ref).strip(), 1, scopes, kinds)
+                yield from self._branch(_norm(ref).strip(), 1, scopes, kinds, owner_path)
             return
         if not isinstance(ref, dict):
             raise ValueError("Explicit references must be IDs or search reference objects")
         if ref.get("scope") not in scopes or ref.get("kind") not in kinds or not isinstance(ref.get("owner"), str):
+            return
+        if owner_path is not None and ref["owner"] != owner_path and not ref["owner"].startswith(owner_path + "/"):
             return
         row = self.store.one("""SELECT *,norm AS metadata,-1 AS found_offset,'' AS found FROM fragments
                                WHERE kind=? AND scope=? AND owner=? AND offset=0""",
@@ -323,7 +331,7 @@ class SearchIndex:
         return {**ref, "locator": location,
                 "tier": tier, "title": meta["title"], "matched_terms": matches, "snippet": part[start:end]}
 
-    def search(self, query, *, scopes, kinds=None, limit=20, explicit=(), clip_chars=360):
+    def search(self, query, *, scopes, kinds=None, limit=20, explicit=(), clip_chars=360, owner_path=None):
         scopes, kinds = self._filters(scopes, kinds)
         if type(limit) is not int or not 0 <= limit <= 512 or type(clip_chars) is not int or not 1 <= clip_chars <= 4096:
             raise ValueError("Invalid search limit or excerpt length")
@@ -333,8 +341,9 @@ class SearchIndex:
         references = (explicit,) if isinstance(explicit, dict) else _sequence(explicit)
         if len(references) > MAX_QUERY_TERMS:
             raise ValueError("Too many explicit references")
-        tiers = [(0, [self._explicit(ref, scopes, kinds) for ref in references])]
-        tiers.extend((tier, [self._branch(_norm(term), tier, scopes, kinds) for term in terms]) for tier in (1, 2, 3))
+        tiers = [(0, [self._explicit(ref, scopes, kinds, owner_path) for ref in references])]
+        tiers.extend((tier, [self._branch(_norm(term), tier, scopes, kinds, owner_path) for term in terms])
+                     for tier in (1, 2, 3))
         hits, seen = [], set()
         for tier, branches in tiers:
             for row in (row for batch in zip_longest(*branches) for row in batch if row is not None):
@@ -394,6 +403,96 @@ class SearchIndex:
             raise KeyError("Message has no display content")
         return value
 
+    def _delegated_tool_in_project(self, row, tool_id, project_id):
+        # Resolve only the request that owns this receipt. Its arguments are
+        # authority checks, not part of the page returned to the recipient.
+        request = self.store.one("""SELECT body AS content,meta FROM messages
+                                  WHERE turn_id=? AND group_no=? AND role='assistant' AND seq<?
+                                  ORDER BY seq DESC LIMIT 1""", (row["turn_id"], row["group_no"], row["id"]))
+        if not request or not isinstance(tool_id, str):
+            return False
+        request = decode(request, ("content", "meta"))
+        if (request["meta"].get("intake") is not None or request["meta"].get("display_only") is not None
+                or not isinstance(request["content"], dict)):
+            return False
+        requests = request["content"].get("tool_calls") or ()
+        calls = [call for call in requests if isinstance(call, dict) and call.get("id") == tool_id]
+        if len(calls) != 1:
+            return False
+        name, args = calls[0].get("name"), calls[0].get("arguments")
+        if name != row["meta"].get("tool_name") or not isinstance(args, dict) or name in ("list_projects", "list_tickets"):
+            return False
+        if name == "workspace":
+            args = args.get("params")
+            if not isinstance(args, dict) or not (args.get("project_id") or args.get("ticket_id")):
+                return False
+        if args.get("project_id") is not None and args["project_id"] != project_id:
+            return False
+        if ticket_id := args.get("ticket_id"):
+            if not isinstance(ticket_id, str):
+                return False
+            ticket = self.store.one("SELECT project_id FROM tickets WHERE id=?", (ticket_id,))
+            if ticket is None or ticket["project_id"] != project_id:
+                return False
+        if root := args.get("root"):
+            if project_id is None or not isinstance(root, str):
+                return False
+            project = self.store.project(project_id)
+            if project is None or project["archived"]:
+                return False
+            path = Path(root).expanduser()
+            if path.is_absolute() and path != Path(project["root"]):
+                return False
+        return True
+
+    def delegated_message(self, locator, project_id, *, cursor=None, active_refs=None):
+        """Resolve one explicit reference, never the neighboring turns or a private intake."""
+        match = _MESSAGE.fullmatch(locator) if isinstance(locator, str) else None
+        if match is None or locator != f"router/messages/{match['seq']}":
+            raise ToolProblem("invalid_reference", "Expected a delegated router message.",
+                              "Pass one exact router/messages/... reference from this assignment.")
+        unavailable = ToolProblem("reference_unavailable", "This message is unavailable to the active assignment.",
+                                  "Use a supplied original reference from this project and current conversation.")
+        row = self.store.one("""SELECT m.seq AS id,m.turn_id,m.group_no,m.role,m.body AS content,m.meta,t.epoch,
+                                       json_extract(t.context,'$.origin') AS origin
+                                FROM messages m JOIN turns t ON m.turn_id=t.id
+                                WHERE m.seq=? AND json_extract(t.context,'$.scope')='router' AND t.status<>'pending'
+                                 AND t.epoch=coalesce((SELECT json_extract(value,'$') FROM settings
+                                                       WHERE key='history.epoch:router'),0)
+                                 AND CASE WHEN json_type(t.context,'$.effective_project_id') IS NOT NULL
+                                          THEN json_extract(t.context,'$.effective_project_id')
+                                          ELSE json_extract(t.context,'$.project_id') END IS ?""", (match["seq"], project_id))
+        if row is None or _side(row["origin"]):
+            raise unavailable
+        row = decode(row, ("content", "meta"))
+        if _side(row["meta"].get("origin")) or row["meta"].get("display_only") is not None:
+            raise unavailable
+        row = public_chat_row(row)
+        if row is None or source_kind(row["role"], row["meta"]) is None:
+            raise unavailable
+        body = row["content"] if isinstance(row["content"], dict) else {}
+        refs = {tuple(ref) for ref in (*row["meta"].get("memory_refs", ()), *body.get("memory_refs", ()))}
+        if refs and (active_refs is None or active_refs(refs) != refs):
+            raise unavailable
+        text = _messages_text(row["content"])
+        if not isinstance(text, str) or not text:
+            raise unavailable
+        if row["role"] == "tool" and not self._delegated_tool_in_project(row, body.get("tool_call_id"), project_id):
+            raise unavailable
+        item = {"role": row["role"], "content": self._clean(text)}
+        if row["role"] == "tool" and isinstance(body.get("tool_status"), str):
+            item["tool_status"] = self._clean(body["tool_status"])
+        content = _json(item)
+        revision = "delegated:" + _digest(_json([locator, row["epoch"], project_id, content]))
+        result = read_context_history([{"role": "user", "locator": locator, "content": content}], locator,
+                                      budget=4096, revision=revision, cursor=cursor, radius=0)
+        if (row["epoch"] != self.store.get_setting("history.epoch:router", 0)
+                or refs and active_refs(refs) != refs):
+            raise unavailable
+        if result.get("cursor"):
+            result["next_step"] = "Pass the same reference and the returned cursor to read the next page."
+        return result
+
     def history_read(self, locator, *, scopes, budget=4096, estimate=None, cursor=None, radius=None, tools=(),
                      intake_turn_id=None, protocol="openai_compatible"):
         scopes, _ = self._filters(scopes, None)
@@ -402,8 +501,17 @@ class SearchIndex:
             if isinstance(locator, dict):
                 locator = locator.get("source")
         match = _MESSAGE.fullmatch(locator) if isinstance(locator, str) else None
-        if match is None or match["scope"] not in scopes:
+        if match is None:
+            # A valid locator from a private consultation is scoped to that loop.
+            if isinstance(locator, str) and re.fullmatch(r"[\w:./-]+/[0-9a-f]{32}", locator):
+                raise KeyError("History locator is outside authorized scopes")
+            raise ToolProblem("invalid_locator", "Expected a history locator string or an object with source.",
+                              "Copy the returned locator directly, without JSON encoding or extra quotes.")
+        if match["scope"] not in scopes:
             raise KeyError("History locator is outside authorized scopes")
+        if isinstance(cursor, dict) and "source" in cursor and "revision" not in cursor:
+            raise ToolProblem("invalid_cursor", "A search excerpt is not a page cursor.",
+                              "Pass its locator alone. Only use cursor from a previous history_read page.")
         if radius is None:
             radius = cursor.get("radius", 1) if isinstance(cursor, dict) else 1
         if type(radius) is not int or not 0 <= radius <= 16:

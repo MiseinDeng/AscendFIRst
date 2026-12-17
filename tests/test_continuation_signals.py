@@ -3,7 +3,7 @@
 from copy import deepcopy
 import unittest
 
-from ascendfirst.continuation import evidence_basis, has_current_stage, review_request
+from ascendfirst.continuation import evidence_basis, has_current_stage, has_new_measurements, review_request
 from ascendfirst.eval import VERIFIED
 
 
@@ -68,6 +68,16 @@ class ContinuationSignals(unittest.TestCase):
         other_protocol = receipt("new-protocol", "source-B", paired=pair("original", -3),
                                  comparison_context_digest="protocol-2")
         self.assertNotEqual(evidence_basis(self.ticket, [*runs, other_protocol]), lost)
+
+    def test_a_new_magnitude_wakes_waiting_without_changing_the_review_class(self):
+        original = receipt("slight-gain", "source-B", paired=pair("original", 0.5),
+                           comparison_context_digest="same-conditions")
+        previous = [self.baseline, original]
+        repeat = {**original, "id": "same-gain", "eval_key": "new-receipt"}
+        changed = {**original, "id": "better-gain", "paired": pair("original", 30)}
+        self.assertFalse(has_new_measurements([*previous, repeat], {repeat["id"]}))
+        self.assertTrue(has_new_measurements([*previous, changed], {changed["id"]}))
+        self.assertEqual(evidence_basis(self.ticket, previous), evidence_basis(self.ticket, [*previous, changed]))
 
     def test_review_uses_the_first_receipt_for_each_stable_result(self):
         failed = receipt("compiler-error", "source-B", status="failed",

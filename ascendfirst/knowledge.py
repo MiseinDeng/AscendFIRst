@@ -18,14 +18,16 @@ from urllib.request import url2pathname
 
 from . import sdk_headers
 from .eval import VERIFIED, digest, run_command, ssh_client, ssh_route
-from .official_docs import OfficialDocs, RELEASE
+from .official_docs import OfficialDocs, REFERENCE, RELEASE
 from .store import new_id, now
 
 
 _SKILLS = "knowledge.skills"
+_METHODS = Path(__file__).resolve().parent / "operator_skills"
 _MOUNTS = "knowledge.mounts"
 _OFFICIAL_REFS = "knowledge.official_refs:"
 _REVISION = "knowledge.revision:"
+_TICKET_BACKFILL = "knowledge.ticket_backfill:"
 _IGNORED_DIRS = {".git", ".state", "__pycache__"}
 _IGNORED_FILES = {"model-secrets.json", "workspace.sqlite3", "workspace-v2.sqlite3"}
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -81,6 +83,26 @@ def _open_source(path):
     except BaseException:
         source.close()
         raise
+
+
+def _source_stamp(path):
+    entry = path.lstat()
+    return (entry.st_dev, entry.st_ino, entry.st_mode, entry.st_size, entry.st_mtime_ns,
+            entry.st_ctime_ns, getattr(entry, "st_reparse_tag", 0))
+
+
+def _sources_unchanged(stamps):
+    try:
+        return all(_source_stamp(path) == stamp for path, stamp in stamps.items())
+    except OSError:
+        return False
+
+
+def _regular_skill(path):
+    try:
+        return path.is_file() and path.resolve() == path
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _configuration(path):
@@ -197,7 +219,10 @@ def _remote_header_receipt(stdout, expected):
 
 
 def _skill_id(path):
-    return _digest(os.path.normcase(str(path)).encode("utf-8"))[:16]
+    # Built-in preferences survive reinstalling the package in a new location.
+    identity = ("operator:" + path.parent.name if path.parent.parent == _METHODS
+                else os.path.normcase(str(path)))
+    return _digest(identity.encode("utf-8"))[:16]
 
 
 def _skill_metadata(source, default):
@@ -226,6 +251,15 @@ def _skill_metadata(source, default):
     return {"name": (name if isinstance(name, str) and name.strip() else default)[:128],
             "description": description[:512] if isinstance(description, str) else "",
             "tags": [tag[:64] for tag in tags[:16] if isinstance(tag, str)] if isinstance(tags, list) else []}
+
+
+def private_skill_description(name, source):
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) or len(name) > 48:
+        raise ValueError("Choose a private Skill name in lowercase letters, digits and hyphens")
+    metadata = _skill_metadata(source, "")
+    if metadata["name"] != name or not metadata["description"].strip():
+        raise ValueError("Supply Skill front matter with the chosen name and a description")
+    return metadata["description"]
 
 
 def _git(directory, *args, **streams):
@@ -292,6 +326,7 @@ class Knowledge:
         self._lock = RLock()
         self._mount_lock = RLock()
         self._skill_cache = {}
+        self._indexed_methods = set()
 
     def _managed(self, *parts):
         path = self.library.joinpath(*parts)
@@ -342,23 +377,37 @@ class Knowledge:
             ("contract", contract_target.get("cann_version"))) if value and value != target.get("cann_version")}
         return target
 
-    def search_official(self, query, *, root=None, ticket_id=None, cann_version=None, product=None, limit=3):
+    def search_official(self, query=None, *, root=None, ticket_id=None, cann_version=None, product=None, limit=3,
+                        source="auto", path=None, revision=None, offset=None, cancel=None):
         if product is not None and (not isinstance(product, str) or len(product) > 120):
             raise ValueError("Use a short hardware product name")
         if cann_version is not None and not _cann_version(cann_version):
             raise ValueError("Use a declared CANN release version")
         target = self._documentation_target(root, ticket_id, cann_version, product)
+        # A comparison request has its own scope. Never mutate the measured or
+        # declared execution target used by local checks and formal evaluation.
+        lookup = {"cann_version": _cann_version(cann_version) or target.get("cann_version"),
+                  "product": product or target.get("product") or target.get("arch"),
+                  "source": "request" if cann_version else target["source"]}
+        context = {"target_evidence": target, "query_target": lookup}
         if target.get("offline"):
-            return {"status": "offline", "results": [], "target_evidence": target}
-        result = self.official.search(query, target, limit)
+            return {"status": "offline", "results": [], **context}
+        result = self.official.search(query, {**lookup, "edition": target.get("edition")}, limit,
+                                      source=source, path=path, revision=revision, offset=offset, cancel=cancel)
         if result["results"]:
+            query = result["query"]
             key = _OFFICIAL_REFS + (ticket_id or "workspace")
             with self.store.transaction() as db:
                 records = self.store.get_setting(key, {}, db=db)
-                for item in result["results"]:
-                    records.setdefault(item["reference"], {**item, "target_evidence": target, "query": query})
+                for item in reversed(result["results"]):
+                    previous = records.pop(item["reference"], {})
+                    aliases = dict.fromkeys([query, previous.get("query"), *previous.get("aliases", ())])
+                    # Keep history small. Full links and text live in the checked snapshot.
+                    record = {k: v for k, v in item.items() if k not in {"excerpt", "related_paths"}}
+                    records[item["reference"]] = {**record, **context, "query": query,
+                        "aliases": [s for s in aliases if s and s != query][:5]}
                 self.store.set_setting(key, records, db=db)
-        return {**result, "target_evidence": target}
+        return {**result, **context}
 
     def previous_official(self, ticket_id=None, query="", limit=16):
         if not isinstance(query, str) or len(query) > 96 or type(limit) is not int or not 1 <= limit <= 32:
@@ -367,14 +416,31 @@ class Knowledge:
             raise KeyError(ticket_id)
         records = self.store.get_setting(_OFFICIAL_REFS + (ticket_id or "workspace"), {})
         matching = (item for item in reversed(list(records.values()))
-                    if not query or any(query.casefold() in item[field].casefold() for field in ("title", "query")))
-        return {"results": list(islice(matching, limit))}
+                    if not query or any(query.casefold() in s.casefold() for s in
+                                        (item["title"], item["query"], *item.get("aliases", ()))))
+        return {"results": list(islice(matching, limit)), "source": "saved_documents",
+                "scope": ticket_id or "workspace", "online_search": False,
+                "optional_sources": self.official.optional_sources()}
 
-    def check_sdk_declaration(self, symbol, *, root=None, ticket_id=None):
+    def read_official(self, reference, start_line=1, max_lines=60, *, ticket_id=None):
+        """The content store is shared. The visible references are not."""
+        if not isinstance(reference, str) or not REFERENCE.fullmatch(reference):
+            raise ValueError("Use a reference returned by search_official_docs or list_official_docs")
+        if ticket_id is not None and not self.store.ticket(ticket_id):
+            raise KeyError(ticket_id)
+        records = self.store.get_setting(_OFFICIAL_REFS + (ticket_id or "workspace"), {})
+        if reference not in records:
+            raise KeyError("Document not saved in this scope. List the saved references in this scope.")
+        return self.official.read(reference, start_line, max_lines)
+
+    def check_sdk_declaration(self, symbol, *, root=None, ticket_id=None, allow_remote=True):
         if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z_]\w*(?:::[A-Za-z_]\w*){0,4}", symbol) or len(symbol) > 96:
             raise ValueError("Use an API identifier or a qualified symbol")
         target = self._documentation_target(root, ticket_id)
         if target.get("type") == "ssh" and ticket_id:
+            if not allow_remote:
+                return {"status": "remote_sdk_not_authorized", "matches": [], "target_evidence": target,
+                        "reason": "Remote SDK inspection requires an assignment with execution access."}
             ssh_target = _verified_ssh_target(self.store, self.store.ticket(ticket_id))
             if ssh_target is not None:
                 return self._check_remote_sdk(symbol, ssh_target, target)
@@ -418,27 +484,36 @@ class Knowledge:
         receipt = _remote_header_receipt(result.get("stdout", ""), expected)
         return {**evidence, **(receipt or {"status": "remote_sdk_unavailable"})}
 
-    def _tree(self, directory, *, staged=False):
+    def _tree(self, directory, *, staged=False, stamps=None):
         def fail(error):
             raise error
 
+        if stamps is not None:
+            stamps[directory] = _source_stamp(directory)
         for folder, directories, files in os.walk(directory, onerror=fail, followlinks=False):
             parent = Path(folder)
             directories[:] = sorted(name for name in directories if name.casefold() not in _IGNORED_DIRS
                                     and (parent / name).resolve() == parent / name
                                     and (staged or not self._private(parent / name)))
+            if stamps is not None:
+                # Record names before os.walk enumerates each child directory.
+                for name in directories:
+                    child = parent / name
+                    stamps[child] = _source_stamp(child)
             for name in sorted(files):
                 path = parent / name
                 if (not _ignored(name) and path.is_file() and path.resolve() == path
                         and (staged or not self._private(path))):
                     yield path
 
-    def _stage_tree(self, source, destination):
-        for path in self._tree(source):
+    def _stage_tree(self, source, destination, *, stamps=None):
+        for path in self._tree(source, stamps=stamps):
             relative = path.relative_to(source)
             _relative(relative.as_posix())
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
+            if stamps is not None:
+                stamps[path] = _source_stamp(path)
             with _open_source(path) as input_file, target.open("xb") as output_file:
                 shutil.copyfileobj(input_file, output_file)
 
@@ -454,6 +529,15 @@ class Knowledge:
             except UnicodeError:
                 pass
         return files, texts
+
+    def _index_revision(self, kind, header, files, texts, db):
+        for relative, body in texts.items():
+            name = f"{header['prefix']}/{relative}"
+            title = header["name"] if kind == "skill" and relative == "SKILL.md" else PurePosixPath(relative).name
+            self.index.replace(kind, header["scope"], name, header["revision"], body, title=title,
+                               anchors=header.get("tags", ()) if kind == "skill" else (),
+                               locator={"path": name, "relative": relative}, digest=files[relative]["digest"],
+                               updated_at=header.get("updated_at"), db=db)
 
     def _publish_revision(self, kind, header, staged, files, texts, *, setting=None):
         identity = header["id"]
@@ -475,14 +559,13 @@ class Knowledge:
             previous = self.store.get_setting(revision_key, db=db)
             if previous is None:
                 record = {"header": header, "files": files}
+                # Merely opening a temporary chat or listing skills must not
+                # populate the search index with every packaged method.
+                if header.get("builtin"):
+                    record["index_pending"] = True
+                else:
+                    self._index_revision(kind, header, files, texts, db)
                 self.store.set_setting(revision_key, record, db=db)
-                for relative, body in texts.items():
-                    name = f"{header['prefix']}/{relative}"
-                    title = header["name"] if kind == "skill" and relative == "SKILL.md" else PurePosixPath(relative).name
-                    self.index.replace(kind, scope, name, revision, body, title=title,
-                                       anchors=header.get("tags", ()) if kind == "skill" else (),
-                                       locator={"path": name, "relative": relative}, digest=files[relative]["digest"],
-                                       updated_at=header.get("updated_at"), db=db)
             elif previous["files"] != files or previous["header"]["prefix"] != header["prefix"]:
                 raise ValueError("Knowledge revision aliases different immutable content")
             if setting is not None:
@@ -503,62 +586,102 @@ class Knowledge:
         if root is not None:
             folders.extend(root / folder for folder in ("skills", ".agents/skills", ".ascendfirst/skills"))
         for folder in folders:
-            if folder.resolve() == folder and not self._private(folder):
-                candidates.update(path for path in folder.glob("*/SKILL.md") if path.resolve() == path)
-        return sorted((path for path in candidates if path.is_file() and path.resolve() == path
+            try:
+                if folder.resolve() == folder and not self._private(folder):
+                    candidates.update(folder.glob("*/SKILL.md"))
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return sorted((path for path in candidates if _regular_skill(path)
                        and not self._private(path)), key=lambda p: os.path.normcase(str(p)))
 
-    def _freeze_skill(self, path, enabled, *, refresh=False):
+    def _freeze_skill(self, path, enabled, *, refresh=False, check_attachments=False):
         with _open_source(path) as stream:
             source = stream.read()
         source.decode("utf-8")
         content_digest = _digest(source)
-        cached = self._skill_cache.get(path)
-        if not refresh and cached is not None and cached["content_digest"] == content_digest:
-            return {**cached, "enabled": enabled}
+        if not refresh and path in self._skill_cache:
+            cached, stamps = self._skill_cache[path]
+            if cached["content_digest"] == content_digest and (not check_attachments or _sources_unchanged(stamps)):
+                return {**cached, "enabled": enabled}
         skill_id = _skill_id(path)
         metadata = _skill_metadata(source, path.parent.name)
         prefix = f"skills/{skill_id}"
         self._managed().mkdir(parents=True, exist_ok=True)
+        stamps = {}
         with TemporaryDirectory(dir=self.library) as temporary:
             staged = Path(temporary) / "files"
             staged.mkdir()
-            self._stage_tree(path.parent, staged)
+            self._stage_tree(path.parent, staged, stamps=stamps)
             files, texts = self._prepare(staged)
-            if files.get("SKILL.md", {}).get("digest") != content_digest:
+            if files.get("SKILL.md", {}).get("digest") != content_digest or not _sources_unchanged(stamps):
                 raise ValueError("Skill source changed during capture")
             header = {"id": skill_id, "path": str(path), "prefix": prefix, "virtual_path": prefix + "/SKILL.md",
                       "enabled": enabled, "metadata": metadata, **metadata, "digest": content_digest,
                       "content_digest": content_digest, "updated_at": now(),
                       "resolved_revision": _digest(_json(files).encode("utf-8"))}
+            if path.parent.parent == _METHODS:
+                header["builtin"] = True
             frozen = self._publish_revision("skill", header, staged, files, texts)
-        self._skill_cache[path] = frozen
+        self._skill_cache[path] = frozen, stamps
         return frozen
+
+    def _disabled_skill(self, path, skill_id, override):
+        if cached := self._skill_cache.get(path):
+            return {**cached[0], "enabled": False}
+        scope = override.get("scope")
+        record = self.store.get_setting(_REVISION + scope) if isinstance(scope, str) else None
+        if record and record["header"]["id"] == skill_id:
+            return {**record["header"], "enabled": False}
+        prefix = "skills/" + skill_id
+        return {"id": skill_id, "path": str(path), "prefix": prefix, "virtual_path": prefix + "/SKILL.md",
+                "name": path.parent.name, "description": "", "enabled": False,
+                **({"builtin": True} if path.parent.parent == _METHODS else {})}
+
+    def _discover(self, candidates, saved, *, check_attachments=False, enabled_only=False):
+        result = []
+        for path in candidates:
+            skill_id = _skill_id(path)
+            override = saved.get(skill_id, {})
+            if override.get("deleted"):
+                continue
+            if not override.get("enabled", True):
+                if not enabled_only:
+                    result.append(self._disabled_skill(path, skill_id, override))
+                continue
+            try:
+                skill = self._freeze_skill(path, True, check_attachments=check_attachments)
+            except (OSError, ValueError):
+                continue
+            result.append(skill)
+        return result
 
     def discover(self, project_root=None, *, seen=None):
         """Return stable catalog metadata. Only full body reads consume the caller's seen set."""
         root = self._project(project_root)
         with self._lock:
             saved = self.store.get_setting(_SKILLS, {})
-            result = []
-            for path in self._skill_candidates(root, saved):
-                override = saved.get(_skill_id(path), {})
-                if override.get("deleted"):
-                    continue
-                try:
-                    skill = self._freeze_skill(path, override.get("enabled", True))
-                except (OSError, ValueError):
-                    continue
-                result.append(skill)
-            return result
+            return self._discover(self._skill_candidates(root, saved), saved)
 
     def skills(self, root=None, *, snapshot=None, seen=None):
         return self.discover(root, seen=seen) if snapshot is None else self._selection(snapshot, "skills")
+
+    def _methods(self, saved, *, check_attachments=False, enabled_only=False):
+        paths = sorted(path for path in _METHODS.glob("*/SKILL.md") if _regular_skill(path))
+        return self._discover(paths, saved, check_attachments=check_attachments, enabled_only=enabled_only)
+
+    def operator_skills(self, root=None, *, snapshot=None):
+        """On-demand methods use the same archive as user skills, never the fixed prompt."""
+        if snapshot is not None:
+            return self._selection(snapshot, "operator_skills") if "operator_skills" in snapshot else []
+        with self._lock:
+            return self._methods(self.store.get_setting(_SKILLS, {}))
 
     def add_skill(self, path):
         path = _directory(path)
         if path.is_dir():
             path = path / "SKILL.md"
+        if path.is_relative_to(_METHODS):
+            raise ValueError("Built-in operator skills are already in the catalog")
         if path.name != "SKILL.md" or not path.is_file() or path.resolve() != path or self._private(path):
             raise ValueError("The skill must point to a readable SKILL.md outside private workspace state")
         with self._lock:
@@ -566,24 +689,50 @@ class Knowledge:
             skill_id = _skill_id(path)
             enabled = saved.get(skill_id, {}).get("enabled", True)
             skill = self._freeze_skill(path, enabled, refresh=True)
-            saved[skill_id] = {"path": str(path), "enabled": enabled, "mounted": True}
+            saved[skill_id] = {"path": str(path), "enabled": enabled, "mounted": True, "scope": skill["scope"]}
             self.store.set_setting(_SKILLS, saved)
             return skill
+
+    def create_private_skill(self, name, source):
+        private_skill_description(name, source)
+        folder = self.skill_directory / f"private-{name}"
+        path = folder / "SKILL.md"
+        with self._lock, TemporaryDirectory(dir=self.state_dir) as temporary:
+            if self.skill_directory.resolve() != self.skill_directory or os.path.lexists(folder):
+                raise FileExistsError("A private Skill with this name already exists")
+            self.skill_directory.mkdir(exist_ok=True)
+            staged = Path(temporary) / "skill"
+            staged.mkdir()
+            (staged / "SKILL.md").write_bytes(source)
+            staged.rename(folder)
+            try:
+                return self._freeze_skill(path, enabled=True, refresh=True)
+            except BaseException:
+                self._skill_cache.pop(path, None)
+                path.unlink()
+                folder.rmdir()
+                raise
 
     def toggle_skill(self, skill_id, enabled, root=None):
         if type(enabled) is not bool:
             raise ValueError("Skill enabled must be boolean")
         with self._lock:
-            skill = next((entry for entry in self.discover(root) if entry["id"] == skill_id), None)
+            skill = next((entry for entry in (*self.discover(root), *self.operator_skills())
+                          if entry["id"] == skill_id), None)
             if skill is None:
                 raise KeyError(skill_id)
             saved = self.store.get_setting(_SKILLS, {})
-            saved.setdefault(skill_id, {"path": skill["path"]})["enabled"] = enabled
+            override = saved.setdefault(skill_id, {"path": skill["path"]})
+            override["enabled"] = enabled
+            if skill.get("scope"):
+                override["scope"] = skill["scope"]
             self.store.set_setting(_SKILLS, saved)
             return {**skill, "enabled": enabled}
 
     def delete_skill(self, skill_id, root=None):
         with self._lock:
+            if any(entry["id"] == skill_id for entry in self.operator_skills()):
+                raise ValueError("Built-in skills can be disabled with toggle_skill")
             saved = self.store.get_setting(_SKILLS, {})
             skill = next((entry for entry in self.discover(root) if entry["id"] == skill_id), None)
             if skill is None and (skill_id not in saved or saved[skill_id].get("deleted")):
@@ -594,9 +743,9 @@ class Knowledge:
             self.store.set_setting(_SKILLS, saved)
             return True
 
-    def mounts(self):
+    def mounts(self, *, db=None):
         mounts = []
-        for entry in self.store.get_setting(_MOUNTS, {}).values():
+        for entry in self.store.get_setting(_MOUNTS, {}, db=db).values():
             # An existing declaration without a revision can be explicitly refreshed.
             mounts.append({"mount_id": entry["id"], "source_type": "git" if entry.get("url") else "local",
                            "source_location": entry.get("url") or entry["path"], "requested_ref": entry.get("ref"),
@@ -714,34 +863,123 @@ class Knowledge:
     def capture(self, root=None):
         root = self._project(root)
         with self._lock:
-            return {"version": 1, "project_root": str(root) if root is not None else None,
-                    "skills": self.skills(root), "mounts": [mount for mount in self.mounts()
-                                                         if mount.get("enabled") and mount.get("scope")]}
+            saved = self.store.get_setting(_SKILLS, {})
+            skills = self._discover(self._skill_candidates(root, saved), saved, check_attachments=True)
+            methods = self._methods(saved, check_attachments=True)
+            return self._snapshot(root, skills, self._enabled_mounts(), methods)
 
     snapshot = capture
+
+    @staticmethod
+    def _snapshot(root, skills, mounts, methods):
+        return {"version": 1, "project_root": str(root) if root is not None else None,
+                "skills": [item for item in skills if item.get("scope")], "mounts": mounts,
+                "operator_skills": [{key: item[key] for key in ("id", "scope", "enabled")}
+                                    for item in methods if item.get("scope")]}
+
+    def _enabled_mounts(self, *, db=None):
+        return [mount for mount in self.mounts(db=db) if mount.get("enabled") and mount.get("scope")]
+
+    def _prepare_ticket_snapshot(self, root):
+        """Preload an exact root already authorized by the ticket action, even before registration."""
+        if not root.is_absolute() or root.resolve(strict=True) != root or root.is_relative_to(self.state_dir):
+            raise ValueError("Ticket skill discovery requires a verified project root outside workspace state")
+        with self._lock:
+            saved = self.store.get_setting(_SKILLS, {})
+            candidates = self._skill_candidates(root, saved)
+            skills = self._discover(candidates, saved, check_attachments=True, enabled_only=True)
+            methods = self._methods(saved, check_attachments=True, enabled_only=True)
+            stamps = {skill["scope"]: self._skill_cache[Path(skill["path"])][1] for skill in (*skills, *methods)}
+            return self._snapshot(root, skills, self._enabled_mounts(), methods), stamps
+
+    def _available_ticket_snapshot(self, snapshot, stamps, *, db):
+        # Optional catalog entries may disappear during capture. Keep the checked
+        # selection and never widen it by discovering new sources in this transaction.
+        saved = self.store.get_setting(_SKILLS, {}, db=db)
+        mount_scopes = {mount["scope"] for mount in self._enabled_mounts(db=db)}
+
+        def still_available(item):
+            override = saved.get(item["id"], {})
+            return (override.get("enabled", True) and not override.get("deleted")
+                    and _sources_unchanged(stamps[item["scope"]]))
+
+        return {**snapshot,
+                "skills": [item for item in snapshot["skills"] if still_available(item)],
+                "operator_skills": [item for item in snapshot["operator_skills"] if still_available(item)],
+                "mounts": [item for item in snapshot["mounts"] if item["scope"] in mount_scopes]}
+
+    def _backfill_ticket_snapshot(self, ticket_id, authorized_ticket):
+        """Bind a current selection once without changing the ticket or its revision."""
+        key = _TICKET_BACKFILL + ticket_id
+
+        def with_snapshot(ticket, root, record):
+            snapshot = record.get("snapshot") if isinstance(record, dict) else None
+            if (not isinstance(snapshot, dict) or record.get("grant_id") != ticket["grant_id"]
+                    or record.get("project_id") != ticket["project_id"] or snapshot.get("project_root") != str(root)):
+                raise ValueError("The recovered knowledge snapshot belongs to a different project or authorization")
+            spec = {**ticket["spec"], "knowledge_snapshot": snapshot}
+            return {**ticket, "spec": spec, "options": spec.get("options", spec)}
+
+        with self._lock:
+            ticket, root = authorized_ticket()
+            if root is None:
+                return ticket
+            if (record := self.store.get_setting(key)) is not None:
+                return with_snapshot(ticket, root, record)
+            snapshot, source = self._prepare_ticket_snapshot(root)
+            snapshot.update(capture_source="current_authorized_project_backfill", captured_at=now())
+            with self.store.transaction() as db:
+                current, current_root = authorized_ticket(db=db)
+                if current_root is None:
+                    return current
+                if (record := self.store.get_setting(key, db=db)) is not None:
+                    return with_snapshot(current, current_root, record)
+                if ((current["project_id"], current["grant_id"], current_root)
+                        != (ticket["project_id"], ticket["grant_id"], root)):
+                    raise ValueError("The ticket authorization changed before the knowledge snapshot was recovered")
+                snapshot = self._available_ticket_snapshot(snapshot, source, db=db)
+                record = {"grant_id": current["grant_id"], "project_id": current["project_id"], "snapshot": snapshot}
+                self.store.set_setting(key, record, expected_version=0, db=db)
+                return with_snapshot(current, current_root, record)
 
     def _selection(self, snapshot, key):
         if not isinstance(snapshot, dict) or snapshot.get("version") != 1 or not isinstance(snapshot.get(key), list):
             raise ValueError("Invalid knowledge snapshot")
         selection = []
-        kind = "skill" if key == "skills" else "knowledge"
+        kind = "knowledge" if key == "mounts" else "skill"
         for entry in snapshot[key]:
             if (not isinstance(entry, dict) or not isinstance(entry.get("scope"), str)
                     or not entry["scope"].startswith(kind + ":") or type(entry.get("enabled")) is not bool):
                 raise ValueError("Invalid knowledge snapshot source")
             record = self.store.get_setting(_REVISION + entry["scope"])
             if record is None or record["header"]["id"] != entry.get("id"):
-                raise ValueError("Knowledge snapshot revision is unavailable")
+                continue
             selection.append({**record["header"], "enabled": entry["enabled"]})
         return selection
 
     def _visible(self, root, snapshot):
         skills = self.skills(root, snapshot=snapshot)
         mounts = self.mounts() if snapshot is None else self._selection(snapshot, "mounts")
-        return [entry for entry in [*skills, *mounts] if entry.get("enabled") and entry.get("scope")]
+        methods = self.operator_skills(snapshot=snapshot)
+        return [entry for entry in (*skills, *mounts, *methods) if entry.get("enabled") and entry.get("scope")]
 
     def scopes(self, root=None, *, snapshot=None):
-        return [entry["scope"] for entry in self._visible(root, snapshot)]
+        entries = self._visible(root, snapshot)
+        pending = [entry["scope"] for entry in entries
+                   if entry.get("builtin") and entry["scope"] not in self._indexed_methods]
+        if pending:
+            with self.store.transaction() as db:
+                for scope in pending:
+                    record = self.store.get_setting(_REVISION + scope, db=db)
+                    if record.pop("index_pending", False):
+                        header, files = record["header"], record["files"]
+                        archive = Path(header["archive"])
+                        texts = {rel: self._raw(archive.joinpath(*_relative(rel).parts), info["digest"])
+                                 for rel, info in files.items() if rel.endswith(".md")}
+                        self._index_revision("skill", header, files, texts, db)
+                        self.store.set_setting(_REVISION + scope, record, db=db)
+            self._indexed_methods.update(pending)
+        return [entry["scope"] for entry in entries]
 
     def _files(self, root, snapshot):
         for header in self._visible(root, snapshot):
@@ -797,11 +1035,13 @@ class Knowledge:
             return {**result, "content": "".join(lines[start_line - 1:end])}
         raise KeyError(path)
 
-    def search(self, query, root=None, limit=30, *, snapshot=None):
+    def search(self, query, root=None, limit=30, *, snapshot=None, path="."):
         if not query or limit <= 0:
             return []
         scopes = self.scopes(root, snapshot=snapshot)
-        hits = self.index.search(query, scopes=scopes, kinds=("skill", "knowledge"), limit=min(512, limit * 4))
+        path_filter = {} if path in ("", ".") else {"owner_path": _relative(path).as_posix()}
+        hits = self.index.search(query, scopes=scopes, kinds=("skill", "knowledge"), limit=min(512, limit * 4),
+                                 **path_filter)
         results, seen = [], set()
         for hit in hits:
             locator = hit["locator"]

@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import math
@@ -13,9 +14,50 @@ from unittest.mock import Mock, patch
 
 from ascendfirst import delivery as archives
 from ascendfirst.actions import ExecutionGrant
-from ascendfirst.eval import Evaluator, Probe, ProjectContract, compare_paired, device_lock, run_command, safe_path, terminate
+from ascendfirst.eval import (Evaluator, Probe, ProjectContract, compare_paired, device_lock, publish_snapshot,
+                              run_command, safe_path, terminate)
 from ascendfirst.feedback import ToolProblem, run_diagnostic
 from ascendfirst.store import Store
+
+
+class SnapshotPublicationTests(unittest.TestCase):
+    def test_transient_windows_errors_retry_the_same_move_and_other_errors_propagate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, target = Path(temporary) / "staged", Path(temporary) / "draft"
+            source.mkdir()
+            for code, attempts in ((5, 4), (32, 4), (33, 4), (3, 1), (None, 1)):
+                with self.subTest(code=code):
+                    failure = PermissionError("rename fixture")
+                    if code is not None:
+                        failure.winerror = code
+                    with (patch.object(Path, "rename", side_effect=failure) as rename,
+                          patch("ascendfirst.eval.time.sleep") as delay,
+                          self.assertRaises(PermissionError) as caught):
+                        publish_snapshot(source, target)
+                    self.assertIs(caught.exception, failure)
+                    self.assertEqual(rename.call_count, attempts)
+                    self.assertEqual(delay.call_count, attempts - 1)
+                    self.assertTrue(source.is_dir())
+                    self.assertFalse(target.exists())
+
+    def test_retry_preserves_a_destination_created_while_waiting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, target = Path(temporary) / "staged", Path(temporary) / "draft"
+            source.mkdir()
+            failure = PermissionError("sharing violation fixture")
+            failure.winerror = 32
+
+            def publish_during_wait(_):
+                target.mkdir()
+                (target / "original.txt").write_text("keep me", encoding="utf-8")
+
+            with (patch.object(Path, "rename", side_effect=failure) as rename,
+                  patch("ascendfirst.eval.time.sleep", side_effect=publish_during_wait),
+                  self.assertRaises(FileExistsError)):
+                publish_snapshot(source, target)
+            rename.assert_called_once()
+            self.assertEqual((target / "original.txt").read_text(encoding="utf-8"), "keep me")
+            self.assertTrue(source.is_dir())
 
 
 class EvaluationTests(unittest.TestCase):
@@ -55,6 +97,27 @@ Path(sys.argv[1]).write_text(json.dumps({
         contract.save()
         grant = ExecutionGrant.freeze(contract, {"max_evals": 10, "max_physical_runs": 60}, exclude=self.store.state_dir)
         return self.store.create_ticket(self.project["id"], goal, {"execution_grant": grant.as_dict()}, status="running")["id"]
+
+    def test_checkout_publishes_after_transient_windows_rename_failure(self):
+        ticket = self.ticket()
+        real_rename = Path.rename
+        checkouts = []
+
+        def rename(source, target):
+            if source.name == "checkout":
+                checkouts.append((source, target))
+                if len(checkouts) == 1:
+                    problem = PermissionError("Windows access denied fixture")
+                    problem.winerror = 5
+                    raise problem
+            return real_rename(source, target)
+
+        with patch.object(Path, "rename", new=rename):
+            draft = self.evaluator.prepare(ticket)
+        self.assertEqual(len(checkouts), 2)
+        self.assertEqual(checkouts[0], checkouts[1])
+        self.assertEqual((draft / self.kernel.name).read_bytes(), self.kernel.read_bytes())
+        self.assertEqual(len(self.store.runs(ticket)), 1)
 
     def test_developer_can_instrument_one_build_without_touching_the_draft_or_claiming_a_win(self):
         self.data["stages"] = {
@@ -118,12 +181,20 @@ Path(sys.argv[1]).write_text(json.dumps({
         with self.assertRaises(KeyError):
             self.evaluator.export_delivery_zip(ticket_id)
         with self.store.transaction() as db:
-            prepared.publish(db, self.store.ticket(ticket_id, db=db))
-        with zipfile.ZipFile(io.BytesIO(self.evaluator.export_delivery_zip(ticket_id))) as archive:
+            published, _ = prepared.publish(db, self.store.ticket(ticket_id, db=db))
+        content = self.evaluator.export_delivery_zip(ticket_id)
+        self.assertEqual(hashlib.sha256(content).hexdigest(), published["digest"])
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
             self.assertEqual(archive.read(f"source/{self.kernel.name}"), (author / self.kernel.name).read_bytes())
             self.assertIn(b"+SPEED = 150", archive.read("champion.diff"))
             delivery = json.loads(archive.read("evaluation.json"))
             self.assertEqual(delivery["ticket"]["goal"], "保持接口不变")
+            for record in (delivery["champion"], delivery["champion"]["manifest"], delivery["manifest"]):
+                self.assertEqual(record["source_dir"], "source")
+            exported_manifest = {**result["manifest"], "source_dir": "source"}
+            self.assertEqual(delivery["manifest"], exported_manifest)
+            self.assertEqual(delivery["champion"], {**result, "manifest": exported_manifest, "source_dir": "source"})
+        self.assertEqual(self.store.run(result["id"]), result)
         self.assertEqual(self.kernel.read_text(encoding="utf-8"), "SPEED = 100\n")
 
     def test_protected_changes_before_and_during_eval(self):
@@ -176,6 +247,21 @@ Path(sys.argv[1]).write_text(json.dumps({
 
 
 class ProcessAndPairTests(unittest.TestCase):
+    def test_initializing_a_new_lock_cannot_race_a_status_reader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "first.lock"
+            path.touch()
+            with device_lock(path, inspect=True):
+                with self.assertRaises(InterruptedError):
+                    with device_lock(path, cancel=lambda: True):
+                        self.fail("cancelled owner entered the critical section")
+                self.assertEqual(path.stat().st_size, 0)
+            with device_lock(path):
+                with self.assertRaises(BlockingIOError):
+                    with device_lock(path, inspect=True):
+                        self.fail("observer entered during evaluation")
+            self.assertEqual(path.read_bytes(), b"\0")
+
     def test_device_locks_exclude_and_cancel_waiters(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "device.lock"

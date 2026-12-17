@@ -6,8 +6,9 @@ import json
 import math
 import os
 import re
+import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
@@ -17,11 +18,14 @@ from pathlib import Path
 from socket import EAI_AGAIN, gaierror
 from ssl import SSLEOFError, SSLZeroReturnError
 from tempfile import NamedTemporaryFile
-from threading import RLock
+from threading import BoundedSemaphore, Event, Lock, RLock, Thread
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 from weakref import WeakKeyDictionary
 
+from . import provider_accounts as accounts
 from .history import latest_tool_group_start
+from .provider_sse import event_data
 
 
 _LOCK = RLock()
@@ -30,7 +34,7 @@ _REQUEST_LIMIT = 8 * 1024 * 1024
 _PROFILE_FIELDS = {
     "id", "name", "protocol", "base_url", "model", "api_key_env", "streaming",
     "timeout_seconds", "max_tokens", "thinking_mode", "thinking_budget",
-    "reasoning_effort", "stream_usage", "context_window", "hot_cap", "capabilities",
+    "reasoning_effort", "reasoning_efforts", "stream_usage", "context_window", "hot_cap", "capabilities",
 }
 _PRIVATE_BLOCKS = {"thinking", "redacted_thinking"}
 _OPENAI_STOPS = {"stop", "tool_calls"}
@@ -40,7 +44,46 @@ _STREAM_RETRY_CODES = {"rate_limit", "rate_limit_error", "rate_limit_exceeded", 
 _OPTIONAL = {"max_completion_tokens", "stream_options", "reasoning_effort", "thinking", "cache_control"}
 _CACHE = {"type": "ephemeral"}
 _INTERRUPT_POLL = 0.05
+_REQUEST_START_SLOTS = BoundedSemaphore(4)
 _NETWORK_RETRY_ERRNOS = {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH}
+
+
+@dataclass(frozen=True)
+class ModelSelection:
+    """An invocation choice, separate from a saved model's default."""
+
+    id: str
+    effort: str
+
+
+def select_effort(model_id, effort=None):
+    return model_id if effort is None else ModelSelection(model_id, effort)
+
+
+def _effort_options(profile, data):
+    if not {"reasoning_efforts", "reasoning_effort"}.intersection(data):
+        return
+    levels = profile.get("reasoning_efforts")
+    default = profile.get("reasoning_effort")
+    if levels is not None and (not isinstance(levels, list) or len(levels) > 16):
+        raise ValueError("每个模型最多设置 16 个推理强度。")
+    for value in (levels or []) + ([] if default is None else [default]):
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,39}", value):
+            raise ValueError("请填写有效的推理强度。")
+    if levels and len(set(levels)) != len(levels):
+        raise ValueError("推理强度不能重复。")
+    if default and levels is not None and default not in levels:
+        raise ValueError("默认强度必须在该模型的可选范围内。")
+    if not levels:
+        profile.pop("reasoning_efforts", None)
+    if default is None:
+        profile.pop("reasoning_effort", None)
+
+
+def _with_effort(profile, effort):
+    if not isinstance(effort, str) or effort not in (profile.get("reasoning_efforts") or []):
+        raise ValueError("该模型没有启用此推理强度，请重新选择。")
+    return {**profile, "reasoning_effort": effort}
 
 
 class ProviderError(RuntimeError):
@@ -79,6 +122,7 @@ class PreparedRequest:
     purpose: str
     conversation: str | None = None
     epoch: int | None = None
+    credential_ref: str | None = field(default=None, repr=False)
 
     @property
     def wire_payload(self):
@@ -101,6 +145,7 @@ class _DispatchBudget:
     cancel: Callable[[], bool] | None = None
     remaining: int = 3
     usage_observer: Callable[[dict], None] | None = None
+    text_observer: Callable[[str | None], None] | None = None
 
     def take(self):
         seconds = self.checkpoint()
@@ -238,7 +283,7 @@ def _write_json(path, value):
 def _argument_problem(value, schema, field="arguments"):
     """Report one actionable mismatch using only field names from our local schema."""
     if type(schema) is bool:
-        return None if schema else f"{field} is not allowed"
+        return None if schema else _issue("not_allowed", field, f"{field} is not allowed")
     kinds = {
         "object": lambda v: isinstance(v, dict), "array": lambda v: isinstance(v, list),
         "string": lambda v: isinstance(v, str), "integer": lambda v: type(v) is int,
@@ -248,29 +293,54 @@ def _argument_problem(value, schema, field="arguments"):
     if "type" in schema:
         allowed = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
         if not any(kind in kinds and kinds[kind](value) for kind in allowed):
-            return f"{field} must be {' or '.join(allowed)}"
+            return _issue("type", field, f"{field} must be {' or '.join(allowed)}", expected_types=allowed)
     if "enum" in schema and value not in schema["enum"]:
-        return f"{field} must be one of " + json.dumps(schema["enum"], ensure_ascii=False)[:280]
+        choices = [item for item in schema["enum"][:12]
+                   if type(item) in (bool, int, float, type(None)) or isinstance(item, str) and len(item) <= 80]
+        error = f"{field} must use a declared value"
+        if choices:
+            error += ". Allowed values: " + json.dumps(choices, ensure_ascii=False)[:200]
+        return _issue("enum", field, error, allowed_values=choices)
+    if type(value) in (int, float):
+        bounds = (("minimum", lambda v, m: v >= m, "at least"),
+                  ("maximum", lambda v, m: v <= m, "at most"),
+                  ("exclusiveMinimum", lambda v, m: v > m, "greater than"),
+                  ("exclusiveMaximum", lambda v, m: v < m, "less than"))
+        for key, valid, relation in bounds:
+            if key in schema and not valid(value, schema[key]):
+                return _issue("range", field, f"{field} must be {relation} {schema[key]}",
+                              limits={bound: schema[bound] for bound, _, _ in bounds if bound in schema})
     if isinstance(value, dict):
         properties = schema.get("properties", {})
-        for name in schema.get("required", ()):
-            if name not in value:
-                return f"Missing {field}.{name}"
-        for key, item in value.items():
+        missing = [name for name in schema.get("required", ()) if name not in value]
+        if missing:
+            name = missing[0]
+            position = next((index for index, key in enumerate(value, 1)
+                             if key not in properties and len(key) <= 64 and difflib.get_close_matches(key, [name])), None)
+            repair = {"key_position": position, "suggestions": [name]} if position else {}
+            return _issue("missing_field", f"{field}.{name}", f"Missing {field}.{name}",
+                          required_fields=missing[:12], **repair)
+        for index, (key, item) in enumerate(value.items(), 1):
             if key in properties:
                 problem = _argument_problem(item, properties[key], f"{field}.{key}")
                 if problem:
                     return problem
             elif schema.get("additionalProperties") is False:
-                allowed = ", ".join(properties) or "(none)"
-                unexpected = f".{key}" if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,63}", key) else ""
-                return f"Unexpected field in {field}{unexpected}. Allowed fields are {allowed}"
+                allowed = list(properties)[:12]
+                suggestions = difflib.get_close_matches(key, properties, n=2) if len(key) <= 64 else []
+                return _issue("unexpected_field", field,
+                              f"Unexpected field in {field}. Allowed fields are {', '.join(allowed) or '(none)'}",
+                              key_position=index, allowed_fields=allowed, suggestions=suggestions)
     if isinstance(value, list) and "items" in schema:
         for index, item in enumerate(value):
             problem = _argument_problem(item, schema["items"], f"{field}[{index}]")
             if problem:
                 return problem
     return None
+
+
+def _issue(kind, field, error, **details):
+    return {"error": error, "argument_issues": [{"kind": kind, "field": field, **details}]}
 
 
 def _matches(value, schema):
@@ -309,10 +379,28 @@ def _tool_call(call_id, name, arguments, schemas):
 def _call_problem(call, schemas):
     name = call["name"]
     if name not in schemas:
-        suggestions = difflib.get_close_matches(name, schemas, n=2)
+        suggestions = difflib.get_close_matches(name, schemas, n=2) if len(name) <= 128 else []
         suffix = f" Closest available: {', '.join(suggestions)}" if suggestions else ""
-        return "Unknown tool. Select one of the currently declared tools." + suffix
-    return call.get("argument_error") or _argument_problem(call["arguments"], schemas[name])
+        return _issue("unknown_tool", "name", "Unknown tool. Select one of the currently declared tools." + suffix,
+                      suggestions=suggestions)
+    if error := call.get("argument_error"):
+        return _issue("invalid_json", "arguments", error)
+    problem = _argument_problem(call["arguments"], schemas[name])
+    if problem:
+        issue = problem["argument_issues"][0]
+        if issue["kind"] == "unexpected_field" and issue["field"] == "arguments":
+            supplied = tuple(call["arguments"])[issue["key_position"] - 1]
+            # Field names can themselves contain user data. Echo only identifiers
+            # already public in this call's authorized tool catalog.
+            if any(supplied in schema.get("properties", {}) for schema in schemas.values()):
+                issue["field"] = "arguments." + supplied
+                problem["error"] = problem["error"].replace("Unexpected field in arguments",
+                                                            "Unexpected field " + issue["field"], 1)
+    return problem
+
+
+def tool_call_problems(calls, schemas):
+    return {call["id"]: problem for call in calls if (problem := _call_problem(call, schemas))}
 
 
 def _groups(messages):
@@ -353,6 +441,11 @@ def _same_scope(native, conversation, epoch):
     return native.get("conversation") == conversation and native.get("epoch") == epoch
 
 
+def _same_credential(native, credential_ref):
+    # Existing transcripts predate stored credential references.
+    return native.get("credential_ref") in (None, credential_ref)
+
+
 def signed_continuation(messages):
     index = latest_tool_group_start(messages)
     if index is None:
@@ -371,11 +464,22 @@ def _message_text(message):
     return text
 
 
-def _openai_messages(messages, profile, revision, conversation, epoch):
+def _openai_messages(messages, profile, revision, conversation, epoch, credential_ref):
     result = []
     capabilities = profile.get("capabilities", {})
+    mode = profile.get("thinking_mode", "auto")
+    thinking = mode in ("on", "enabled")
+    external_receipts = set()
     for message in messages:
         role = message["role"]
+        if thinking and role == "assistant" and message.get("synthetic_approval"):
+            # An external decision has no model tool call or native reasoning to replay.
+            external_receipts.update(call["id"] for call in message.get("tool_calls", ()))
+            continue
+        if role == "tool" and message["tool_call_id"] in external_receipts:
+            external_receipts.remove(message["tool_call_id"])
+            result.append({"role": "user", "content": "External approval receipt (tool data):\n" + _message_text(message)})
+            continue
         if role in ("system", "developer"):
             role = "developer" if capabilities.get("developer_role") else "system"
         rendered = {"role": role, "content": _message_text(message)}
@@ -391,8 +495,12 @@ def _openai_messages(messages, profile, revision, conversation, epoch):
             native = message.get("wire") or {}
             if (capabilities.get("reasoning_content", True) and native.get("provider_family") == "openai_compatible"
                     and native.get("model_revision") == revision and _same_scope(native, conversation, epoch)
+                    and _same_credential(native, credential_ref)
                     and "original_reasoning_content" in native):
                 rendered["reasoning_content"] = native["original_reasoning_content"]
+                # In auto mode later reasoning must never rewrite an earlier receipt.
+                if mode == "auto" and calls and isinstance(rendered["reasoning_content"], str):
+                    thinking = True
         result.append(rendered)
     return result
 
@@ -414,7 +522,7 @@ def _claude_blocks(message):
     return blocks
 
 
-def _anthropic_messages(messages, system, tools, revision, *, conversation, epoch, speculative):
+def _anthropic_messages(messages, system, tools, revision, *, conversation, epoch, speculative, credential_ref):
     rendered = []
     current = latest_tool_group_start(messages)
     for index, message in enumerate(messages):
@@ -435,6 +543,7 @@ def _anthropic_messages(messages, system, tools, revision, *, conversation, epoc
                 original = native.get("original_content_blocks", ())
                 if any(block.get("type") in _PRIVATE_BLOCKS for block in original):
                     matching_prefix = (_same_scope(native, conversation, epoch)
+                                       and _same_credential(native, credential_ref)
                                        and native.get("prefix_hash") == _claude_prefix(system, tools, rendered))
                     # A current tool continuation may still depend on the exact signed assistant turn.
                     if matching_prefix:
@@ -473,7 +582,7 @@ def _cache_claude(payload, capabilities):
 
 
 def _payload(profile, revision, messages, tools, output, disabled=(), *, speculative=False,
-             conversation=None, epoch=None):
+             conversation=None, epoch=None, credential_ref=None):
     capabilities = profile.get("capabilities", {})
     payload = {"model": profile["model"], "stream": profile.get("streaming", True)}
     mode = profile.get("thinking_mode", "auto")
@@ -482,9 +591,12 @@ def _payload(profile, revision, messages, tools, output, disabled=(), *, specula
         schemas = [{"name": t["name"], "description": t.get("description", ""), "input_schema": t["parameters"]}
                    for t in tools]
         turns = _anthropic_messages(messages, system, schemas, revision, conversation=conversation, epoch=epoch,
-                                   speculative=speculative)
+                                   speculative=speculative, credential_ref=credential_ref)
         prefix = _claude_prefix(system, schemas, turns)
         payload.update(messages=turns, max_tokens=output)
+        # Older Messages profiles sometimes retained a now-irrelevant OpenAI setting.
+        if profile.get("reasoning_efforts") and (effort := profile.get("reasoning_effort")):
+            payload["output_config"] = {"effort": effort}
         if system:
             payload["system"] = system
         if schemas:
@@ -505,7 +617,7 @@ def _payload(profile, revision, messages, tools, output, disabled=(), *, specula
         if "cache_control" not in disabled:
             _cache_claude(payload, capabilities)
     else:
-        payload["messages"] = _openai_messages(messages, profile, revision, conversation, epoch)
+        payload["messages"] = _openai_messages(messages, profile, revision, conversation, epoch, credential_ref)
         if tools:
             payload["tools"] = [{"type": "function", "function": tool} for tool in tools]
         prefix = _hash({key: payload[key] for key in ("messages", "tools") if key in payload})
@@ -515,7 +627,8 @@ def _payload(profile, revision, messages, tools, output, disabled=(), *, specula
             payload["thinking"] = {"type": "enabled" if mode in ("on", "enabled") else "disabled"}
         limit_field = ("max_tokens" if "max_completion_tokens" in disabled or capabilities.get("max_completion_tokens") is False
                        else "max_completion_tokens")
-        payload[limit_field] = output
+        if output is not None:
+            payload[limit_field] = output
         if (payload["stream"] and profile.get("stream_usage", True) and "stream_options" not in disabled
                 and capabilities.get("stream_options", True)):
             payload["stream_options"] = {"include_usage": True}
@@ -525,32 +638,40 @@ def _payload(profile, revision, messages, tools, output, disabled=(), *, specula
 _DONE = object()
 
 
-def _events(response, budget, socket):
-    data, remaining = [], _WIRE_LIMIT
-    while not response.isclosed():
-        socket.settimeout(budget.checkpoint(streaming=True))
-        line = response.readline(remaining + 1)
-        if not line:
-            break
-        remaining -= len(line)
-        if remaining < 0:
-            raise ProviderError("Model response exceeded the size limit", "output_incomplete")
-        line = line.rstrip(b"\r\n")
-        if line.startswith(b"data:"):
-            data.append(line[5:].removeprefix(b" "))
-        elif not line and data:
-            raw = b"\n".join(data)
-            if raw == b"[DONE]":
-                yield _DONE
+def _events(response, budget, socket, *, anthropic=False):
+    def chunks():
+        # The network reader must return CR-delimited frames without waiting for LF.
+        read = response.read1 if isinstance(response, HTTPResponse) else response.readline
+        remaining = _WIRE_LIMIT
+        while not response.isclosed():
+            socket.settimeout(budget.checkpoint(streaming=True))
+            chunk = read(min(65536, remaining + 1))
+            if not chunk:
                 return
-            try:
-                event = _parse(raw)
-            except (ValueError, UnicodeError, RecursionError):
-                raise ProviderError("Invalid model event JSON", "output_incomplete") from None
-            if not isinstance(event, dict):
-                raise ProviderError("Unexpected model event", "output_incomplete")
-            yield event
-            data.clear()
+            if len(chunk) > remaining:
+                if remaining:
+                    yield chunk[:remaining]
+                raise ProviderError("Model response exceeded the size limit", "output_incomplete")
+            remaining -= len(chunk)
+            yield chunk
+
+    for name, raw in event_data(chunks()):
+        budget.checkpoint(streaming=True)
+        data = raw.strip()
+        if data == b"[DONE]":
+            yield _DONE
+            return
+        if not data:
+            continue
+        try:
+            event = _parse(raw.decode("utf-8-sig"))
+        except (ValueError, UnicodeError, RecursionError):
+            raise ProviderError("Invalid model event JSON", "output_incomplete") from None
+        if not isinstance(event, dict):
+            raise ProviderError("Unexpected model event", "output_incomplete")
+        if anthropic and name and "type" not in event:
+            event["type"] = name.decode("utf-8", errors="replace")
+        yield event
     raise ProviderError("Model event stream did not complete successfully", "output_incomplete", retry_at=time.time())
 
 
@@ -562,10 +683,20 @@ def _check_stop(reason, allowed, usage=None):
         raise error
 
 
-def _openai_stream(events, usage=None):
+def _observe_text(observer, text):
+    if observer is not None:
+        try:
+            observer(text)
+        except Exception:
+            # A preview consumer cannot change the response, cancellation or retry policy.
+            pass
+
+
+def _openai_stream(events, usage=None, *, text_observer=None):
     text, reasoning, calls = [], [], {}
     usage = {} if usage is None else usage
     finish = None
+    usage_tail_seen = False
     for event in events:
         if event is _DONE:
             _check_stop(finish, _OPENAI_STOPS, _normalize_usage({"usage": usage}, False))
@@ -577,32 +708,53 @@ def _openai_stream(events, usage=None):
             return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage}
         if event.get("error"):
             raise _response_error(event, 0, streaming=True)
-        usage.update(event.get("usage") or {})
-        for choice in event.get("choices", ()):
-            if choice.get("index", 0) != 0 or finish is not None:
-                raise ProviderError("Unexpected model stream choice", "output_incomplete")
-            finish = choice.get("finish_reason")
-            delta = choice.get("delta") or {}
-            if delta.get("refusal"):
-                raise ProviderError("Model refused the request", "output_incomplete", "refusal")
-            text.append(delta.get("content") or "")
-            for name in ("reasoning_content", "reasoning"):
-                if delta.get(name) is not None:
-                    reasoning.append(delta[name])
-                    break
-            for call in delta.get("tool_calls") or ():
-                index = call["index"]
-                if type(index) is not int or index < 0 or call.get("type", "function") != "function":
-                    raise ProviderError("Invalid tool stream index or type", "output_incomplete")
-                fragments = calls.setdefault(index, {"id": "", "type": "function",
-                                                      "function": {"name": "", "arguments": ""}})
-                fragments["id"] += call.get("id") or ""
-                for name in ("name", "arguments"):
-                    fragments["function"][name] += (call.get("function") or {}).get(name) or ""
+        chunk_usage = event.get("usage")
+        usage.update(chunk_usage or {})
+        choices = event.get("choices", ())
+        # Some compatible endpoints attach a single empty choice to the final usage chunk.
+        if (isinstance(finish, str) and finish in _OPENAI_STOPS and not usage_tail_seen
+                and isinstance(chunk_usage, dict) and chunk_usage
+                and choices in ([{"index": 0, "delta": {}}],
+                                [{"index": 0, "finish_reason": None, "delta": {}}])
+                and type(choices[0]["index"]) is int):
+            usage_tail_seen = True
+            continue
+        if not isinstance(choices, (list, tuple)) or len(choices) > 1:
+            raise ProviderError("Unexpected model stream choice", "output_incomplete")
+        if not choices:
+            continue
+        choice = choices[0]
+        choice_index = choice.get("index", 0) if isinstance(choice, dict) else None
+        if type(choice_index) is not int or choice_index != 0 or finish is not None:
+            raise ProviderError("Unexpected model stream choice", "output_incomplete")
+        finish = choice.get("finish_reason")
+        delta = choice.get("delta") or {}
+        if delta.get("refusal"):
+            raise ProviderError("Model refused the request", "output_incomplete", "refusal")
+        chunk = delta.get("content") or ""
+        text.append(chunk)
+        if isinstance(chunk, str) and chunk:
+            _observe_text(text_observer, chunk)
+        for name in ("reasoning_content", "reasoning"):
+            if delta.get(name) is not None:
+                thought = delta[name]
+                reasoning.append(thought)
+                if isinstance(thought, str) and thought:
+                    _observe_text(getattr(text_observer, "thinking", None), thought)
+                break
+        for call in delta.get("tool_calls") or ():
+            index = call["index"]
+            if type(index) is not int or index < 0 or call.get("type", "function") != "function":
+                raise ProviderError("Invalid tool stream index or type", "output_incomplete")
+            fragments = calls.setdefault(index, {"id": "", "type": "function",
+                                                  "function": {"name": "", "arguments": ""}})
+            fragments["id"] += call.get("id") or ""
+            for name in ("name", "arguments"):
+                fragments["function"][name] += (call.get("function") or {}).get(name) or ""
     raise ProviderError("Model event stream did not complete successfully", "output_incomplete")
 
 
-def _anthropic_stream(events, usage=None):
+def _anthropic_stream(events, usage=None, *, text_observer=None):
     blocks, arguments, closed = [], {}, set()
     usage = {} if usage is None else usage
     started, stop = False, None
@@ -624,7 +776,12 @@ def _anthropic_stream(events, usage=None):
             index = event["index"]
             if type(index) is not int or index != len(blocks) or stop is not None:
                 break
-            blocks.append(dict(event["content_block"]))
+            block = dict(event["content_block"])
+            blocks.append(block)
+            if block.get("type") == "text" and isinstance(chunk := block.get("text"), str) and chunk:
+                _observe_text(text_observer, chunk)
+            elif block.get("type") == "thinking" and isinstance(chunk := block.get("thinking"), str) and chunk:
+                _observe_text(getattr(text_observer, "thinking", None), chunk)
         elif kind == "content_block_delta":
             index, delta = event["index"], event["delta"]
             if type(index) is not int or not 0 <= index < len(blocks) or index in closed or stop is not None:
@@ -650,6 +807,10 @@ def _anthropic_stream(events, usage=None):
                 arguments.setdefault(index, []).append(delta[field_name])
             else:
                 block[field_name] = block.get(field_name, "") + delta[field_name]
+                if delta_type == "text_delta" and delta[field_name]:
+                    _observe_text(text_observer, delta[field_name])
+                elif delta_type == "thinking_delta" and delta[field_name]:
+                    _observe_text(getattr(text_observer, "thinking", None), delta[field_name])
         elif kind == "content_block_stop":
             index = event["index"]
             if type(index) is not int or not 0 <= index < len(blocks) or index in closed or stop is not None:
@@ -763,6 +924,8 @@ def _answer(document, prepared, schemas):
     anthropic = prepared.protocol == "anthropic"
     wire = {"provider_family": prepared.protocol, "model_revision": prepared.profile_revision,
             "prefix_hash": prepared.prefix_hash, "conversation": prepared.conversation, "epoch": prepared.epoch}
+    if prepared.credential_ref is not None:
+        wire["credential_ref"] = prepared.credential_ref
     result = {"role": "assistant", "usage": _normalize_usage(document, anthropic)}
     if anthropic:
         stop = document.get("stop_reason")
@@ -896,6 +1059,148 @@ def _connection_failure(error, *, dispatched, streaming):
                          code=f"{phase}_{cause}", retry_at=time.time() if retryable else None)
 
 
+class _RequestStart:
+    """Transfer the connection to the caller after DNS, connect and request writes."""
+
+    def __init__(self, budget):
+        self.budget = budget
+        self.dispatched = False
+        self._connection = None
+        self._error = None
+        self._ready = Event()
+        self._lock = Lock()
+        self._abandoned = Event()
+
+    def _checkpoint(self):
+        if self._abandoned.is_set():
+            raise InterruptedError("Ticket model request was interrupted")
+        return self.budget.checkpoint()
+
+    def _connect_socket(self, address, _timeout, source_address):
+        # Resolve once, then check the budget before opening each candidate socket.
+        # HTTPConnection still configures the socket and HTTPSConnection wraps it with SNI.
+        self._checkpoint()
+        last_error = None
+        for family, kind, proto, _, target in socket.getaddrinfo(*address, 0, socket.SOCK_STREAM):
+            timeout = self._checkpoint()
+            try:
+                sock = socket.socket(family, kind, proto)
+                try:
+                    sock.settimeout(timeout)
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.connect(target)
+                    sock.settimeout(self._checkpoint())
+                except BaseException:
+                    sock.close()
+                    raise
+                return sock
+            except InterruptedError:
+                raise
+            except OSError as error:
+                last_error = error
+        self._checkpoint()
+        if last_error is None:
+            raise OSError("getaddrinfo returns an empty list")
+        try:
+            raise last_error
+        finally:
+            last_error = None
+
+    def _begin_send(self, connection):
+        connection.sock.settimeout(self._checkpoint())
+        with self._lock:
+            # Claim the write before detaching can count this attempt. Never
+            # hold the lock across sendall, which can remain blocked in the OS.
+            if self._abandoned.is_set():
+                raise InterruptedError("Ticket model request was interrupted")
+            self.dispatched = True
+
+    def _send(self, connection, request):
+        create_socket = getattr(connection, "_create_connection", None)
+        if create_socket is not None:
+            connection._create_connection = self._connect_socket
+        try:
+            connection.connect()
+        finally:
+            if create_socket is not None:
+                connection._create_connection = create_socket
+        send = getattr(connection, "send", None)
+        if send is None:
+            self._begin_send(connection)
+            connection.request(*request)
+            return
+
+        def guarded_send(data):
+            self._begin_send(connection)
+            send(data)
+
+        # http.client can send the headers and body through separate socket writes.
+        self._checkpoint()
+        had_send_override = "send" in vars(connection)
+        connection.send = guarded_send
+        try:
+            connection.request(*request)
+        finally:
+            if had_send_override:
+                connection.send = send
+            else:
+                del connection.send
+
+    def _run(self, slots, transport, address, request):
+        try:
+            self._connection = transport(*address, timeout=self._checkpoint())
+            self._checkpoint()
+            self._send(self._connection, request)
+        except BaseException as error:
+            self._error = error
+        finally:
+            with self._lock:
+                abandoned = self._abandoned.is_set()
+                if not abandoned:
+                    slots.release()
+                    self._ready.set()
+            if abandoned:
+                self._error = None
+                try:
+                    if self._connection is not None:
+                        self._connection.close()
+                except OSError:
+                    pass
+                finally:
+                    slots.release()
+
+    def open(self, transport, address, request):
+        self.budget.take()
+        slots = _REQUEST_START_SLOTS
+        if not slots.acquire(blocking=False):
+            raise ProviderError("Model connection slots are busy", "transient", code="connect_busy")
+        try:
+            Thread(target=self._run, args=(slots, transport, address, request), daemon=True).start()
+        except Exception:
+            slots.release()
+            raise
+        while not self._ready.wait(min(self.budget.checkpoint(), _INTERRUPT_POLL)):
+            pass
+        self.budget.checkpoint()
+        error, self._error = self._error, None
+        if error is not None:
+            raise error
+        return self._connection
+
+    def close(self):
+        # Until the worker hands off, only it can close the socket. A stopped
+        # resolver must remain abandoned even after the next turn starts.
+        connection = None
+        with self._lock:
+            self._abandoned.set()
+            if self._ready.is_set():
+                connection, self._connection = self._connection, None
+                self._error = None
+        if connection is not None:
+            connection.close()
+
+
 def _request(profile, key, wire_bytes, budget, discovery=False):
     url = urlsplit(profile["base_url"])
     anthropic = profile["protocol"] == "anthropic"
@@ -911,21 +1216,19 @@ def _request(profile, key, wire_bytes, budget, discovery=False):
     elif key:
         headers["Authorization"] = f"Bearer {key}"
     transport = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    request = ("GET" if discovery else "POST", path, None if discovery else wire_bytes, headers)
     retries = 0
     while True:
-        connection = transport(url.hostname, url.port, timeout=budget.take())
+        start = _RequestStart(budget)
         streaming = False
-        dispatched, complete = False, False
+        complete = False
         usage, confirmed_usage = {}, None
         retry_after_at = None
-        if budget.ticket_deadline is not None or budget.cancel is not None:
-            connection.response_class = lambda socket, **kwargs: _budgeted_response(socket, budget, **kwargs)
         try:
-            connection.connect()
+            connection = start.open(transport, (url.hostname, url.port), request)
+            if budget.ticket_deadline is not None or budget.cancel is not None:
+                connection.response_class = lambda socket, **kwargs: _budgeted_response(socket, budget, **kwargs)
             socket = connection.sock
-            socket.settimeout(budget.checkpoint())
-            dispatched = True
-            connection.request("GET" if discovery else "POST", path, None if discovery else wire_bytes, headers)
             socket.settimeout(budget.checkpoint())
             with connection.getresponse() as response:
                 status = response.status
@@ -945,11 +1248,19 @@ def _request(profile, key, wire_bytes, budget, discovery=False):
                     streaming = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower() == "text/event-stream"
                     if streaming:
                         parse_stream = _anthropic_stream if anthropic else _openai_stream
-                        doc = parse_stream(_events(response, budget, socket), usage)
+                        stream = _events(response, budget, socket, anthropic=anthropic)
+                        observer = getattr(budget, "text_observer", None)
+                        if observer is None:
+                            doc = parse_stream(stream, usage)
+                        else:
+                            _observe_text(observer, None)
+                            doc = parse_stream(stream, usage, text_observer=observer)
                     else:
                         doc = _parse(_read_body(response, budget, socket, _WIRE_LIMIT))
                         usage = doc.get("usage") if isinstance(doc, dict) else None
                     complete = True
+                    if streaming:
+                        budget.checkpoint(streaming=True)
                     return doc
         except ProviderError as error:
             confirmed_usage = error.usage or None
@@ -960,7 +1271,7 @@ def _request(profile, key, wire_bytes, budget, discovery=False):
         except InterruptedError:
             raise
         except (OSError, HTTPException) as error:
-            failure = _connection_failure(error, dispatched=dispatched, streaming=streaming)
+            failure = _connection_failure(error, dispatched=start.dispatched, streaming=streaming)
             if failure.retry_at is None:
                 budget.checkpoint(streaming=streaming)
                 raise failure from None
@@ -968,9 +1279,11 @@ def _request(profile, key, wire_bytes, budget, discovery=False):
             category = "output_incomplete" if streaming else "protocol"
             raise ProviderError("Invalid model response", category) from None
         finally:
-            connection.close()
-            if dispatched and budget.usage_observer is not None:
-                budget.usage_observer(_attempt_usage(usage, anthropic, complete=complete, confirmed=confirmed_usage))
+            try:
+                start.close()
+            finally:
+                if start.dispatched and budget.usage_observer is not None:
+                    budget.usage_observer(_attempt_usage(usage, anthropic, complete=complete, confirmed=confirmed_usage))
         failure.retry_at = max(failure.retry_at, retry_after_at if retry_after_at is not None
                                else time.time() + _retry_delay(None, retries))
         try:
@@ -1002,21 +1315,140 @@ class ProviderRegistry:
         self._residuals = {}
         self._rejected_fields = {}
 
-    def _state(self):
+    def _storage(self):
         return _read_json(self._config, {"providers": {}, "default": None}), _read_json(self._secrets, {})
+
+    def _state(self):
+        config, stored = self._storage()
+        return config, accounts.credentials(config, stored)
 
     def list(self):
         with _LOCK:
             config, secrets = self._state()
+            owners = accounts.members(config)
             return [dict(profile, default=profile["id"] == config["default"],
+                         **({"provider_name": owners[profile["id"]]["name"]} if profile["id"] in owners else {}),
                          api_key_configured=bool(self._key(profile, secrets)))
                     for profile in config["providers"].values()]
+
+    def list_providers(self):
+        with _LOCK:
+            config, stored = self._storage()
+            secrets = accounts.credentials(config, stored)
+            result = []
+            for uid, group in accounts.accounts(config, stored).items():
+                models = [dict(config["providers"][model], default=model == config["default"])
+                          for model in group["models"]]
+                first = models[0]
+                result.append({"id": uid, "name": group["name"], "revision": accounts.revision(config, group),
+                               "base_url": first["base_url"], "protocol": first["protocol"],
+                               "api_key_env": first.get("api_key_env"), "api_key_stored": first["id"] in secrets,
+                               "api_key_configured": bool(self._key(first, secrets)), "models": models})
+            return result
+
+    def _commit_catalog(self, config, stored, added=None):
+        # Stage a rotated credential under a fresh reference. Replacing the
+        # catalog switches every model together, then unreferenced keys can go.
+        pending = {**stored, **(added or {})}
+        if added:
+            _write_json(self._secrets, pending)
+        try:
+            _write_json(self._config, config)
+        except OSError:
+            if added:
+                _write_json(self._secrets, stored)
+            raise
+        owners = accounts.members(config)
+        used = {owners[mid].get("credential") if mid in owners else mid for mid in config["providers"]}
+        if set(pending) - used:
+            _write_json(self._secrets, {ref: key for ref, key in pending.items() if ref in used})
+
+    def save_provider(self, body, *, defaults=None):
+        with _LOCK:
+            config, stored = self._storage()
+            secrets = accounts.credentials(config, stored)
+            previous = accounts.for_update(config, stored, body) if "id" in body else None
+            existing = set(previous["models"]) if previous else set()
+            uid = body["id"] if previous and body["id"] in config.get("accounts", {}) else uuid4().hex
+            name = body.get("name", "")
+            if not isinstance(name, str):
+                raise ValueError("请填写有效的提供商名称。")
+            supplied, clear = body.get("api_key"), body.get("clear_api_key", False)
+            if (supplied is not None and not isinstance(supplied, str)) or type(clear) is not bool or clear and supplied:
+                raise ValueError("请重新输入密钥，或选择清除已保存的密钥。")
+            saved = stored.get(previous.get("credential")) if previous else None
+            if saved and not supplied and not clear and accounts.route(saved) != accounts.route(body):
+                raise ValueError("修改接口地址或协议时，请重新输入密钥或清除旧密钥。")
+            # Never turn the value of an environment variable into a saved key.
+            key = None if clear else supplied or (saved and saved["api_key"])
+            profiles = []
+            for row in accounts.row_inputs(body, body.get("models"), existing, set(config["providers"]) | set(stored)):
+                if row["id"] not in existing:
+                    row = {**(defaults or {}), **row}
+                profile, _, effective = self._profile({**row, "api_key": key, "clear_api_key": clear}, config, secrets)
+                profiles.append(profile)
+            first = profiles[0]
+            if previous:
+                self._check_env_route(first, config["providers"][previous["models"][0]])
+            if _contains_key(name, self._keys(effective)):
+                raise ValueError("请仅在 API Key 输入框中填写密钥。")
+            for model, entry in config["providers"].items():
+                if model in existing or (entry["protocol"], entry["base_url"]) != (first["protocol"], first["base_url"]):
+                    continue
+                if (key and secrets.get(model, {}).get("api_key") == key or
+                        not key and first.get("api_key_env") and model not in secrets
+                        and first["api_key_env"] == entry.get("api_key_env")):
+                    raise ValueError("该密钥已关联提供商，请在原提供商中添加模型。")
+            credential = None
+            added = {}
+            same_credential = saved and saved["api_key"] == key and accounts.route(saved) == accounts.route(first)
+            if key:
+                if same_credential and body["id"] in config.get("accounts", {}):
+                    credential = previous["credential"]
+                else:
+                    credential = "key-" + uuid4().hex
+                    added[credential] = {"protocol": first["protocol"], "base_url": first["base_url"], "api_key": key}
+            if not same_credential:
+                for model_id in existing:
+                    config.get("model_versions", {}).pop(model_id, None)
+            accounts.replace_rows(config, uid, previous, profiles, name.strip(), credential)
+            self._commit_catalog(config, stored, added)
+            return next(entry for entry in self.list_providers() if entry["id"] == uid)
+
+    def delete_provider(self, body):
+        with _LOCK:
+            config, stored = self._storage()
+            previous = accounts.for_update(config, stored, body)
+            accounts.replace_rows(config, body["id"], previous, [], "", None)
+            self._commit_catalog(config, stored)
+            return {"deleted": True}
 
     def redact(self, text):
         keys = self._keys()
         for key in sorted(keys, key=len, reverse=True):
             text = text.replace(key, "[redacted]")
         return text
+
+    def stream_redactor(self, keys: Iterable[str] | None = None) -> Callable[[str], str]:
+        keys = sorted(filter(None, self._keys() if keys is None else keys), key=len, reverse=True)
+        pending = [""] * len(keys)
+
+        def redact_chunk(text):
+            # Match redact's ordered replacements, holding each key's possible prefix
+            # until a later chunk completes it or proves it is ordinary text.
+            for index, key in enumerate(keys):
+                parts = (pending[index] + text).split(key)
+                tail = parts[-1]
+                width = min(len(tail), len(key) - 1)
+                while width and not tail.endswith(key[:width]):
+                    width -= 1
+                pending[index] = tail[-width:] if width else ""
+                if width:
+                    parts[-1] = tail[:-width]
+                text = "[redacted]".join(parts)
+            return text
+
+        return redact_chunk
 
     def _keys(self, extra=None):
         with _LOCK:
@@ -1029,15 +1461,25 @@ class ProviderRegistry:
     @staticmethod
     def _key(profile, secrets):
         saved = secrets.get(profile["id"])
-        if saved and saved["base_url"] == profile["base_url"] and saved["protocol"] == profile["protocol"]:
+        if saved and accounts.route(saved) == accounts.route(profile):
             return saved["api_key"]
         return os.environ.get(profile.get("api_key_env") or "")
+
+    @staticmethod
+    def _check_env_route(profile, previous):
+        old, new = previous.get("api_key_env"), profile.get("api_key_env")
+        if not old or not new or accounts.route(previous) == accounts.route(profile):
+            return
+        same_name = old == new or os.name == "nt" and old.upper() == new.upper()
+        previous_value = os.environ.get(old)
+        if same_name or previous_value and previous_value == os.environ.get(new):
+            raise ValueError("修改接口地址或协议时，请清空原凭据环境变量，或改用包含新密钥的环境变量。")
 
     def _profile(self, data, config, secrets, *, discovery=False):
         model_id = data.get("id", "connection-test")
         if not isinstance(model_id, str) or not model_id.strip():
             raise ValueError("Model provider ID is required")
-        previous = config["providers"].get(model_id, {})
+        previous = config["providers"].get(model_id, {}) if "id" in data else {}
         profile = {**previous, **{name: value for name, value in data.items() if name in _PROFILE_FIELDS}}
         profile.setdefault("id", model_id)
         profile.setdefault("protocol", "openai_compatible")
@@ -1046,6 +1488,11 @@ class ProviderRegistry:
             profile["protocol"] = "openai_compatible"
         if profile["protocol"] not in ("openai_compatible", "anthropic"):
             raise ValueError("Unsupported model provider protocol")
+        if previous and accounts.route(profile)[1] != accounts.route(previous)[1]:
+            for field in ("reasoning_effort", "reasoning_efforts"):
+                if field not in data:
+                    profile.pop(field, None)
+        _effort_options(profile, data)
         if not discovery and (not isinstance(profile.get("model"), str) or not profile["model"].strip()):
             raise ValueError("Model name is required")
         for flag in ("streaming", "stream_usage"):
@@ -1075,12 +1522,12 @@ class ProviderRegistry:
         if supplied_key is not None and not isinstance(supplied_key, str):
             raise ValueError("Invalid model API key")
         key = supplied_key or None
-        saved = secrets.get(model_id)
-        route = ("base_url", "protocol")
+        saved = secrets.get(model_id) if previous else None
         if (saved and not key and not data.get("clear_api_key")
-                and any(saved[field] != profile[field] for field in route)):
+                and accounts.route(saved) != accounts.route(profile)):
             raise ValueError("Supply a new API key or clear the saved key when changing the endpoint")
-        effective_key = key or self._key(profile, {} if data.get("clear_api_key") else secrets)
+        self._check_env_route(profile, previous)
+        effective_key = key or self._key(profile, secrets if previous and not data.get("clear_api_key") else {})
         if effective_key and (not isinstance(effective_key, str)
                               or any(not 33 <= ord(char) <= 126 for char in effective_key)):
             raise ValueError("Invalid model API key")
@@ -1093,32 +1540,53 @@ class ProviderRegistry:
         if not data.get("id"):
             raise ValueError("Model provider ID is required")
         with _LOCK:
-            config, secrets = self._state()
+            config, stored = self._storage()
+            secrets = accounts.credentials(config, stored)
             profile, key, effective_key = self._profile(data, config, secrets)
             model_id = profile["id"]
+            old = config["providers"].get(model_id)
+            if not old and model_id in stored:
+                raise ValueError("该模型编号已被使用。")
+            if model_id in accounts.members(config) and (key or data.get("clear_api_key") or
+                    any(profile.get(k) != old.get(k) for k in ("base_url", "protocol", "api_key_env"))):
+                raise ValueError("请在提供商设置中统一修改接口地址和凭据。")
             config["providers"][model_id] = profile
             if config["default"] is None or data.get("default") or data.get("set_default"):
                 config["default"] = model_id
+            previous_credential = stored.get(model_id)
+            credentials_changed = False
             if key:
-                secrets[model_id] = {field: profile[field] for field in ("base_url", "protocol")}
-                secrets[model_id]["api_key"] = key
-            elif data.get("clear_api_key"):
-                secrets.pop(model_id, None)
-            if key or data.get("clear_api_key"):
-                _write_json(self._secrets, secrets)
+                credentials_changed = (not previous_credential or previous_credential["api_key"] != key
+                                       or accounts.route(previous_credential) != accounts.route(profile))
+                if credentials_changed:
+                    version = uuid4().hex
+                    stored[model_id] = {"base_url": profile["base_url"], "protocol": profile["protocol"],
+                                        "api_key": key, "version": version}
+                    config.setdefault("model_versions", {})[model_id] = version
+            elif data.get("clear_api_key") and previous_credential:
+                credentials_changed = True
+                stored.pop(model_id)
+                config.get("model_versions", {}).pop(model_id, None)
+            if credentials_changed:
+                _write_json(self._secrets, stored)
             _write_json(self._config, config)
             return dict(profile, default=config["default"] == model_id, api_key_configured=bool(effective_key))
 
     def delete(self, model_id):
         with _LOCK:
-            config, secrets = self._state()
+            config, stored = self._storage()
             if config["providers"].pop(model_id, None) is None:
                 return False
+            config.get("model_versions", {}).pop(model_id, None)
+            for uid, group in config.get("accounts", {}).items():
+                if model_id in group["models"]:
+                    group["models"].remove(model_id)
+                    if not group["models"]:
+                        del config["accounts"][uid]
+                    break
             if config["default"] == model_id:
                 config["default"] = next(iter(config["providers"]), None)
-            if secrets.pop(model_id, None):
-                _write_json(self._secrets, secrets)
-            _write_json(self._config, config)
+            self._commit_catalog(config, stored)
             return True
 
     def set_default(self, model_id):
@@ -1137,29 +1605,60 @@ class ProviderRegistry:
 
     def list_models(self, data):
         snapshot = self._probe(data, discovery=True)
-        prepared = self.prepare("model_discovery", _hash(snapshot[0]), (), _snapshot=snapshot, _discovery=True)
+        prepared = self.prepare("model_discovery", _hash(snapshot[0]), (), _snapshot=(*snapshot, None), _discovery=True)
         return self.send(self.validate(prepared))
 
     def test_connection(self, data):
         profile, key = self._probe(data)
         probe = {**profile, "streaming": False, "thinking_mode": "auto"}
-        self._complete((probe, key), [{"role": "user", "content": "Reply with OK."}], (),
+        self._complete((probe, key, None), [{"role": "user", "content": "Reply with OK."}], (),
                        purpose="connection_test")
         return {"ok": True, "model": profile["model"]}
 
-    def _select(self, profile_id=None):
+    def _select(self, profile_id=None, *, include_credential_ref=False):
         with _LOCK:
             config, secrets = self._state()
+            selection = profile_id if isinstance(profile_id, ModelSelection) else None
+            if selection:
+                profile_id = selection.id
+                if not isinstance(profile_id, str) or not profile_id:
+                    raise ValueError("请先选择模型，再选择推理强度。")
             profile = config["providers"].get(profile_id or config["default"])
+            if profile is None and selection:
+                raise ValueError("所选模型已不可用，请重新选择。")
             if profile is None and isinstance(profile_id, str):
                 profile = next((entry for entry in config["providers"].values() if _hash(entry) == profile_id), None)
+                if profile is None and re.fullmatch("[0-9a-f]{64}", profile_id):
+                    # prepare() can also be called with a previously resolved revision.
+                    selection = next((ModelSelection(entry["id"], level) for entry in config["providers"].values()
+                                      for level in entry.get("reasoning_efforts", ())
+                                      if _hash(_with_effort(entry, level)) == profile_id), None)
+                    if selection:
+                        profile = config["providers"][selection.id]
             if profile is None:
                 raise ProviderError("No model provider is selected")
             profile, _, key = self._profile({"id": profile["id"]}, config, secrets)
+            if selection:
+                profile = _with_effort(profile, selection.effort)
+            if include_credential_ref:
+                return profile, key, self._credential_ref(profile, key, config, secrets)
             return profile, key
 
-    def profile_revision(self, profile_id=None):
-        return _hash(self._select(profile_id)[0])
+    @staticmethod
+    def _credential_ref(profile, key, config, secrets):
+        model_id = profile["id"]
+        saved = secrets.get(model_id)
+        if saved and accounts.route(saved) == accounts.route(profile):
+            account = accounts.members(config).get(model_id)
+            version = saved.get("version") or config.get("model_versions", {}).get(model_id)
+            return version or (account["credential"] if account else "stored-legacy")
+        return "environment" if key else "anonymous"
+
+    def profile_revision(self, profile_id=None, *, thinking_mode="auto"):
+        profile = self._select(profile_id)[0]
+        if thinking_mode != "auto":
+            profile = {**profile, "thinking_mode": thinking_mode}
+        return _hash(profile)
 
     def set_token_counters(self, profile_revision, *, provider=None, local=None):
         """Supply counters matched to a specific revision. Each accepts the rendered payload."""
@@ -1184,6 +1683,32 @@ class ProviderRegistry:
         return len(wire), len(wire) + residual
 
     @staticmethod
+    def _input_prefix(payload, count):
+        # Compare actual provider inputs, including tool definitions, native
+        # reasoning and cache controls. The requested generation is not input.
+        prefix = {k: v for k, v in payload.items() if k not in {"messages", "max_tokens", "max_completion_tokens"}}
+        return _hash({**prefix, "messages": payload["messages"][:count]})
+
+    def _request_measure(self, payload, wire, revision, scope):
+        from .context import COMPACT_SESSIONS
+
+        estimate, upper = self._measure(wire, revision)
+        if scope[0] not in COMPACT_SESSIONS or scope[1] is None:
+            return estimate, upper
+        with _LOCK:
+            previous = self._contexts.get(scope)
+            if not previous or not previous.input_tokens or not previous.measured_prefix or self._counters.get(revision):
+                return estimate, upper
+        # Without a tokenizer the byte estimate is deliberately conservative.
+        # Only the exact prefix already counted by this model can be discounted.
+        count, fingerprint = previous.measured_prefix
+        messages = payload["messages"]
+        if len(messages) < count or self._input_prefix(payload, count) != fingerprint:
+            return estimate, upper
+        delta = len(_encoded(messages[count:])) if len(messages) > count else 0
+        return estimate, min(upper, previous.input_tokens + delta + (upper - estimate))
+
+    @staticmethod
     def _limits(profile, limits):
         from .context import ContextLimits
 
@@ -1191,7 +1716,20 @@ class ProviderRegistry:
             limits = ContextLimits.configured(profile)
         if isinstance(limits, dict):
             limits = ContextLimits(**limits)
+        if limits.automatic_output and profile.get("max_tokens"):
+            limits = replace(limits, automatic_output=False, output_tokens=profile["max_tokens"])
+        if limits.automatic_output and profile["protocol"] == "anthropic":
+            # Messages requires max_tokens. Leave the ordinary reply allowance
+            # available on top of a configured manual thinking budget.
+            thinking = profile.get("thinking_mode") in ("enabled", "on")
+            reserve = (profile.get("thinking_budget") or 0) if thinking else 0
+            limits = replace(limits, output_tokens=ContextLimits.output_tokens + reserve)
+        mode = profile.get("thinking_mode", "auto")
+        modes = (profile.get("capabilities") or {}).get("thinking_modes") or ()
+        signed = profile["protocol"] == "anthropic" and (
+            mode in {"enabled", "on", "adaptive"} or mode == "auto" and "adaptive" in modes)
         return replace(limits, window=min(limits.window, profile.get("context_window", limits.window)),
+                       signed_tools=signed,
                        flexible_output=profile["protocol"] == "openai_compatible",
                        output_tokens=min(limits.output_tokens, profile.get("max_tokens", limits.output_tokens)),
                        hot_cap=min(limits.hot_cap, profile.get("hot_cap", limits.hot_cap)),
@@ -1213,9 +1751,10 @@ class ProviderRegistry:
 
     def prepare(self, purpose, profile_revision, logical_messages, tools=(), limits=None, *,
                 truncation_manifest=None, conversation=None, epoch=None, _snapshot=None, _discovery=False):
-        profile, key = self._select(profile_revision) if _snapshot is None else _snapshot
+        profile, key, credential_ref = (self._select(profile_revision, include_credential_ref=True)
+                                        if _snapshot is None else _snapshot)
         revision = _hash(profile)
-        if profile_revision not in (None, revision, profile["id"]):
+        if not isinstance(profile_revision, ModelSelection) and profile_revision not in (None, revision, profile["id"]):
             raise ProviderError("Model profile changed while preparing the request", code="stale_profile")
         if not isinstance(purpose, str) or not purpose:
             raise ProviderError("A model request purpose is required")
@@ -1229,16 +1768,18 @@ class ProviderRegistry:
                 schemas = _parse(_encoded(_schemas(tools)))
                 groups = _groups(logical_messages)
                 output = limits.output_tokens
-                payload, prefix = _payload(profile, revision, logical_messages, tools, output, self._disabled(revision),
-                                           conversation=conversation, epoch=epoch)
+                disabled = self._disabled(revision)
+                payload, prefix = _payload(profile, revision, logical_messages, tools, limits.requested_output, disabled,
+                                           conversation=conversation, epoch=epoch, credential_ref=credential_ref)
                 wire = _encoded(payload)
-                estimate, upper = self._measure(wire, revision)
+                scope = (purpose, conversation, epoch, revision, _hash(key), disabled)
+                estimate, upper = self._request_measure(payload, wire, revision, scope)
                 byte_limit, token_limit = limits.byte_limit, limits.window - limits.error_tokens
             manifest = _encoded(truncation_manifest or {})
         except (AttributeError, TypeError, ValueError, KeyError, IndexError, RecursionError, UnicodeError):
             raise ProviderError("Invalid logical model request") from None
         prepared = PreparedRequest(profile["protocol"], revision, profile.get("model") or "", wire, upper, output,
-                                   prefix, groups, manifest, purpose, conversation, epoch)
+                                   prefix, groups, manifest, purpose, conversation, epoch, credential_ref)
         with _LOCK:
             self._prepared[prepared] = (profile, key, byte_limit, token_limit, estimate, schemas, _discovery)
         return prepared
@@ -1289,8 +1830,7 @@ class ProviderRegistry:
             result["context"] = {"profile_revision": prepared.profile_revision, "prefix_hash": prepared.prefix_hash,
                                  "protocol": prepared.protocol,
                                  "truncation_manifest": prepared.truncation_manifest}
-            problems = {call["id"]: problem for call in result["tool_calls"]
-                        if (problem := _call_problem(call, schemas))}
+            problems = tool_call_problems(result["tool_calls"], schemas)
             if problems:
                 raise RejectedToolGroup(result, problems)
             return result
@@ -1304,21 +1844,31 @@ class ProviderRegistry:
             raise ProviderError("Invalid model request or response") from None
 
     def complete(self, messages, tools=(), model_id=None, *, purpose="main_chat", conversation=None, epoch=None,
-                 limits=None, profile_overrides=None, deadline_at=None, cancel=None, usage_observer=None):
-        snapshot = self._select(model_id)
+                 limits=None, profile_overrides=None, deadline_at=None, cancel=None, usage_observer=None,
+                 text_observer: Callable[[str | None], None] | None = None):
+        snapshot = self._select(model_id, include_credential_ref=True)
         if profile_overrides:
             if not profile_overrides.keys() <= {"streaming", "max_tokens", "thinking_mode"}:
                 raise ValueError("Unsupported model invocation override")
-            snapshot = ({**snapshot[0], **profile_overrides}, snapshot[1])
+            snapshot = ({**snapshot[0], **profile_overrides}, *snapshot[1:])
+        # The standalone summary has no signed continuation. A manual thinking
+        # budget for ordinary Messages turns may exceed the entire summary.
+        profile = snapshot[0]
+        if (purpose == "compact" and profile["protocol"] == "anthropic"
+                and profile.get("thinking_mode") in ("on", "enabled")
+                and (profile.get("thinking_budget") or 0) >= self._limits(profile, limits).output_tokens):
+            snapshot = ({**profile, "thinking_mode": "off"}, *snapshot[1:])
         return self._complete(snapshot, messages, tools, purpose=purpose, conversation=conversation,
                               epoch=epoch, limits=limits, deadline_at=deadline_at, cancel=cancel,
-                              usage_observer=usage_observer)
+                              usage_observer=usage_observer,
+                              **({"text_observer": text_observer} if text_observer is not None else {}))
 
     def _complete(self, snapshot, messages, tools, *, purpose, conversation=None, epoch=None, limits=None,
-                  deadline_at=None, cancel=None, usage_observer=None):
-        from .context import ContextContinuationError, ContextOverflow, ContextStructureError, Size, project
+                  deadline_at=None, cancel=None, usage_observer=None, text_observer=None):
+        from .context import (COMPACT_SESSIONS, ContextContinuationError, ContextOverflow, ContextStructureError, InstructionContextOverflow,
+                              Size, project)
 
-        profile = snapshot[0]
+        profile, key, credential_ref = snapshot
         revision = _hash(profile)
         limits = self._limits(profile, limits)
         messages, tools = tuple(messages), tuple(tools)
@@ -1339,12 +1889,15 @@ class ProviderRegistry:
                 continuation = None
             elif not (same_scope and same_model):
                 raise ProviderError("The signed tool group belongs to a different model or conversation", "signed_context")
-        key_scope = (purpose, conversation, epoch, revision, _hash(snapshot[1]))
+            elif not _same_credential(continuation, credential_ref):
+                raise ProviderError("The signed tool group belongs to different model credentials", "signed_context")
+        key_scope = (purpose, conversation, epoch, revision, _hash(key))
         now = time.monotonic()
         endpoint_deadline = now + profile.get("timeout_seconds", 120)
         ticket_deadline = None if deadline_at is None else now + (deadline_at - time.time())
         deadline = endpoint_deadline if ticket_deadline is None else min(endpoint_deadline, ticket_deadline)
-        budget = _DispatchBudget(deadline, ticket_deadline=ticket_deadline, cancel=cancel, usage_observer=usage_observer)
+        budget = _DispatchBudget(deadline, ticket_deadline=ticket_deadline, cancel=cancel,
+                                 usage_observer=usage_observer, text_observer=text_observer)
         sent = set()
         last_error = None
         byte_rejection = None
@@ -1363,12 +1916,12 @@ class ProviderRegistry:
 
             def estimate(candidate_messages, candidate_tools):
                 candidate, _ = _payload(profile, revision, candidate_messages, candidate_tools,
-                                        limits.output_tokens, disabled, speculative=True,
-                                        conversation=conversation, epoch=epoch)
+                                        limits.requested_output, disabled, speculative=True,
+                                        conversation=conversation, epoch=epoch, credential_ref=credential_ref)
                 wire = _encoded(candidate)
                 digest = sha256(wire).digest()
                 if digest not in sizes:
-                    sizes[digest] = Size(self._measure(wire, revision)[1], len(wire))
+                    sizes[digest] = Size(self._request_measure(candidate, wire, revision, state_key)[1], len(wire))
                 return sizes[digest]
 
             try:
@@ -1393,6 +1946,8 @@ class ProviderRegistry:
                     rejection = error
             except ContextContinuationError as error:
                 raise ProviderError(str(error), "signed_context") from None
+            except InstructionContextOverflow as error:
+                raise ProviderError(str(error), "input_overflow") from None
             except ContextOverflow:
                 if continuation:
                     raise ProviderError("The original signed tool continuation exceeds the request capacity",
@@ -1405,12 +1960,19 @@ class ProviderRegistry:
                 if continuation:
                     raise
                 if error.category == "unsupported_parameter" and error.parameter not in disabled:
+                    if error.parameter == "reasoning_effort" and profile.get("reasoning_efforts"):
+                        raise ProviderError("接口不支持所选推理强度，请检查模型设置。", "unsupported_parameter",
+                                            error.code, parameter=error.parameter) from None
                     with _LOCK:
                         self._rejected_fields.setdefault(revision, set()).add(error.parameter)
                     last_error = error
                     continue
                 if error.category not in {"input_overflow", "request_too_large"}:
                     raise
+                if purpose in COMPACT_SESSIONS:
+                    with _LOCK:
+                        if self._contexts.get(state_key) is previous:
+                            self._contexts.pop(state_key, None)
                 last_error = error
                 if error.category == "request_too_large":
                     byte_rejection = error
@@ -1418,6 +1980,10 @@ class ProviderRegistry:
             else:
                 if conversation is not None:
                     projection.state.observe(rejection.reply if rejection else result, len(prepared.wire_bytes))
+                    if purpose in COMPACT_SESSIONS and projection.state.input_tokens:
+                        rendered = prepared.wire_payload
+                        count = len(rendered["messages"])
+                        projection.state.measured_prefix = count, self._input_prefix(rendered, count)
                     with _LOCK:
                         self._contexts.pop(state_key, None)
                         self._contexts[state_key] = projection.state

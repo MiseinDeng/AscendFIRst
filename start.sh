@@ -3,6 +3,15 @@
 set -eu
 umask 077
 root=$(CDPATH='' cd -P "$(dirname "$0")" && pwd -P)
+if [ ! -f "$root/workspace.py" ]; then
+    case "$root" in
+        */tools/posix) root=$(CDPATH='' cd -P "$root/../.." && pwd -P) ;;
+    esac
+fi
+if [ ! -f "$root/workspace.py" ]; then
+    echo '找不到 workspace.py。请完整解压工作台，或运行源码目录中的 tools/posix/start.sh。' >&2
+    exit 1
+fi
 system=$(uname -s)
 
 if [ "$system" = Darwin ]; then

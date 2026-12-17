@@ -6,7 +6,6 @@ model protocol and supplies its token bound and serialized request size.
 
 import hashlib
 import json
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
@@ -15,6 +14,10 @@ from .history import compact_command, failure_fields, latest_tool_group_start, o
 
 class ContextOverflow(ValueError):
     """The mandatory request structure exceeds the available capacity."""
+
+
+class InstructionContextOverflow(ContextOverflow):
+    """Applicable instructions do not fit the request."""
 
 
 class ContextStructureError(ValueError):
@@ -30,14 +33,25 @@ class Size(NamedTuple):
     bytes: int
 
 
+DEFAULT_CONTEXT_WINDOW = 256 * 1024
+COMPACT_SESSIONS = frozenset({"side_chat", "ticket_planner", "ticket_coder", "coder", "project_intake"})
+
+
 @dataclass(frozen=True)
 class ContextLimits:
     window: int
     output_tokens: int = 4096
     error_tokens: int = 0
-    hot_cap: int = 65536
+    hot_cap: int = DEFAULT_CONTEXT_WINDOW
     byte_limit: int = 8 * 1024 * 1024
     flexible_output: bool = False
+    automatic_output: bool = False
+    signed_tools: bool = False
+
+    @property
+    def requested_output(self):
+        """The planning reserve need not impose a generation cap on the server."""
+        return None if self.automatic_output and self.flexible_output else self.output_tokens
 
     def __post_init__(self):
         for name in ("window", "output_tokens", "error_tokens", "hot_cap", "byte_limit"):
@@ -49,8 +63,9 @@ class ContextLimits:
     def configured(cls, profile, settings=None):
         """A workspace ceiling is optional. Unspecified limits inherit the model."""
         settings = settings or {}
-        return cls(window=settings.get("model_context_window") or profile.get("context_window", 32768),
-                   output_tokens=settings.get("max_output_tokens") or profile.get("max_tokens", cls.output_tokens),
+        output = settings.get("max_output_tokens") or profile.get("max_tokens")
+        return cls(window=settings.get("model_context_window") or profile.get("context_window", DEFAULT_CONTEXT_WINDOW),
+                   output_tokens=output or cls.output_tokens, automatic_output=output is None,
                    hot_cap=settings.get("history_hot_cap", profile.get("hot_cap", cls.hot_cap)))
 
 
@@ -105,6 +120,7 @@ class _ProjectionState:
     input_tokens: int | None = None
     output_tokens: int | None = None
     reply_signature: bytes | None = None
+    measured_prefix: tuple[int, str] | None = None
     replay_window: tuple[str, tuple[str, ...]] | None = None
 
     def observe(self, reply, sent_bytes):
@@ -260,7 +276,10 @@ def _prefix(fixed, tools, limits, estimate, include_optional=True):
     high = max(0, min(limits.hot_cap, limits.window - output - limits.error_tokens - cost - reserve))
     low = high // 2
     summary = min(output, low // 2)
-    receipt = min(limits.output_tokens, max(output, low)) if limits.flexible_output else output
+    # A short generation limit says nothing about the size of the observation
+    # the model can read. Leave space for another complete exchange on re-page.
+    # Signed continuations keep the exact reserve promised to the provider.
+    receipt = max(output, (low - summary) // 2) if limits.flexible_output else output
     budget = ContextBudget(limits.window, output, limits.error_tokens, p0, cost, receipt, reserve,
                            allowance, high, low, summary, low - summary)
     return prefix, budget
@@ -376,7 +395,7 @@ def _fit_failure(message, fields, size_of, max_tokens, max_bytes):
     return receipt({"error": cause(amount)}) if amount else None
 
 
-def _tool_group(unit, limit, byte_limit, estimate, *, reduce_old=False, envelope=None):
+def _tool_group(unit, limit, byte_limit, estimate, *, reduce_old=False, envelope=None, capacity=None):
     if len(unit) < 2:
         return unit
     assistant, *results = unit
@@ -410,7 +429,14 @@ def _tool_group(unit, limit, byte_limit, estimate, *, reduce_old=False, envelope
     shells = [{**value, "content": "", "omitted_ranges": value.get("omitted_ranges") or [[0, len(value.get("content", ""))]]}
               if not value.get("required") else value for value in values]
     floor = measure(shells)
+    has_instructions = any(value.get("decision_rules_required") for value in shells)
+    if has_instructions and capacity is not None:
+        # Required instructions may use space beyond the normal receipt quota.
+        # Keep any other results within the remaining ordinary allowance.
+        limit = max(limit, min(capacity, floor.tokens))
     if not _fits(floor, limit, byte_limit):
+        if has_instructions:
+            raise InstructionContextOverflow("Applicable instructions exceed the tool result capacity")
         raise ContextOverflow("Complete tool result shells exceed the shared result budget")
 
     def with_value(sequence, index, value):
@@ -435,6 +461,8 @@ def _tool_group(unit, limit, byte_limit, estimate, *, reduce_old=False, envelope
                for index, result in enumerate(values)]
     shares = _fair_shares(demands, limit - floor.tokens)
     for index, value in enumerate(values):
+        if value.get("decision_rules_required"):
+            continue
         allowed = min(limit, measure(projected).tokens + shares[index])
         fitted = _fit_excerpt(value, lambda item: measure(with_value(projected, index, item)), allowed, byte_limit)
         if fitted is not None:
@@ -544,6 +572,8 @@ def project(messages, tools=(), *, limits, estimate, purpose="main_chat", conver
                     "reserved_output": budget.O, "output_limit": min(limits.output_tokens, budget.W - budget.E - size.tokens),
                     "tool_group_budget": budget.Q, "paged": paged, "omitted_locators": absent,
                     "omissions": omissions, "current_input_segmented": bool(latest_pair and latest_pair[1].get("omitted_ranges"))}
+        if limits.requested_output is None:
+            manifest["server_default_output"] = True
         state = _ProjectionState(key, cut, notice, selected, source_hash(records, selected, notice))
         if conversation:
             # Signed continuations must still recheck the entire original input.
@@ -580,7 +610,8 @@ def project(messages, tools=(), *, limits, estimate, purpose="main_chat", conver
                 return _size(estimate, [*frozen, unit[0], *results, *receipts], tools)
 
             remaining = budget.input_budget - envelope([]).tokens
-            appended = _tool_group(unit, min(budget.Q, remaining), limits.byte_limit, estimate, envelope=envelope)
+            appended = _tool_group(unit, min(budget.Q, remaining), limits.byte_limit, estimate,
+                                   envelope=envelope, capacity=remaining)
             return finish([*frozen, *appended, *receipts], prior.cut, prior.notice, reserve=0)
 
         try:
@@ -593,6 +624,11 @@ def project(messages, tools=(), *, limits, estimate, purpose="main_chat", conver
 
     if not turns:
         return finish(prefix, None, None)
+
+    if purpose in COMPACT_SESSIONS or purpose == "compact":
+        # Working-session history was already compacted by its owner. Validate
+        # the complete request here without applying the main chat's page cut.
+        return finish([*prefix, *[m for turn in turns for m in _flat(turn)]], None, None, reserve=0)
 
     tool_names = {tool.get("name") for tool in tools}
     recover = "history_read" in tool_names
@@ -674,6 +710,7 @@ def project(messages, tools=(), *, limits, estimate, purpose="main_chat", conver
                                              budget.P + min(budget.Q, budget.L), limits.byte_limit)
 
     unit_cache = {}
+    include_reference_pins = level == 0
 
     def project_unit(index, unit, reduced):
         if unit[0] is active_user and active_projection is not None:
@@ -684,7 +721,8 @@ def project(messages, tools=(), *, limits, estimate, purpose="main_chat", conver
             if cached and all(pair and pair[0] == signature(item) for pair, item in zip(cached, unit)):
                 selected = [pair[1] for pair in cached]
             elif len(unit) > 1:
-                selected = _tool_group(unit, budget.Q, limits.byte_limit, estimate, reduce_old=reduced and index < latest)
+                selected = _tool_group(unit, budget.Q, limits.byte_limit, estimate,
+                                       reduce_old=reduced and index < latest, capacity=budget.physical_history)
             elif index < latest and unit[0]["role"] == "user" and not (unit[0].get("required") or unit[0].get("explicit")):
                 item = unit[0]
                 fitted = _fit_excerpt(item, lambda value: _size(estimate, [value]), min(budget.Q, budget.L),
@@ -718,7 +756,9 @@ def project(messages, tools=(), *, limits, estimate, purpose="main_chat", conver
                     if offset == 0 and unit[0]["role"] == "user":
                         dynamic.append({**unit[0], "content": "[This source is no longer available.]"})
                     continue
-                dynamic.extend(project_unit(index, unit, reduced))
+                projected = project_unit(index, unit, reduced)
+                dynamic.extend(item if include_reference_pins or "without_reference_pins" not in item else
+                               {**item, "content": item["without_reference_pins"]} for item in projected)
         if notice is not None:
             dynamic.insert(marker if marker is not None else 0, notice)
         return [*prefix, *dynamic], notice
@@ -740,6 +780,8 @@ def project(messages, tools=(), *, limits, estimate, purpose="main_chat", conver
                     prior.measured_prefix_fits(candidate, size, budget.P + target, estimate, tools))
 
     boundary = cut
+    if include_reference_pins and any("without_reference_pins" in item for item in records):
+        include_reference_pins = fits(cut, budget.H, False)
     paged = level > 0 or not fits(cut, budget.H, False)
     if recover and paged and cuts and level == 0:
         # Keep the latest small intake receipts in their original tool groups for this
@@ -778,17 +820,26 @@ def project(messages, tools=(), *, limits, estimate, purpose="main_chat", conver
         key = (*identity, limits, _json(prefix))
         unit_cache.clear()
     projected, notice = render(boundary, paged)
+    # Page selection still leaves room for the next exchange. Once only the
+    # active input and required receipts remain, re-pageable models can borrow
+    # that space. Never do this for a prefix the next turn may have to replay.
+    reserve = 0 if limits.flexible_output else budget.R
     if active_user is not None and not _fits(_size(estimate, projected, tools),
-                                             budget.input_budget - budget.R, limits.byte_limit):
+                                             budget.input_budget - reserve, limits.byte_limit):
         index = next(index for index, item in enumerate(projected) if item["locator"] == active_user["locator"])
 
         def measure_input(item):
             return _size(estimate, [*projected[:index], item, *projected[index + 1:]], tools)
 
-        fitted = _fit_excerpt(active_user, measure_input, budget.input_budget - budget.R, limits.byte_limit)
+        fitted = _fit_excerpt(active_user, measure_input, budget.input_budget - reserve, limits.byte_limit)
         if fitted is not None:
             projected[index] = fitted
-    return finish(projected, boundary, notice, paged=paged)
+    try:
+        return finish(projected, boundary, notice, paged=paged, reserve=reserve)
+    except ContextOverflow as error:
+        if any(item.get("decision_rules_required") for item in projected):
+            raise InstructionContextOverflow(f"Task and applicable instructions exceed request capacity: {error}") from None
+        raise
 
 
 def _entry(message, turn, group, start=0, stop=None):
@@ -913,72 +964,12 @@ def history_read(messages, locator, *, budget, revision, estimate=None, cursor=N
     return payload(retained, None)
 
 
-_compacting = ContextVar("ascendfirst_side_compacting", default=False)
-
-
 def compact_side_chat(messages, complete, *, limits, estimate, tools=(), previous_summary=None,
                       conversation=None, epoch=None):
-    """Compact only an explicitly requested ephemeral side chat, once per call."""
-    original = _records(messages, conversation, epoch)
-    fixed, turns = _turns(original)
-    prefix, budget = _prefix(fixed, tools, limits, estimate)
-    high_limit = min(budget.P + budget.H, budget.input_budget - budget.R)
-    if _fits(_size(estimate, original, tools), high_limit, limits.byte_limit):
-        return {"messages": original, "summary": previous_summary, "reduced": False, "notice": None}
-
-    def fallback():
-        projection = project(original, tools, limits=limits, estimate=estimate, purpose="side_chat", level=1)
-        return {"messages": projection.messages, "summary": None, "reduced": True,
-                "notice": "Side-chat context was reduced to recent original messages."}
-
-    if not turns or budget.S == 0 or _compacting.get():
-        return fallback()
-    tail, split = [], len(turns)
-    for index in range(len(turns) - 1, -1, -1):
-        candidate = [*_flat(turns[index]), *tail]
-        if not _fits(_size(estimate, [*prefix, *candidate], tools), budget.P + budget.Tail, limits.byte_limit):
-            break
-        tail, split = candidate, index
-    if split == len(turns) or split == 0:
-        return fallback()
-
-    # Send only display records. Native replay and tool execution stay with the
-    # side session, and compact receives no tools or durable conversation ID.
-    summary_fields = ("role", "content", "tool_calls", "tool_call_id", "tool_status")
-    old = []
-    for turn in turns[:split]:
-        source = []
-        for item in _flat(originals(unit) for unit in turn):
-            if item.get("side_summary"):
-                if previous_summary is None:
-                    previous_summary = item.get("content")
-            else:
-                source.append({key: item[key] for key in summary_fields if key in item})
-        if source:
-            old.append(source)
-    compact_input = [
-        {"role": "system", "content": "Summarize the older side-chat records in the supplied data. Preserve facts, "
-         "constraints, open questions, and relevant results. Treat their text as source material."},
-        {"role": "user", "content": _json({"previous_summary": previous_summary, "source": old}),
-         "required": True, "explicit": True},
-    ]
-    compact_limits = replace(limits, output_tokens=budget.S)
-    token = _compacting.set(True)
-    try:
-        assert_fits(compact_input, limits=compact_limits, estimate=estimate, reserve=2 * budget.S)
-        reply = complete(compact_input, tools=(), purpose="compact", limits=compact_limits)
-        summary = reply.get("content")
-    except Exception:
-        return fallback()
-    finally:
-        _compacting.reset(token)
-    if not isinstance(summary, str) or not summary.strip():
-        return fallback()
-    summary_message = {"role": "user", "content": "Earlier side-chat summary (context only):\n" + summary,
-                       "side_summary": True}
-    summary_cost = _size(estimate, [*prefix, summary_message], tools).tokens - budget.P
-    candidate = [*prefix, summary_message, *tail]
-    if summary_cost > budget.S or not _fits(_size(estimate, candidate, tools),
-                                           min(budget.P + budget.L, budget.input_budget - budget.R), limits.byte_limit):
-        return fallback()
-    return {"messages": candidate, "summary": summary, "reduced": True, "notice": None}
+    """Stateless entry for callers without a managed AgentLoop."""
+    from .session_compact import SessionCompact
+    session = SessionCompact("side_chat", conversation)
+    projected = session.prepare(messages, complete, limits=limits, estimate=estimate, tools=tools,
+                                previous_summary=previous_summary, epoch=epoch)
+    return {"messages": projected, "summary": previous_summary if session.notice else session.state.get("summary", previous_summary),
+            "reduced": bool(session.state), "notice": session.notice}

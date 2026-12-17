@@ -1,5 +1,12 @@
+import { createParser } from 'eventsource-parser';
 import { desktop } from '../platform/desktop';
 import { isWorkspaceId } from './ids';
+
+export interface WorkspaceModelSelection {
+  model_id?: string;
+  role_models?: Partial<Record<'planner' | 'coder', string>>;
+  model_efforts?: Partial<Record<'main' | 'planner' | 'coder', string>>;
+}
 
 export interface SessionResponse {
   token: string;
@@ -10,7 +17,10 @@ export interface SessionResponse {
   default_workspace?: string;
   event_epoch: string;
   event_cursor: number;
-  models?: { id: string; name?: string; model?: string; default?: boolean }[];
+  models?: { id: string; name?: string; model?: string; default?: boolean; provider_name?: string;
+    protocol?: string; executor?: string; roles?: ('main' | 'planner' | 'coder')[];
+    reasoning_efforts?: string[]; reasoning_effort?: string | null }[];
+  model_selection?: WorkspaceModelSelection;
   approval_policy?: { mode: string; version: number };
   advanced_settings?: Record<string, unknown>;
 }
@@ -99,6 +109,30 @@ export async function request<T>(path: string, connection?: Connection, body?: o
   return response.status === 204 ? undefined as T : response.json();
 }
 
+// This channel carries only the current reply's UTF-8 text. It never shares
+// the durable message cursor or the workspace's replayable event stream.
+export async function readChatStream(connection: Connection, id: string, signal: AbortSignal,
+    append: (chunk: string) => void): Promise<'retry' | void> {
+  if (!isWorkspaceId(id)) return;
+  const response = await fetch(`${connection.origin}/api/chat/stream?id=${id}`, {
+    headers: { Accept: 'text/plain', 'X-Workspace-Token': connection.token, 'X-Client-ID': pageClientId },
+    cache: 'no-store', credentials: 'omit', redirect: 'error', signal,
+  });
+  if (response.status === 503) return 'retry';
+  if (!response.ok || !response.body || !response.headers.get('Content-Type')?.startsWith('text/plain')) return;
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done || signal.aborted) break;
+      if (value) append(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 export interface WorkspaceEvent {
   id: number;
   type: string;
@@ -107,45 +141,69 @@ export interface WorkspaceEvent {
   payload: Record<string, unknown>;
 }
 
+const MAX_WORKSPACE_EVENT_CHARS = 1024 * 1024;
+
 export async function readEventStream(connection: Connection, cursor: number, epoch: string,
-    signal: AbortSignal, receive: (event: WorkspaceEvent) => void) {
+    signal: AbortSignal, receive: (event: WorkspaceEvent) => void, ready?: () => void) {
   const query = new URLSearchParams({ after: String(cursor), event_epoch: epoch });
-  const response = await fetch(`${connection.origin}/api/events?${query}`, {
-    headers: { Accept: 'text/event-stream', 'X-Workspace-Token': connection.token, 'X-Client-ID': pageClientId },
-    cache: 'no-store', credentials: 'omit', redirect: 'error', signal,
-  });
-  if (!response.ok) throw await responseError(response);
-  if (!response.body || !response.headers.get('Content-Type')?.includes('text/event-stream')) {
-    throw new Error('工作台未返回事件流。');
+  const idle = new AbortController();
+  const streamSignal = AbortSignal.any([signal, idle.signal]);
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  function expectHeartbeat() {
+    clearTimeout(watchdog);
+    // The server sends a comment when no events arrive. Recover if a connection
+    // stays open without delivering either events or those comments.
+    watchdog = setTimeout(() => idle.abort(new Error('工作台事件连接超时。')), 15_000);
   }
-  const reader = response.body.getReader();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const decoder = new TextDecoder();
-  let buffer = '';
-  let data: string[] = [];
-  try {
-    while (!signal.aborted) {
-      const { done, value } = await reader.read();
-      if (done || signal.aborted) break;
-      buffer += decoder.decode(value, { stream: true });
-      let newline = buffer.indexOf('\n');
-      while (newline >= 0 && !signal.aborted) {
-        const line = buffer.slice(0, newline).replace(/\r$/, '');
-        buffer = buffer.slice(newline + 1);
-        if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
-        else if (!line && data.length) {
-          const event = JSON.parse(data.join('\n')) as WorkspaceEvent;
-          data = [];
-          if (!Number.isSafeInteger(event.id) || event.id < 0 || typeof event.type !== 'string') {
-            throw new Error('工作台返回了无效事件。');
-          }
-          receive(event);
-        }
-        newline = buffer.indexOf('\n');
+  let connected = false;
+  const parser = createParser({
+    maxBufferSize: MAX_WORKSPACE_EVENT_CHARS,
+    onError(error) {
+      if (error.type === 'max-buffer-size-exceeded') throw new Error('工作台事件超过大小限制。');
+    },
+    onEvent({ data }) {
+      if (streamSignal.aborted) return;
+      // A complete event can arrive in a single chunk and bypass the parser's pending-buffer limit.
+      if (data.length > MAX_WORKSPACE_EVENT_CHARS) throw new Error('工作台事件超过大小限制。');
+      const event = JSON.parse(data) as WorkspaceEvent;
+      if (!Number.isSafeInteger(event?.id) || event.id < 0 || typeof event.type !== 'string' ||
+          !event.payload || typeof event.payload !== 'object' || Array.isArray(event.payload)) {
+        throw new Error('工作台返回了无效事件。');
       }
+      receive(event);
+    },
+  });
+  expectHeartbeat();
+  try {
+    const response = await fetch(`${connection.origin}/api/events?${query}`, {
+      headers: { Accept: 'text/event-stream', 'X-Workspace-Token': connection.token, 'X-Client-ID': pageClientId },
+      cache: 'no-store', credentials: 'omit', redirect: 'error', signal: streamSignal,
+    });
+    if (!response.ok) throw await responseError(response);
+    if (!response.body || !response.headers.get('Content-Type')?.includes('text/event-stream')) {
+      throw new Error('工作台未返回事件流。');
+    }
+    reader = response.body.getReader();
+    while (!streamSignal.aborted) {
+      const { done, value } = await reader.read();
+      if (done || streamSignal.aborted) break;
+      expectHeartbeat();
+      const chunk = decoder.decode(value, { stream: true });
+      // The opening comment marks the connection ready before any data event.
+      if (!connected && /[\r\n]/.test(chunk)) {
+        connected = true;
+        ready?.();
+      }
+      if (!streamSignal.aborted) parser.feed(chunk);
     }
   } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+    clearTimeout(watchdog);
+    if (reader) {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 }
 

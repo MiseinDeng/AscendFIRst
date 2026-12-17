@@ -173,12 +173,70 @@ class ProviderAndContextTests(unittest.TestCase):
         persisted = runtime.store.query("SELECT body FROM messages WHERE role='user' ORDER BY seq")
         self.assertEqual([json.loads(row["body"]) for row in persisted], bodies + [user])
 
+    def test_default_256k_window_retains_the_same_wire_prefix_beyond_64k(self):
+        runtime = Runtime(self.root / "runtime")
+        self.addCleanup(runtime.close)
+        runtime.providers = self.registry
+        self.registry.save({"id": "local", "model": "unspecified-window", "protocol": "openai_compatible",
+                            "base_url": f"http://127.0.0.1:{self.server.server_port}/v1"})
+        settings = runtime.advanced_settings()
+        self.assertEqual(ContextLimits.configured({}, settings).window, 262144)
+        self.assertEqual(ContextLimits.configured({}, settings).hot_cap, 262144)
+        self.assertEqual(ContextLimits.configured({"context_window": 32768}, settings).window, 32768)
+        previous = None
+        for i in range(6):
+            text = f"entry-{i} " + ("abcde" * 6400)
+            self.respond(openai_reply())
+            runtime.route(text)
+            sent = self.last()
+            self.assertEqual(self.messages()[-1]["content"], text)
+            if previous is not None:
+                self.assertEqual(sent["tools"], previous["tools"])
+                self.assertEqual(self.messages()[:len(previous["messages"])], previous["messages"])
+            previous = sent
+        self.assertGreater(len(self.server.requests[-1]["wire"]), 180_000)
+        self.assertLess(len(self.server.requests[-1]["wire"]) + 4096, 262144)
+
+    def test_measured_window_and_explicit_smaller_profiles_use_token_not_byte_bounds(self):
+        # Deterministic test counter, not an estimate for a particular model.
+        def count(payload):
+            return (len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) + 2) // 3
+
+        for window, rounds, size in [(262_144, 3, 72_000), (12_000, 1, 24_000)]:
+            with self.subTest(window=window):
+                runtime = Runtime(self.root / f"measured-{window}")
+                self.addCleanup(runtime.close)
+                runtime.providers = self.registry
+                self.save(context_window=window, max_tokens=512)
+                self.registry.set_token_counters(self.registry.profile_revision("openai"), local=count)
+                previous = None
+                for index in range(rounds):
+                    text = f"entry-{index} " + ("字" * size) + " end"
+                    self.respond(openai_reply())
+                    runtime.route(text)
+                    sent = self.last()
+                    self.assertLessEqual(count(sent) + 512, window)
+                    if previous is not None:
+                        self.assertEqual(sent["tools"], previous["tools"])
+                        self.assertEqual(sent["messages"][:len(previous["messages"])], previous["messages"])
+                    previous = sent
+                if window == 262_144:
+                    self.assertGreater(count(sent), 210_000)
+                    self.assertIn(text, self.messages()[-1]["content"])
+                else:
+                    visible = self.messages()[-1]["content"]
+                    self.assertRegex(visible, r"chars \d+:\d+ omitted")
+                    self.assertTrue(visible.endswith(" end"))
+                    self.assertEqual(runtime.store.handoff_messages(None)[-1]["content"], text)
+
     def test_b02_current_oversize_input_is_projected_with_locator_and_exact_l0(self):
         runtime = Runtime(self.root / "runtime")
         self.addCleanup(runtime.close)
         runtime.providers = self.registry
-        self.save(context_window=12_000, max_tokens=512)
-        body = "LEFT|" + "a" * 50_000 + "z" * 50_000 + "|RIGHT"
+        # The complete native tool catalog by itself exceeds 12 KB. Force
+        # projection with input larger than the full production window.
+        self.save(context_window=262_144, max_tokens=512)
+        body = "LEFT|" + "a" * 500_000 + "z" * 500_000 + "|RIGHT"
         self.respond(openai_reply())
         runtime.route(body)
         visible = self.messages()[-1]["content"]
@@ -191,7 +249,7 @@ class ProviderAndContextTests(unittest.TestCase):
         bounds = re.search(r"chars (\d+):(\d+) omitted", omission)
         self.assertIsNotNone(bounds)
         self.assertEqual(tuple(map(int, bounds.groups())), (len(beginning[0]), len(body) - len(ending[0])))
-        self.assertLess(len(self.server.requests[0]["wire"]) + 512, 12_000)
+        self.assertLess(len(self.server.requests[0]["wire"]) + 512, 262_144)
         row = runtime.store.one("SELECT seq,body FROM messages WHERE role='user'")
         self.assertIn(f"router/messages/{row['seq']}", omission)
         self.assertEqual(json.loads(row["body"]), body)
@@ -200,9 +258,9 @@ class ProviderAndContextTests(unittest.TestCase):
         runtime = Runtime(self.root / "runtime")
         self.addCleanup(runtime.close)
         runtime.providers = self.registry
-        self.save(context_window=12_000, max_tokens=512)
+        self.save(context_window=262_144, max_tokens=512)
         project = runtime.store.save_project({"root": str(self.root), "name": "test\nnot a new instruction"})
-        text = "left " + "x" * 20_000 + " right"
+        text = "left " + "x" * 500_000 + " right"
         self.respond(openai_reply())
         runtime.route(text, project_id=project["id"])
         tag, visible = self.messages()[-1]["content"].split("\n", 1)
@@ -212,7 +270,7 @@ class ProviderAndContextTests(unittest.TestCase):
         self.assertIsNotNone(gap)
         self.assertEqual(visible[:gap.start()], text[:int(gap[1])])
         self.assertEqual(visible[gap.end():], text[int(gap[2]):])
-        self.assertLessEqual(len(self.server.requests[0]["wire"]) + 512, 12_000)
+        self.assertLessEqual(len(self.server.requests[0]["wire"]) + 512, 262_144)
         self.assertEqual(runtime.store.handoff_messages(project["id"])[0]["content"], text)
 
     def test_b03_twenty_tool_results_share_one_budget(self):
@@ -232,7 +290,9 @@ class ProviderAndContextTests(unittest.TestCase):
         self.registry.complete([SYSTEM, USER, assistant_calls(*calls), *full], [TOOL], limits=limits)
         tools_on_wire = [message for message in self.messages() if message["role"] == "tool"]
         self.assertEqual([message["tool_call_id"] for message in tools_on_wire], [item["id"] for item in calls])
-        self.assertLessEqual(sum(len(message["content"].encode("utf-8")) for message in tools_on_wire), 4_096)
+        on_wire = sum(len(message["content"].encode("utf-8")) for message in tools_on_wire)
+        self.assertGreater(on_wire, 4_096)
+        self.assertLessEqual(on_wire, (48_000 - 3 * 4096) // 4)
 
     def test_paging_keeps_small_intake_facts_without_rewriting_the_prefix_on_ordinary_turns(self):
         from ascendfirst.history import tool_meta, tool_view
@@ -352,6 +412,28 @@ class ProviderAndContextTests(unittest.TestCase):
         self.respond(sse(native_thinking_frames()), kind=STREAM_TYPE)
         return self.registry.complete(messages, [TOOL] if tools is None else tools,
                                       model_id="claude", conversation="signing", epoch=3, limits=limits)
+
+    def test_main_chat_cue_keeps_signed_tool_replay_exact_but_public_history_clean(self):
+        runtime = Runtime(self.root / "runtime")
+        self.addCleanup(runtime.close)
+        runtime.providers = self.registry
+        self.save("claude", context_window=64_000)
+        # A provider may append a tool call even after signalling an answer.
+        # The completed call wins, and native replay must keep the original bytes.
+        blocks = [
+            {"type": "thinking", "thinking": "private", "signature": "signed"},
+            {"type": "text", "text": "[[AF_FINAL]]\r\n再查一遍工程。"},
+            {"type": "tool_use", "id": "check", "name": "list_projects", "input": {}},
+        ]
+        self.respond({**anthropic_reply(), "stop_reason": "tool_use", "content": blocks})
+        self.respond(anthropic_reply("[[AF_FINAL]]\n已核对。"))
+        self.assertEqual(runtime.route("查看工程", model_id="claude")["content"], "已核对。")
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(self.messages()[1]["content"], blocks)
+        page = runtime.chat_messages(include_activity=True)
+        self.assertNotIn("AF_FINAL", json.dumps(page))
+        self.assertEqual([(m["phase"], m["content"]) for m in page["messages"] if m["role"] == "assistant"],
+                         [("commentary", "再查一遍工程。"), ("final", "已核对。")])
 
     def test_signed_tool_reply_keeps_the_original_workspace_observation(self):
         self.save("claude")
@@ -500,6 +582,38 @@ class ProviderAndContextTests(unittest.TestCase):
         self.registry.complete([*prefix, reply, tail, second, second_tail, final,
                                 {"role": "user", "content": "Next question"}], **request)
         self.assertNotIn("History 0", json.dumps(self.messages()))
+
+    def test_signed_work_turn_compacts_before_committing_its_prefix(self):
+        self.save("claude", context_window=27_000, max_tokens=6144, capabilities={"anthropic_cache": False})
+        runtime = Runtime(self.root / "runtime")
+        self.addCleanup(runtime.close)
+        runtime.providers = self.registry
+        blocks = native_thinking_frames()
+        blocks.insert(2, {"type": "content_block_delta", "index": 0,
+                          "delta": {"type": "thinking_delta", "thinking": "x" * 3500}})
+
+        def check(value):
+            return {"receipt": "complete"}
+
+        for role in ("ticket_planner", "ticket_coder", "side_chat", "coder", "project_intake"):
+            with self.subTest(role=role):
+                messages = [dict(USER, content="A previous question"),
+                            {"role": "assistant", "content": "a" * 17400}, dict(USER)]
+                count = len(self.server.requests)
+                self.respond(anthropic_reply("Earlier work is recorded."))
+                self.respond(sse(blocks), kind=STREAM_TYPE)
+                self.respond(anthropic_reply("Continued"))
+                loop = AgentLoop(runtime, role, "Check the work.", [tool(check, "check value", ("value",), value="integer")],
+                                 messages=messages, purpose=role)
+                result = loop.run(model_id="claude", max_turns=4)
+                self.assertEqual(result["content"], "Continued")
+                self.assertEqual(len(self.server.requests) - count, 3)
+                first = self.server.requests[-2]["payload"]["messages"]
+                final = self.messages()
+                self.assertIn("Earlier work is recorded.", str(first))
+                self.assertEqual(first, final[:len(first)])
+                self.assertEqual(final[len(first)]["content"][0]["signature"], "first.second")
+                self.assertIn("complete", str(final[-1]))
 
     def test_signed_continuation_rejects_changed_material_and_required_result_over_hard_limit(self):
         self.save("claude", context_window=12_000)
@@ -888,7 +1002,18 @@ class ProviderAndContextTests(unittest.TestCase):
         runtime.save_model({"id": "openai", "max_tokens": None})
         assert_outbound_output(100_000)
         runtime.set_advanced_settings({"max_output_tokens": None})
-        assert_outbound_output(4096)
+        self.respond(openai_reply())
+        response = runtime.complete([SYSTEM, USER], tools=[TOOL], model_id="openai")
+        self.assertTrue(response["context"]["truncation_manifest"]["server_default_output"])
+        self.assertNotIn("max_completion_tokens", self.last())
+        self.assertNotIn("max_tokens", self.last())
+
+    def test_required_output_field_covers_the_explicit_thinking_budget(self):
+        self.save("claude", max_tokens=None, thinking_budget=8192, context_window=64_000)
+        self.respond(anthropic_reply())
+        self.registry.complete([SYSTEM, USER], model_id="claude")
+        self.assertEqual(self.last()["max_tokens"], 8192 + ContextLimits.output_tokens)
+        self.assertEqual(self.last()["thinking"]["budget_tokens"], 8192)
 
     def test_output_yields_to_history_and_current_material_that_fit_the_context(self):
         self.save(context_window=65_536, max_tokens=49_152)
@@ -1033,6 +1158,43 @@ class ProviderAndContextTests(unittest.TestCase):
         self.assertEqual(self.registry.prepare("main_chat", new_revision, [USER]).input_upper_bound, 25)
         self.assertEqual(len(local_payloads), 1)
 
+    def test_measured_prefix_reused_only_for_the_same_short_session_and_wire(self):
+        self.save()
+        revision = self.registry.profile_revision("openai")
+        goal = dict(USER, content="Compare the following arrays. " * 220)
+        scope = {"conversation": "work:c", "epoch": 3}
+        self.respond(openai_reply(usage={"prompt_tokens": 950, "completion_tokens": 4}))
+        self.registry.complete([SYSTEM, goal], tools=[TOOL], purpose="ticket_coder", **scope)
+        next_turn = [SYSTEM, goal, {"role": "assistant", "content": "OK"}, USER]
+
+        def measure(*, purpose="ticket_coder", messages=next_turn, tools=(TOOL,), **overrides):
+            return self.registry.prepare(purpose, revision, messages, tools=tools, **{**scope, **overrides})
+
+        measured = measure()
+        self.assertGreater(measured.input_upper_bound, 950)
+        self.assertLess(measured.input_upper_bound, 1200)
+        for changed in (measure(epoch=4), measure(conversation="work:d"), measure(purpose="ticket_planner"),
+                        measure(purpose="main_chat"), measure(tools=()), measure(messages=next_turn[:1] + next_turn[2:]),
+                        measure(messages=[dict(SYSTEM, content="new rule"), *next_turn[1:]])):
+            self.assertEqual(changed.input_upper_bound, len(changed.wire_bytes))
+        self.registry.save({"id": "openai", "api_key": "rotated-fixture-key"})
+        changed = self.registry.prepare("ticket_coder", "openai", next_turn, tools=[TOOL], **scope)
+        self.assertEqual(changed.input_upper_bound, len(changed.wire_bytes))
+
+    def test_messages_summary_does_not_spend_the_ordinary_thinking_allowance(self):
+        self.save("claude", max_tokens=None, thinking_budget=8192)
+        self.respond(anthropic_reply())
+        self.registry.complete([SYSTEM, USER], purpose="ticket_planner")
+        self.assertEqual(self.last()["max_tokens"], 4096 + 8192)
+        self.assertEqual(self.last()["thinking"], {"type": "enabled", "budget_tokens": 8192})
+        self.respond(anthropic_reply())
+        self.registry.complete([SYSTEM, USER], purpose="compact", limits=ContextLimits(20000, output_tokens=2048))
+        self.assertEqual(self.last()["max_tokens"], 2048)
+        self.assertNotIn("thinking", self.last())
+        self.respond(anthropic_reply())
+        self.registry.complete([SYSTEM, USER], purpose="ticket_coder")
+        self.assertEqual(self.last()["thinking"]["budget_tokens"], 8192)
+
     def test_b13_main_chat_has_no_recursive_summary_request(self):
         self.save()
         self.respond({"error": {"code": "context_length_exceeded"}}, code=400)
@@ -1048,7 +1210,10 @@ class ProviderAndContextTests(unittest.TestCase):
     def test_b14_side_compact_and_other_purposes_use_one_gate(self):
         self.save()
         limits = ContextLimits(20_000, output_tokens=256, hot_cap=6_000)
-        original = [SYSTEM, *history(20, 650), USER]
+        original = [SYSTEM, *history(20, 100), USER]
+        for row in original:
+            if row["role"] == "assistant":
+                row["content"] += "a" * 710
         inner = []
         recursive_dispatches = []
 

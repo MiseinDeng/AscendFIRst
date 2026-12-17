@@ -16,6 +16,7 @@ OPERATIONS = {
     "save_target": ("target", ""),
     "bind_target": ("project_id target_id", ""),
     "ticket_history": ("ticket_id", "kind before limit"),
+    "consult": ("ticket_id question", ""),
     "replan": ("ticket_id", "reason"),
     "extend_budget": ("ticket_id budget", ""),
     "freeze_delivery": ("ticket_id", ""),
@@ -28,18 +29,26 @@ OPERATIONS = {
     "sync_docs": ("name url", "ref"),
     "memory_versions": ("card_id", ""),
     "restore_memory": ("card_id target_version", ""),
+    "list_questions": ("", ""),
+    "answer_question": ("question_id", ""),
+    "withdraw_question": ("question_id", ""),
 }
-READS = {"list_targets", "ticket_history", "list_skills", "list_mounts", "memory_versions"}
+READS = {"list_targets", "ticket_history", "consult", "list_skills", "list_mounts", "memory_versions", "list_questions"}
 TICKET_WRITES = {"replan", "extend_budget", "freeze_delivery", "distill"}
 
 
 def _validate(operation, params):
-    if not isinstance(operation, str) or operation not in OPERATIONS or not isinstance(params, dict):
-        raise ValueError("Call workspace with {} to list operations and their params")
+    if not isinstance(operation, str) or operation not in OPERATIONS:
+        raise ToolProblem("unknown_operation", "Unknown workspace operation.",
+                          "Pass a listed operation and its params, or call workspace with {} for field names.",
+                          available_operations={"reads": sorted(READS), "ticket_changes": sorted(TICKET_WRITES),
+                                                "other": sorted(OPERATIONS.keys() - READS - TICKET_WRITES)},
+                          execution_state="not_run")
     required, optional = OPERATIONS[operation]
-    if not set(required.split()) <= params.keys() <= set((required + " " + optional).split()):
+    if not isinstance(params, dict) or not set(required.split()) <= params.keys() <= set((required + " " + optional).split()):
         raise ToolProblem("operation_parameters", f"{operation} requires: {required or '(none)'}. "
-                          f"Optional: {optional or '(none)'}.", "Supply these fields inside params.")
+                          f"Optional: {optional or '(none)'}.", "Supply these fields inside params.",
+                          execution_state="not_run")
     for key, value in params.items():
         if key in {"budget", "target"}:
             valid = isinstance(value, dict) and value
@@ -50,7 +59,10 @@ def _validate(operation, params):
         else:
             valid = isinstance(value, str) and value.strip()
         if not valid:
-            raise ValueError(f"Invalid {key} for {operation}")
+            expected = ("a nonempty object" if key in {"budget", "target"} else "a boolean" if key == "enabled"
+                        else "a positive integer" if key in {"target_version", "limit"} else "nonempty text")
+            raise ToolProblem("operation_parameters", f"Invalid {key} for {operation}.",
+                              f"Supply params.{key} as {expected}.", execution_state="not_run")
 
 
 def _history(store, ticket_id, kind="runs", before=None, limit=10):
@@ -71,17 +83,45 @@ def _fields(item, names):
     return {key: item[key] for key in names.split() if key in item}
 
 
+def _bundled_skills():
+    # Keep optional references out of the active catalog until explicitly mounted.
+    package = Path(__file__).resolve().parent
+    folder = package / "bundled_skills"
+    if not folder.is_dir() and (package.parent / "workspace.py").is_file():
+        folder = package.parent / "examples" / "skills"
+    return {f"bundled:{file.parent.name}": file for file in sorted(folder.glob("*/SKILL.md"))
+            if file.is_file() and file.resolve() == file}
+
+
 def workspace(chat, operation, params, approval_reason):
     runtime = chat.runtime
     if operation is None and not params:
         return {"operations": {name: {"required": keys.split(), "optional": extra.split(), "read_only": name in READS}
                                for name, (keys, extra) in OPERATIONS.items()},
-                "params": "Use absolute local paths. target: {name,type: local|ssh|custom,id?,host?,command?,python?,resource_id?}. "
+                "optional_skills": list(_bundled_skills()),
+                "params": "Use absolute local paths. add_skill.path also accepts an optional_skills entry. "
+                          "target: {name,type: local|ssh|custom,id?,host?,command?,python?,resource_id?}. "
+                          "A custom command may splice each stage's argument list with one standalone {argv} "
+                          "after the executable in an array. Legacy {command} receives shell text. "
                           "ticket_history: kind=runs|deliveries, before=previous page cursor. "
+                          "consult: ask the Planner a question about an existing ticket using chat calls. "
+                          "Reads existing evidence without starting or interrupting work. "
                           "extend_budget: budget contains new totals, not increments. Use read_ticket for existing limits."}
     _validate(operation, params)
+    if operation == "list_questions":
+        return [q for q in runtime.questions.pending() if q.get("project_id") == chat.material_project]
+    if operation in {"answer_question", "withdraw_question"}:
+        return runtime.questions.respond(params["question_id"], chat.turn_id, withdraw=operation == "withdraw_question")
+    if operation == "add_skill" and params["path"].startswith("bundled:"):
+        path = _bundled_skills().get(params["path"])
+        if not path:
+            raise ToolProblem("skill_unavailable", "Unknown bundled skill.", "List optional_skills with workspace().")
+        params = {**params, "path": str(path)}
     if operation in {"list_skills", "toggle_skill"} and chat.material_project is not None:
         params = {"project_id": chat.material_project, **params}
+    if operation == "consult":
+        from .consult import consult_ticket
+        return consult_ticket(chat, **params)
     if operation == "ticket_history":
         if f"ticket:{params['ticket_id']}" not in chat._scopes():
             raise PermissionError("Select the ticket's project to read its evidence")
@@ -92,8 +132,10 @@ def workspace(chat, operation, params, approval_reason):
         return [_fields(m, "id name prefix enabled source_type resolved_revision") for m in runtime.knowledge.mounts()]
     if operation == "list_skills":
         project = runtime._project(params["project_id"]) if params.get("project_id") else None
-        return [_fields(s, "id name enabled revision") for s in
-                runtime.knowledge.skills(Path(project["root"]) if project else None)]
+        skills = runtime.knowledge.skills(Path(project["root"]) if project else None)
+        return ([_fields(s, "id name enabled revision") for s in skills] +
+                [{**_fields(s, "id name enabled revision"), "builtin": True}
+                 for s in runtime.knowledge.operator_skills()])
     if operation in {"memory_versions", "restore_memory"}:
         if not chat.read_memory(params["card_id"]):
             raise PermissionError("Memory is unavailable in this conversation")

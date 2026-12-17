@@ -1,7 +1,10 @@
 import MarkdownIt, { type Token } from 'markdown-it';
 import temml from 'temml';
 import { h, type VNodeChild } from 'vue';
+import type { Connection } from '../../api/workspace';
 import ReplyCode from './ReplyCode.vue';
+import ReplyDeliveryLink from './ReplyDeliveryLink.vue';
+import { isReplyDelivery, replyDeliveryLinks } from './replyDelivery';
 
 const markdown = new MarkdownIt({ html: false, linkify: true, maxNesting: 32 });
 markdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
@@ -71,8 +74,53 @@ function mathNode(node: Node): VNodeChild {
   return h(node.localName, attrs, Array.from(node.childNodes, mathNode));
 }
 
-function link(href: string, children: VNodeChild[]): VNodeChild {
-  if (!/^https?:\/\//i.test(href)) return children;
+type OpenFile = (href: string) => void;
+type DeliveryLink = (href: string) => VNodeChild;
+interface ReplyActions { openFile?: OpenFile; deliveryLink?: DeliveryLink }
+
+function isFileReference(href: string): boolean {
+  if (!href || href.length > 4096) return false;
+  try {
+    const target = decodeURIComponent(href).replaceAll('\\', '/');
+    if (target.startsWith('//') || target.startsWith('/api/tickets/') || target.trim() !== target
+      || /[\x00-\x1f\x7f@?<>|]/.test(target)) return false;
+    const line = /(?:#L[1-9]\d*|:[1-9]\d*)$/i.exec(target);
+    const path = (line ? target.slice(0, line.index) : target).replace(/^[a-z]:\//i, '/');
+    if (path.startsWith('//') || /[:%]/.test(path)) return false;
+    const filename = path.split('/').at(-1);
+    if (!filename || filename.includes('#') || path.split('/').includes('..') || filename === '.') return false;
+    return !!line || /\.\w{1,16}$/.test(filename) || /^(?:Makefile|Dockerfile|README|LICENSE)$/i.test(filename);
+  } catch {
+    return false;
+  }
+}
+
+function textWithDeliveries(content: string, deliveryLink: DeliveryLink): VNodeChild {
+  if (!content.includes('/api/tickets/')) return content;
+  const children: VNodeChild[] = [];
+  let end = 0;
+  for (const match of replyDeliveryLinks(content)) {
+    children.push(content.slice(end, match.index), deliveryLink(match[0]));
+    end = match.index + match[0].length;
+  }
+  if (end === 0) return content;
+  children.push(content.slice(end));
+  return children;
+}
+
+function link(href: string, children: VNodeChild[], { openFile, deliveryLink }: ReplyActions): VNodeChild {
+  if (!/^https?:\/\//i.test(href)) {
+    if (deliveryLink && isReplyDelivery(href)) return deliveryLink(href);
+    if (!openFile || !isFileReference(href)) return children;
+    return h('button', {
+      type: 'button', class: 'reply-file-link', 'aria-haspopup': 'dialog',
+      onClick(event: MouseEvent) {
+        const selection = event.detail ? window.getSelection() : null;
+        if (selection?.type === 'Range' && selection.containsNode(event.currentTarget as Node, true)) return;
+        openFile(href);
+      },
+    }, children);
+  }
   try {
     const target = new URL(href);
     if (target.username || target.password) return children;
@@ -89,10 +137,10 @@ const elements = new Set([
   'ul', 'ol', 'li', 'thead', 'tbody', 'tr', 'th', 'td',
 ]);
 
-function wrap(token: Token, children: VNodeChild[]): VNodeChild {
+function wrap(token: Token, children: VNodeChild[], actions: ReplyActions): VNodeChild {
   if (token.hidden) return children;
   const tag = token.tag;
-  if (tag === 'a') return link(String(token.attrGet('href') ?? ''), children);
+  if (tag === 'a') return link(String(token.attrGet('href') ?? ''), children, actions);
   if (tag === 'table') {
     return h('div', { class: 'web-table', tabindex: 0, role: 'region', 'aria-label': '表格' }, [
       h('table', children),
@@ -109,13 +157,15 @@ function wrap(token: Token, children: VNodeChild[]): VNodeChild {
   return h(tag, attrs, children);
 }
 
-function leaf(token: Token): VNodeChild {
+function leaf(token: Token, actions: ReplyActions, deliveryLink?: DeliveryLink): VNodeChild {
   switch (token.type) {
-    case 'inline': return nodes(token.children || []);
+    case 'inline': return nodes(token.children || [], actions);
+    case 'text': return deliveryLink ? textWithDeliveries(token.content, deliveryLink) : token.content;
     case 'softbreak':
     case 'hardbreak': return h('br');
     case 'hr': return h('hr');
-    case 'code_inline': return h('code', token.content);
+    case 'code_inline': return deliveryLink && isReplyDelivery(token.content)
+      ? deliveryLink(token.content) : h('code', token.content);
     case 'code_block':
     case 'fence': return h(ReplyCode, {
       language: token.info.trim().split(/\s+/)[0].slice(0, 48),
@@ -127,25 +177,69 @@ function leaf(token: Token): VNodeChild {
   }
 }
 
-function nodes(tokens: Token[]): VNodeChild[] {
+function nodes(tokens: Token[], actions: ReplyActions): VNodeChild[] {
   const stack: { token: Token; parent: VNodeChild[] }[] = [];
   let children: VNodeChild[] = [];
+  let inLink = false;
   for (const token of tokens) {
     if (token.nesting === 1) {
       stack.push({ token, parent: children });
       children = [];
+      if (token.tag === 'a') inLink = true;
     } else if (token.nesting === -1) {
       const entry = stack.pop()!;
-      entry.parent.push(wrap(entry.token, children));
+      entry.parent.push(wrap(entry.token, children, actions));
       children = entry.parent;
-    } else children.push(leaf(token));
+      if (token.tag === 'a') inLink = false;
+    } else children.push(leaf(token, actions, inLink ? undefined : actions.deliveryLink));
   }
   return children;
 }
 
-export function renderReply(text: string): VNodeChild[] {
+// Only adjust the unfinished last line. The original text is parsed again
+// without these provisional changes when the reply becomes permanent.
+function previewLastLine(tokens: Token[]) {
+  let i = tokens.length - 1;
+  while (i >= 0 && tokens[i].nesting === -1) --i;
+  const token = tokens[i];
+  if (token?.type === 'fence') {
+    // A closing fence can arrive one character at a time. Do not briefly
+    // paint those characters as a new line of code and then remove the line.
+    const start = token.content.lastIndexOf('\n') + 1;
+    const tail = token.content.slice(start).replace(/^ {0,3}/, '');
+    if (tail && tail.length < token.markup.length && token.markup.startsWith(tail)) {
+      token.content = token.content.slice(0, start);
+    }
+    return;
+  }
+  if (token?.type !== 'inline') return;
+  const original = token.content;
+  if (original.length > 4096 || /[\\$\[\]\n]|``|\*\*\*|:\/\//.test(original)) return;
+  let text = original;
+  if ((text.match(/`/g)?.length ?? 0) % 2)
+    text = text.endsWith('`') ? text.slice(0, -1) : text + '`';
+  const plain = text.replace(/`[^`]*`/g, 'x');
+  if ((plain.match(/\*\*/g)?.length ?? 0) % 2) {
+    const open = plain.lastIndexOf('**');
+    if (open === 0 || !/[\w*]/.test(plain[open - 1])) {
+      if (open + 2 === plain.length) text = text.slice(0, -2);
+      else if (!/\s/.test(plain[open + 2])) text += text.endsWith('*') ? '*' : '**';
+    }
+  }
+  if (text !== original) token.children = markdown.parseInline(text, {})[0].children;
+}
+
+export function renderReply(text: string, streaming = false, openFile?: OpenFile, connection?: Connection): VNodeChild[] {
   try {
-    if (text.length <= 250_000) return nodes(markdown.parse(text, {}));
+    if (text.length <= 250_000) {
+      const tokens = markdown.parse(text, {});
+      if (streaming && !text.endsWith('\n')) previewLastLine(tokens);
+      let index = 0;
+      const deliveryLink = connection ? (href: string) => h(ReplyDeliveryLink, {
+        key: `${connection.id}:${connection.origin}:${href}:${index++}`, href, connection,
+      }) : undefined;
+      return nodes(tokens, streaming ? {} : { openFile, deliveryLink });
+    }
   } catch {
     // A malformed reply must not prevent the rest of the conversation loading.
   }

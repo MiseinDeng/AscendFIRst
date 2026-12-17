@@ -61,7 +61,7 @@ class UserJourneys(WorkspaceCase):
     def test_approved_work_survives_account_outage_and_browser_retry(self):
         """I approved a change. After signing back in I need its receipt, not a second change."""
         contract = {"name": "vector-add", "stages": {"verify": {"command": ["python", "check.py"]}}}
-        self.tool("save_contract", root=str(self.project_dir), contract=contract)
+        self.tool("save_contract", root=str(self.project_dir), contract=contract, approval_reason="保存首次评测配置")
         trace = self.ask("请保存评测配置，先给我确认。", "save")
         self.assertEqual(len(trace), 2)
         self.assertEqual(trace[1][:len(trace[0])], trace[0])

@@ -73,14 +73,22 @@ class FrontendDesktopIntegration(unittest.TestCase):
         finally:
             conn.close()
 
+    def seed_frozen_zip(self, db, ticket, run_id, source):
+        delivery_id = new_id()
+        path = self.scratch / f"delivery-{delivery_id}.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("source/example.py", source)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        db.execute("INSERT INTO deliveries VALUES (?,?,?,?,?,?,?)", (
+            delivery_id, ticket["id"], ticket["attempt_no"], run_id, digest,
+            encode({"path": str(path), "hash": digest, "size": path.stat().st_size}), now(),
+        ))
+        return delivery_id, digest
+
     def seed_delivery(self):
         project = self.runtime.store.save_project({"root": str(self.project)})
         ticket = self.runtime.store.create_ticket(project["id"], "Frontend acceptance ticket", status="delivered")
-        run_id, delivery_id = new_id(), new_id()
-        path = self.scratch / "delivery.zip"
-        with zipfile.ZipFile(path, "w") as archive:
-            archive.writestr("source/example.py", "print(7)\n")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        run_id = new_id()
         with self.runtime.store.transaction() as db:
             db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
                 run_id, ticket["id"], ticket["attempt_no"], None, None, "a" * 64, "b" * 64,
@@ -88,13 +96,48 @@ class FrontendDesktopIntegration(unittest.TestCase):
             ))
             db.execute("UPDATE tickets SET baseline_run_id=?,champion_run_id=? WHERE id=?",
                        (run_id, run_id, ticket["id"]))
-            db.execute("INSERT INTO deliveries VALUES (?,?,?,?,?,?,?)", (
-                delivery_id, ticket["id"], ticket["attempt_no"], run_id, digest,
-                encode({"path": str(path), "hash": digest, "size": path.stat().st_size}), now(),
-            ))
+            delivery_id, digest = self.seed_frozen_zip(db, ticket, run_id, "print(7)\n")
         return ticket["id"], delivery_id, digest
 
-    def seed_workbench_assessment(self):
+    def seed_web_versions(self, project_id, name, criteria, contract):
+        """Frozen, promoted and most recent versions have different timings and source objects."""
+        from ascendfirst.actions import ExecutionGrant
+        from ascendfirst.source_versions import record_evaluation
+
+        store = self.runtime.store
+        spec = ProjectContract.from_dict(contract, root=self.project)
+        (self.project / "example.py").write_bytes(b"print(1)\n")
+        grant = ExecutionGrant.freeze(spec, {})
+        task = store.create_ticket(project_id, name, {
+            "contract": spec.as_dict(), "criteria": criteria, "continue_research": True,
+            "execution_grant": grant.as_dict(),
+        }, status="completed")
+        run_ids = []
+        for i, elapsed in enumerate((100, 89, 84, 88), start=1):
+            run_id = new_id()
+            code = f"print({i})\n".encode()
+            blob = store.put_object(code)
+            source = {**grant.source_manifest, "example.py": {"hash": blob["hash"], "mode": 0}}
+            digest = source_identity(source)
+            manifest = {"source_hash": digest, "source": {**source, "example.py": {**blob, "mode": 0}},
+                        "artifacts": [], "contract_digest": grant.contract_digest,
+                        "identity": {"source_identity": digest, "measurement_protocol": "fixed",
+                                     "environment_fingerprint": "fixture", "input_set_digest": "fixture-inputs"}}
+            evidence = {"verified": True, "metrics": {"latency": elapsed}, "promoted": i < 4}
+            with store.transaction() as db:
+                manifest["version_id"] = record_evaluation(db, task, spec, run_id, manifest, None, baseline=i == 1)
+                db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    run_id, task["id"], 1, None, None, digest, hashlib.sha256(run_id.encode()).hexdigest(),
+                    VERIFIED, 1, encode(manifest), encode(evidence), now(),
+                ))
+                if i == 2:
+                    self.seed_frozen_zip(db, task, run_id, code)
+            run_ids.append(run_id)
+        store.write("UPDATE tickets SET baseline_run_id=?,champion_run_id=? WHERE id=?",
+                    (run_ids[0], run_ids[2], task["id"]))
+        return task["id"]
+
+    def seed_workbench_assessment(self, *, web=False):
         contract = {"writable": ["example.py"], "stages": {"verify": ["fixture"]},
                     "metrics": [{"name": "latency", "unit": "us", "direction": "min"}],
                     "target": {"type": "ssh", "host": "fixture-a", "python": "/opt/original/bin/python",
@@ -124,10 +167,12 @@ class FrontendDesktopIntegration(unittest.TestCase):
                 db.execute("UPDATE tickets SET baseline_run_id=?,champion_run_id=? WHERE id=?", (run_id, run_id, ticket_id))
             return ticket_id
 
-        ticket_id = completed_work("Frontend assessment ticket", "completed", {
+        objectives = {
             "latency": {"metric": "latency", "op": "improve_percent", "value": 10, "unit": "%"},
             "review": {"requirement": "保持既有接口"}, "verified": {"op": "verified"},
-        })
+        }
+        ticket_id = (self.seed_web_versions(project["id"], "Frontend assessment ticket", objectives, contract)
+                     if web else completed_work("Frontend assessment ticket", "completed", objectives))
         planner_usage = usage_totals([{"input_tokens": 100, "output_tokens": 17, "cache_read_input_tokens": 10}, {}])
         coder_usage = usage_totals([{}, {"input_tokens": 900, "cache_read_input_tokens": 450}])
         progress = {"model_calls": 4, "model_usage": {
@@ -206,7 +251,8 @@ class FrontendDesktopIntegration(unittest.TestCase):
             latest = messages[-1] if messages else {}
             if latest.get("role") == "user" and latest.get("content") == "Fixture refine assessment":
                 return {"role": "assistant", "content": "", "tool_calls": [{"id": "fixture-revision", "name": "steer_ticket",
-                    "arguments": {"ticket_id": ticket_id, "changes": {"continue_research": False, "criteria": {
+                    "arguments": {"ticket_id": ticket_id, "approval_reason": "请确认更新验收目标并在达标后收尾。",
+                                  "changes": {"continue_research": False, "criteria": {
                         "latency": {"metric": "latency", "op": "improve_percent", "value": 15, "unit": "%"}, "review": None,
                         "verified": {"op": "verified"},
                     }}}}]}
@@ -222,7 +268,7 @@ class FrontendDesktopIntegration(unittest.TestCase):
                     return {"role": "assistant", "content": "已取消这次建单。"}
                 inline_purposes.append(purpose)
                 return {"role": "assistant", "content": "", "tool_calls": [{"id": "fixture-inline", "name": "create_ticket",
-                    "arguments": {"contract": {
+                    "arguments": {"approval_reason": "核对这份工程的自定义评测脚本后再建单", "contract": {
                         "writable": ["kernel.asc"], "trusted_execution": ["verify.py", "bench.py"],
                         "stages": [{"name": "10", "command": ["{python}", "{script}"], "script": fixture_script,
                                     "verify": True, "timeout": 8, "stdout_json": {"verified": "checks_passed"}},
@@ -299,8 +345,13 @@ class FrontendDesktopIntegration(unittest.TestCase):
         self.runtime.providers.complete = complete
         return project["id"]
 
-    def seed_browser_reply(self):
+    def seed_browser_reply(self, project_id, ticket_id, delivery_id):
         prompt = "Fixture render a long Markdown reply in Web"
+        preview_prompt = "Fixture render committed thinking and a source link in Web"
+        delivery_href = f"/api/tickets/{ticket_id}/deliveries/{delivery_id}"
+        project_root = Path(self.runtime.store.project(project_id)["root"])
+        (project_root / "web-reply-preview.md").write_text(
+            "# Fixture notes\nThis is the referenced line.\nThis is the next line.\n", encoding="utf-8")
         code = "\n".join((
             '''const value = '<tag title="&">雪</tag>';''',
             r'''  printf("%s\n", value);''',
@@ -335,12 +386,67 @@ class FrontendDesktopIntegration(unittest.TestCase):
 
         def complete(messages, *args, **kwargs):
             latest = messages[-1] if messages else {}
-            if (kwargs.get("purpose") == "main_chat" and latest.get("role") == "user"
-                    and latest.get("content") == prompt):
-                return {"role": "assistant", "content": message}
+            if kwargs.get("purpose") == "main_chat" and latest.get("role") == "user":
+                if latest.get("content") == prompt:
+                    return {"role": "assistant", "content": message}
+                if latest.get("content") == preview_prompt:
+                    # Only return the committed provider reply. The real Web submission supplies
+                    # router scope, user origin, project binding, and the current chat epoch.
+                    return {"role": "assistant", "wire": {"provider_family": "openai_compatible"},
+                            "content": "[工作区说明](web-reply-preview.md#L2) 和 "
+                                       "[外部资料](https://example.invalid/web-reply-reference)。\n\n"
+                                       f"交付：`{delivery_href}`、[冻结版本]({delivery_href})、{delivery_href}。",
+                            "reasoning_content": "Checked which workspace file contains the referenced line."}
             return fallback(messages, *args, **kwargs)
 
         self.runtime.providers.complete = complete
+
+    def seed_browser_streaming_reply(self):
+        prompt = "Fixture stream a Web reply in two parts"
+        next_part = "Fixture allow the next Web reply part"
+        finish = "Fixture let the Web reply finish"
+        first = "流式首段：正在整理证据。"
+        second = "流式续段：验证结果已经核对。"
+        barriers = {next_part: threading.Event(), finish: threading.Event()}
+        submit = self.runtime.submit_chat
+        fallback = self.runtime.providers.complete
+
+        def submit_chat(message, *args, **kwargs):
+            result = submit(message, *args, **kwargs)
+            if message in barriers:
+                # Release only once the ordinary chat endpoint has accepted the queued message.
+                barriers[message].set()
+            return result
+
+        def wait_for(message, cancel):
+            deadline = time.monotonic() + 12
+            while not barriers[message].wait(0.05):
+                if cancel and cancel():
+                    return False
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Browser did not submit {message!r} while the reply was streaming")
+            return True
+
+        def complete(messages, *args, **kwargs):
+            latest = messages[-1] if messages else {}
+            if kwargs.get("purpose") == "main_chat" and latest.get("role") == "user":
+                message = latest.get("content")
+                if message == prompt:
+                    observe = kwargs["text_observer"]
+                    observe(None)
+                    observe(first)
+                    if not wait_for(next_part, kwargs.get("cancel")):
+                        return {"role": "assistant", "content": first}
+                    observe("\n\n" + second)
+                    if not wait_for(finish, kwargs.get("cancel")):
+                        return {"role": "assistant", "content": first}
+                    return {"role": "assistant", "content": first + "\n\n" + second}
+                if message in barriers:
+                    return {"role": "assistant", "content": "已处理流式续段消息。" if message == next_part else "已处理流式结束消息。"}
+            return fallback(messages, *args, **kwargs)
+
+        self.enterContext(patch.object(self.runtime, "submit_chat", new=submit_chat))
+        self.enterContext(patch.object(self.runtime.providers, "complete", new=complete))
 
     def seed_workspace_approval_history(self):
         root = self.scratch / "approval history fixture"
@@ -360,6 +466,8 @@ class FrontendDesktopIntegration(unittest.TestCase):
             if (kwargs.get("purpose") == "main_chat" and latest.get("role") == "user"
                     and latest.get("content") == "Fixture register a project from Web chat"):
                 return {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "fixture-read-projects", "name": "list_projects", "arguments": {},
+                }, {
                     "id": "fixture-register-history", "name": "workspace",
                     "arguments": {"operation": "register_project", "params": {"root": str(root)},
                                   "approval_reason": "登记这份临时工程供后续选择"},
@@ -370,21 +478,56 @@ class FrontendDesktopIntegration(unittest.TestCase):
 
     def seed_browser_operations(self):
         prompt = "Fixture inspect projects and the execution environment"
+        stress_prompt = "Fixture exercise the Web operation transcript"
+        stress_turns = set()
+        starts = []
+        commentary_prompt = "Fixture explain the project and environment checks as they run"
         private_argument = "fixture-private-probe-executable"
-        allow_project_read = threading.Event()
-        allow_environment_probe = threading.Event()
-        activity_turn = None
+        commentary_argument = "fixture-private-timeline-executable"
+        project_turns = {}
         fallback = self.runtime.providers.complete
         read_projects = self.runtime.router.list_projects
+        read_tickets = self.runtime.router.list_tickets
         probe_environment = self.runtime.environments.probe
-        gates = {"projects": allow_project_read, "environment": allow_environment_probe}
+        gates = {name: threading.Event() for name in (
+            "projects", "environment", "commentary-projects", "commentary-environment", "commentary-answer",
+            "trace-start", "trace-end")}
+        probe_gates = {private_argument: gates["environment"], commentary_argument: gates["commentary-environment"]}
+
+        def public_reply(kwargs, content, *calls):
+            observe = kwargs["text_observer"]
+            observe(None)
+            observe(content)
+            return {"role": "assistant", "content": content, "tool_calls": list(calls),
+                    "reasoning_content": "fixture-private-timeline-reasoning"}
 
         def complete(messages, *args, **kwargs):
-            nonlocal activity_turn
             latest = messages[-1] if messages else {}
             if kwargs.get("purpose") == "main_chat":
+                if latest.get("role") == "user" and latest.get("content") == stress_prompt:
+                    stress_turns.add(self.runtime.router.turn_id)
+                    return {"role": "assistant", "content": "我会核对工程和后台工作。", "tool_calls": [
+                        {"id": "stress-" + str(i), "name": "list_tickets" if i % 2 else "list_projects",
+                         "arguments": {}} for i in range(72)]}
+                if latest.get("role") == "tool" and latest.get("tool_call_id") == "stress-71":
+                    observe = kwargs["text_observer"]
+                    observe(None)
+                    observe("[[AF_FINAL]]\n")
+                    parts = ["核对完成。\n\n"] + ["这些是用于检查滚动位置的流式文本。" for _ in range(96)]
+                    for index, part in enumerate(parts):
+                        if index % 12 == 0:
+                            part = parts[index] = "\n\n" + part
+                        observe(part)
+                        time.sleep(.016)
+                    return {"role": "assistant", "content": "[[AF_FINAL]]\n" + "".join(parts)}
+                if latest.get("role") == "user" and latest.get("content") == "Fixture save a directly downloadable file":
+                    return {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "web-save-1", "name": "save_file", "arguments": {"path": "sample.py", "content": "print(1)\n"}},
+                        {"id": "web-save-2", "name": "save_file", "arguments": {"path": "sample.py", "content": "print(2)\n"}}]}
+                if latest.get("role") == "tool" and latest.get("tool_call_id") == "web-save-2":
+                    return {"role": "assistant", "content": "已保存演示脚本。"}
                 if latest.get("role") == "user" and latest.get("content") == prompt:
-                    activity_turn = self.runtime.router.turn_id
+                    project_turns[self.runtime.router.turn_id] = gates["projects"]
                     return {"role": "assistant", "content": "", "tool_calls": [
                         {"id": "fixture-live-list", "name": "list_projects", "arguments": {}},
                         {"id": "fixture-live-probe", "name": "probe_environment",
@@ -392,23 +535,59 @@ class FrontendDesktopIntegration(unittest.TestCase):
                     ]}
                 if latest.get("role") == "tool" and latest.get("tool_call_id") == "fixture-live-probe":
                     return {"role": "assistant", "content": "Fixture operations finished."}
+                if latest.get("role") == "user" and latest.get("content") == commentary_prompt:
+                    project_turns[self.runtime.router.turn_id] = gates["commentary-projects"]
+                    return public_reply(kwargs, "我先查看工作区有哪些工程。", {
+                        "id": "fixture-timeline-list", "name": "list_projects", "arguments": {},
+                    })
+                if latest.get("role") == "tool" and latest.get("tool_call_id") == "fixture-timeline-list":
+                    return public_reply(kwargs, "工程已查看，接下来检查执行环境。", {
+                        "id": "fixture-timeline-probe", "name": "probe_environment",
+                        "arguments": {"executables": [commentary_argument]},
+                    })
+                if latest.get("role") == "tool" and latest.get("tool_call_id") == "fixture-timeline-probe":
+                    observe = kwargs["text_observer"]
+                    observe(None)
+                    observe("[[AF_")
+                    observe("FINAL]]\n工程清单和执行环境")
+                    self.assertTrue(gates["commentary-answer"].wait(12), "Browser did not observe the answer stream")
+                    observe("均已核对。")
+                    return {"role": "assistant", "content": "[[AF_FINAL]]\n工程清单和执行环境均已核对。"}
             return fallback(messages, *args, **kwargs)
 
+        def simulated_read(name):
+            # Keep the real runtime, SSE stream and disk writes. Only the
+            # provider and time spent inside these two tools are synthetic.
+            starts.append([name, time.time_ns() / 1_000_000])
+            if len(starts) in (1, 72):
+                gate = gates["trace-start" if len(starts) == 1 else "trace-end"]
+                self.assertTrue(gate.wait(12), "Browser did not observe gated operation")
+            time.sleep(.075 if len(starts) <= 28 else .003)
+            return {}
+
+        def list_tickets():
+            return simulated_read("tickets") if self.runtime.router.turn_id in stress_turns else read_tickets()
+
         def list_projects():
-            if activity_turn is not None and self.runtime.router.turn_id == activity_turn:
-                self.assertTrue(allow_project_read.wait(12), "Browser did not observe the running project read")
+            if self.runtime.router.turn_id in stress_turns:
+                return simulated_read("projects")
+            if gate := project_turns.get(self.runtime.router.turn_id):
+                self.assertTrue(gate.wait(12), "Browser did not observe the running project read")
             return read_projects()
 
-        def probe(target_id=None, executables=(), modules=(), *, cancel=None):
-            if private_argument in executables:
-                self.assertTrue(allow_environment_probe.wait(12), "Browser did not observe the running environment probe")
-            return probe_environment(target_id, executables, modules, cancel=cancel)
+        def probe(target_id=None, executables=(), modules=(), **context):
+            for argument in executables:
+                if gate := probe_gates.get(argument):
+                    self.assertTrue(gate.wait(12), "Browser did not observe the running environment probe")
+            return probe_environment(target_id, executables, modules, **context)
 
         class BrowserOperationsHandler(self.server.RequestHandlerClass):
             def do_GET(self):
                 # Let the browser hold real tool execution until it sees each
                 # live summary. This hook exists only on the temporary test server.
                 if self.path == "/api/chat/messages":
+                    if self.headers.get("X-AscendFIRst-Test-Release") == "trace-times":
+                        return self._json(starts)
                     gate = gates.get(self.headers.get("X-AscendFIRst-Test-Release"))
                     if gate is not None:
                         gate.set()
@@ -416,11 +595,53 @@ class FrontendDesktopIntegration(unittest.TestCase):
 
         self.enterContext(patch.object(self.runtime.providers, "complete", new=complete))
         self.enterContext(patch.object(self.runtime.router, "list_projects", new=list_projects))
+        self.enterContext(patch.object(self.runtime.router, "list_tickets", new=list_tickets))
         self.enterContext(patch.object(self.runtime.environments, "probe", new=probe))
         self.enterContext(patch("ascendfirst.environments.discover_ssh_targets", return_value=[]))
         self.enterContext(patch.object(self.server, "RequestHandlerClass", BrowserOperationsHandler))
-        self.addCleanup(allow_project_read.set)
-        self.addCleanup(allow_environment_probe.set)
+        for gate in gates.values():
+            self.addCleanup(gate.set)
+
+    def seed_web_decisions(self):
+        fallback = self.runtime.providers.complete
+
+        def call(name, /, **arguments):
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "browser-" + name, "name": name, "arguments": arguments}]}
+
+        def complete(messages, *args, **kwargs):
+            row = messages[-1]
+            if kwargs.get("purpose") != "main_chat":
+                return fallback(messages, *args, **kwargs)
+            if row["role"] == "user":
+                text = row["content"]
+                if text == "Fixture decide on a version":
+                    return call("ask_user", question="保留哪份结果？", options=["第一份", "第二份"],
+                                reason="两个实现都已通过校验。", fallback="暂时保留两份。")
+                if text == "第二份，保留原始日志":
+                    self.assertEqual(row["input_context"]["answer_to"]["question"], "保留哪份结果？")
+                    return {"content": "已收到版本选择。"}
+                if text == "Fixture create a private Skill":
+                    user = self.runtime.store.chat_page()["messages"][-1]
+                    return call("draft_private_skill", name="review-sample-logs",
+                                source_quote={"message_id": user["id"], "text": text},
+                                markdown="---\nname: review-sample-logs\ndescription: Review sample logs.\n---\n"
+                                         "# Read timestamps\n\nKeep the original units. PRIVATE-EXAMPLE-123")
+                if text == "Fixture remember this execution method":
+                    return call("probe_environment", target_id="local")
+            if row["role"] == "tool":
+                if row.get("tool_call_id") == "browser-probe_environment":
+                    observation = json.loads(row["content"])
+                    user = self.runtime.store.chat_page()["messages"][-1]
+                    return call("propose_environment_method", name="示例工作环境", target_id="local",
+                                method="METHOD-PREVIEW-456", note="保留原有配置。",
+                                receipt_id=observation["receipt_id"],
+                                source_quote={"message_id": user["id"], "text": user["content"]})
+                if row.get("tool_call_id", "").startswith("browser-"):
+                    return {"content": "其余工作已完成。"}
+            return fallback(messages, *args, **kwargs)
+
+        self.enterContext(patch.object(self.runtime.providers, "complete", new=complete))
 
     def test_e01_published_assets_and_session_are_served(self):
         html, _ = self.http("GET", "/", raw=True)
@@ -555,7 +776,7 @@ class FrontendDesktopIntegration(unittest.TestCase):
 
     def test_e09_explicit_python_then_314_is_prioritized(self):
         rust = (TAURI / "src/lib.rs").read_text(encoding="utf-8")
-        launcher = (ROOT / "打开AscendFIRst.cmd").read_text(encoding="utf-8-sig")
+        launcher = (ROOT / "tools/windows/Launcher.cs").read_text(encoding="utf-8-sig")
         for source in (rust, launcher):
             explicit = source.index("ASCENDFIRST_PYTHON")
             version_314 = re.search(r"Python314|3\.14", source[explicit:], re.I)
@@ -589,11 +810,12 @@ def run_browser(shell):
         ticket_id, delivery_id, digest = case.seed_delivery()
         args = [case.server.url, ticket_id, delivery_id, digest]
         root = {"root": str(case.project)}
-        objective_fixture = case.seed_workbench_assessment()
+        objective_fixture = case.seed_workbench_assessment(web=shell == "web")
         approval = case.runtime.request_approval("run_command", {**root, "command": "echo fixture"})
         handoff_project = case.seed_workbench_handoff()
         browser_args = [*args, approval["id"], approval["digest"], *objective_fixture, handoff_project]
         if shell == "desktop":
+            case.seed_browser_operations()
             subprocess.run(["node", str(ROOT / "tests/stage5_client.mjs"), *args, case.session["csrf_token"]],
                            check=True, cwd=ROOT, timeout=20)
             browser_args.append(encode({"ready": True, "url": case.server.url, "token": case.session["csrf_token"],
@@ -602,9 +824,13 @@ def run_browser(shell):
             # The browser requires a default model. Provider completions above are fixtures.
             case.runtime.save_model({"id": "browser-fixture", "model": "fixture", "name": "Browser fixture",
                                      "base_url": case.server.url, "default": True})
-            case.seed_browser_reply()
+            case.runtime.save_model({"id": "browser-worker", "model": "worker", "name": "Background model",
+                                     "base_url": case.server.url})
+            case.seed_browser_reply(handoff_project, ticket_id, delivery_id)
+            case.seed_browser_streaming_reply()
             case.seed_workspace_approval_history()
             case.seed_browser_operations()
+            case.seed_web_decisions()
         subprocess.run(["node", str(ROOT / "tests/stage5_browser.mjs"), *browser_args],
                        check=True, cwd=ROOT, timeout=125)
     finally:

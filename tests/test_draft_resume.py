@@ -12,6 +12,8 @@ else:
 
 
 class DraftResumeTests(WorkspaceCase):
+    work_protocol = 1  # Replay the original serial handoff protocol.
+
     def setUp(self):
         super().setUp()
         sample = Path(__file__).parents[1] / "examples" / "vector_add"

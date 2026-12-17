@@ -41,7 +41,8 @@ function targetObject(value: unknown) {
 export function sameExecutionTarget(previous: unknown, next: ExecutionTarget) {
   const old = targetObject(previous);
   return old?.type === next.type
-    && (next.type !== 'ssh' || old.host === next.host)
+    && (next.type !== 'ssh' || (old.host === next.host &&
+      (old.route_digest === undefined || next.route_digest === undefined || old.route_digest === next.route_digest)))
     && (next.type !== 'custom' || JSON.stringify(old.command) === JSON.stringify(next.command));
 }
 
@@ -50,7 +51,7 @@ export function bindExecutionTarget(previous: unknown, selected: ExecutionTarget
   if (knownFieldsOnly) {
     // Keep this projection consistent with the workspace target operation.
     const fields = new Set(['type', 'host', 'command', 'python', 'resource_id', 'env', 'packages', 'timeout',
-      'route_digest', 'environment_fingerprint']);
+      'route_digest', 'environment_fingerprint', 'stage_launcher']);
     for (const key of Object.keys(next)) {
       if (!fields.has(key)) delete next[key];
     }

@@ -145,7 +145,8 @@ class TaskOverSessionAndSideChatTests(unittest.TestCase):
             nonlocal calls
             calls += 1
             if calls == 1:
-                return answer("", ("read", "read_file", {"root": str(self.root), "path": "reference.txt"}))
+                return answer("", ("read", "read_file", {"root": str(self.root), "path": "reference.txt",
+                                                          "approval_reason": "Read the external reference."}))
             entered.set()
             self.assertTrue(release.wait(4))
             return answer("Late answer")
@@ -246,7 +247,9 @@ class TaskOverSessionAndSideChatTests(unittest.TestCase):
                 }))
             self.assertEqual(purpose, "coder")
             self.assertTrue({"run_command", "write_file", "read_reference"} <= names)
-            self.assertIn("Check it", [message["content"] for message in messages])
+            task = next(message["content"] for message in messages if message["role"] == "user")
+            self.assertTrue(task.startswith("Check it\n"))
+            self.assertIn("请先检查这个工程。", task)
             return answer("", ("cmd", "run_command", {"command": "echo harmless"}),
                           ("later", "run_command", {"command": "echo dependent"}),
                           ("write", "write_file", {"path": "source.txt", "content": "replaced"}))
@@ -288,21 +291,25 @@ class TaskOverSessionAndSideChatTests(unittest.TestCase):
         self.assertEqual(len(self.runtime.actions.list()), 1)
         self.assertEqual(self.runtime.store.query("SELECT * FROM messages"), persisted)
 
-    def test_side_high_water_compacts_then_close_removes_summary(self):
+    def test_side_uses_own_context_budget_then_close_removes_summary(self):
         self.runtime.set_advanced_settings({"model_context_window": 40000, "max_output_tokens": 512,
                                             "history_hot_cap": 2400})
         seen = []
 
         def complete(messages, **kwargs):
             seen.append(kwargs["purpose"])
-            return answer("Temporary synopsis" if kwargs["purpose"] == "compact" else "Confirmation")
+            return answer("Temporary synopsis" if kwargs["purpose"] == "compact" else "Confirmation" + " A" * 2600)
 
         self.runtime.providers.complete = complete
         side_id = self.runtime.create_side("compact-client")["id"]
         for i in range(10):
             self.runtime.post_side(side_id, "compact-client", f"Message {i}: " + "text " * 63)
+            if i == 1:
+                self.assertNotIn("compact", seen, "The main chat hot cap must not compact a side chat")
         side = self.runtime._sides[side_id]
         self.assertIn("compact", seen)
+        self.assertEqual(len([m for m in side.messages if m["role"] == "user"]), 10)
+        self.assertEqual(len(self.runtime.side_messages(side_id, "compact-client")["messages"]), 20)
         self.assertIn("Temporary synopsis", str(side.compact_summary))
         self.assertFalse(self.runtime.store.query("SELECT * FROM messages"))
         self.assertFalse(self.runtime.store.query("SELECT * FROM fragments"))
@@ -311,6 +318,8 @@ class TaskOverSessionAndSideChatTests(unittest.TestCase):
         self.assertEqual(side.messages, [])
 
     def test_authorized_budget_extension_keeps_baseline_and_is_versioned(self):
+        # Keep a legacy blocked ticket here to exercise the versioned budget extension.
+        self.runtime.work_protocol = 1
         project_root = self.root / "budget-project"
         project_root.mkdir()
         (project_root / "verify.py").write_text(

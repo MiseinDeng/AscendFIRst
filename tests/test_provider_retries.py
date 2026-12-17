@@ -1,6 +1,8 @@
 import json
+import tempfile
 import unittest
 from collections import deque
+from contextlib import contextmanager
 from email.utils import formatdate
 from http.client import RemoteDisconnected
 from io import BytesIO
@@ -50,7 +52,8 @@ class ProviderRetryTests(unittest.TestCase):
         self.now += delay
         self.monotonic += delay
 
-    def send(self, *steps, timeout=10, ticket_deadline=None, cancel=None, profile=PROFILE):
+    @contextmanager
+    def transport(self, *steps):
         responses = deque(steps)
 
         def connect(*_, **__):
@@ -73,10 +76,15 @@ class ProviderRetryTests(unittest.TestCase):
               patch.object(providers.time, "monotonic", lambda: self.monotonic),
               patch.object(providers.time, "time", lambda: self.now),
               patch.object(providers.time, "sleep", self.sleep)):
+            yield
+
+    def send(self, *steps, timeout=10, ticket_deadline=None, cancel=None, profile=PROFILE, text_observer=None):
+        with self.transport(*steps):
             deadline = self.monotonic + timeout
             if ticket_deadline is not None:
                 ticket_deadline += self.monotonic
-            budget = providers._DispatchBudget(deadline, ticket_deadline, cancel, usage_observer=self.usage.append)
+            budget = providers._DispatchBudget(deadline, ticket_deadline, cancel, usage_observer=self.usage.append,
+                                               text_observer=text_observer)
             return providers._request(profile, None, WIRE, budget)
 
     def test_connect_reset_and_missing_headers_retry_but_only_sent_requests_count(self):
@@ -109,6 +117,96 @@ class ProviderRetryTests(unittest.TestCase):
         self.assertEqual(self.send(overload, recovered, profile=profile)["stop_reason"], "end_turn")
         self.assertEqual(self.sleeps, [2])
         self.assertEqual(len(self.requests), 2)
+
+    def test_openai_registry_observes_only_text_and_resets_each_sse_attempt(self):
+        chunks = []
+        tool = {"index": 0, "function": {"name": "edit", "arguments": "partial tool JSON"}}
+        interrupted = sse({"choices": [{"index": 0, "delta": {"content": "Tentative", "reasoning": "first thought",
+                                                            "tool_calls": [tool]}}]})
+        completed = sse({"choices": [{"index": 0, "delta": {"content": "Final", "reasoning_content": "second thought"}}]},
+                        {"choices": [{"index": 0, "delta": {"content": " answer"}}]},
+                        {"choices": [{"index": 0, "finish_reason": "stop", "delta": {"content": ""}}]},
+                        {"choices": [], "usage": {"prompt_tokens": 8, "completion_tokens": 3}}, done=True)
+        with tempfile.TemporaryDirectory() as state, self.transport(interrupted, completed):
+            registry = providers.ProviderRegistry(state)
+            registry.save({**PROFILE, "id": "fixture", "model": "fixture-chat"})
+            final = registry.complete([{"role": "user", "content": "Continue"}], text_observer=chunks.append,
+                                      usage_observer=self.usage.append)
+        self.assertEqual(chunks, [None, "Tentative", None, "Final", " answer"])
+        self.assertEqual(final["content"], "Final answer")
+        self.assertEqual(final["tool_calls"], [])
+        self.assertEqual(self.usage, [{}, {"input_tokens": 8, "output_tokens": 3, "total_tokens": 11}])
+        self.assertEqual(self.requests[0][2], self.requests[1][2])
+
+    def test_anthropic_observer_excludes_signatures_citations_and_tool_fragments(self):
+        def start(index, **block):
+            return {"type": "content_block_start", "index": index, "content_block": block}
+
+        def delta(index, **fragment):
+            return {"type": "content_block_delta", "index": index, "delta": fragment}
+
+        def stop(index):
+            return {"type": "content_block_stop", "index": index}
+
+        chunks = []
+        message = {"type": "message_start", "message": {"usage": {"input_tokens": 8}}}
+        interrupted = sse(message, start(0, type="text", text="Tentative"),
+                          {"type": "error", "error": {"type": "overloaded_error"}})
+        completed = sse(message, start(0, type="thinking", thinking=""),
+                        delta(0, type="thinking_delta", thinking="private reasoning"),
+                        delta(0, type="signature_delta", signature="private signature"), stop(0),
+                        start(1, type="redacted_thinking", data="private block"), stop(1),
+                        start(2, type="text", text="Final"), delta(2, type="text_delta", text=" answer"),
+                        delta(2, type="citations_delta", citation={"cited_text": "citation"}), stop(2),
+                        start(3, type="tool_use", id="tool-1", name="edit", input={}),
+                        delta(3, type="input_json_delta", partial_json='{"content":"private tool input"}'), stop(3),
+                        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 3}},
+                        {"type": "message_stop"})
+        result = self.send(interrupted, completed, profile={**PROFILE, "protocol": "anthropic"},
+                           text_observer=chunks.append)
+        self.assertEqual(chunks, [None, "Tentative", None, "Final", " answer"])
+        self.assertEqual(result["content"][0]["signature"], "private signature")
+        self.assertEqual(result["content"][2]["text"], "Final answer")
+        self.assertEqual(result["content"][3]["input"], {"content": "private tool input"})
+        self.assertEqual(self.usage, [{"input_tokens": 8}, {"input_tokens": 8, "output_tokens": 3, "total_tokens": 11}])
+
+    def test_text_observer_ignores_json_responses_and_secondary_choices(self):
+        chunks = []
+        answer = {"choices": [{"message": {"content": "Complete JSON reply"}, "finish_reason": "stop"}]}
+        self.assertEqual(self.send(Response(answer), text_observer=chunks.append), answer)
+        self.assertEqual(chunks, [])
+        secondary = sse({"choices": [{"index": 1, "delta": {"content": "Secondary text"}}]}, done=True)
+        with self.assertRaisesRegex(providers.ProviderError, "Unexpected model stream choice"):
+            self.send(secondary, text_observer=chunks.append)
+        self.assertEqual(chunks, [None])
+
+    def test_stream_cancellation_after_observed_text_does_not_retry(self):
+        chunks = []
+        response = sse({"choices": [{"index": 0, "delta": {"content": "Partial"}}]},
+                       {"choices": [{"index": 0, "finish_reason": "stop"}]}, done=True)
+        with self.assertRaises(InterruptedError):
+            self.send(response, text_observer=chunks.append, cancel=lambda: "Partial" in chunks)
+        self.assertEqual(chunks, [None, "Partial"])
+        self.assertEqual(len(self.requests), 1)
+
+    def test_stream_redactor_holds_shared_prefixes_and_matches_complete_replacement(self):
+        with tempfile.TemporaryDirectory() as state:
+            registry = providers.ProviderRegistry(state)
+            empty_snapshot = registry._keys()
+            self.assertEqual(registry.stream_redactor()("No key"), "No key")
+            for name, key in (("long", "secret-key-long"), ("short", "secret-key")):
+                registry.save({**PROFILE, "id": name, "model": "fixture-chat", "api_key": key})
+            redact = registry.stream_redactor()
+            chunks = ["Before sec", "ret-key", "-lo", "ng and secret-ke", "y! secret", "ary."]
+            emitted = [redact(chunk) for chunk in chunks]
+            self.assertEqual(emitted, ["Before ", "", "", "[redacted] and ", "[redacted]! ", "secretary."])
+            self.assertEqual("".join(emitted), registry.redact("".join(chunks)))
+            self.assertEqual(redact("Trailing secre"), "Trailing ")
+            self.assertEqual(registry.stream_redactor()("Independent attempt"), "Independent attempt")
+            self.assertEqual(registry.stream_redactor(empty_snapshot)("secret-key-long"), "secret-key-long")
+            snapshot = registry._keys()
+            registry.delete("long")
+            self.assertEqual(registry.stream_redactor(snapshot)("secret-key-long"), "[redacted]")
 
     def test_long_retry_after_outside_request_window_is_preserved_with_reported_usage(self):
         retry_at = self.now + 120

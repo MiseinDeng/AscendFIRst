@@ -5,11 +5,19 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from ascendfirst.vscode import discover_ssh_targets
+from ascendfirst.store import Store
+
+try:
+    from ascendfirst.vscode import discover_ssh_targets
+except ModuleNotFoundError as error:
+    if error.name != "ascendfirst.vscode":
+        raise
+    discover_ssh_targets = None
 
 
+@unittest.skipIf(discover_ssh_targets is None, "Optional editor discovery is not installed.")
 class VSCodeSSHTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -124,7 +132,9 @@ class VSCodeSSHTests(unittest.TestCase):
                 patch("ascendfirst.vscode._editor_titles", return_value=[]) as titles, \
                 patch("ascendfirst.environments.ssh_route") as route, \
                 patch("ascendfirst.environments._inspect") as inspect:
-            env = Environments(Mock(get_setting=Mock(return_value=[])))
+            store = Store(home / "state")
+            self.addCleanup(store.close)
+            env = Environments(store)
             first = env.probe()
             self.assertEqual([t["type"] for t in first["targets"]], ["local"])
             self.assertFalse(first["discovery"]["exhaustive"])
@@ -138,6 +148,8 @@ class VSCodeSSHTests(unittest.TestCase):
             self.assertFalse(current["discovery"]["remote_contacted"])
             candidate, = [t for t in current["targets"] if t["type"] == "ssh"]
             self.assertEqual(candidate["source"], "vscode_window")
+            self.assertEqual((candidate["authorization"], candidate["connection"]), ("unconfirmed", "unconfirmed"))
+            self.assertTrue(candidate["discovered_at"])
             for value in ("sample-node", "private", "unused", "internal.example"):
                 self.assertNotIn(value, json.dumps(current))
             titles.return_value = []

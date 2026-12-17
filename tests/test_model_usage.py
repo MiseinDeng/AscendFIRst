@@ -55,6 +55,8 @@ class UsagePeer(BaseHTTPRequestHandler):
 
 
 class ModelUsageTests(WorkspaceCase):
+    work_protocol = 1  # Replay the original serial handoff protocol.
+
     def setUp(self):
         super().setUp()
         self.peer = peer = ThreadingHTTPServer(("127.0.0.1", 0), UsagePeer)

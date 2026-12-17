@@ -157,6 +157,7 @@ def _comparable(origin, winner, require_observation):
               "measurement_protocol", "evaluator_version")
     return (left.get("contract_digest") == right.get("contract_digest")
             and all(left.get("identity", {}).get(k) == right.get("identity", {}).get(k) for k in fields)
+            and origin["evidence"].get("unit_overrides", {}) == winner["evidence"].get("unit_overrides", {})
             and (not require_observation or all(_has_context(row["evidence"]) for row in (origin, winner)))
             and origin["evidence"].get("comparison_context") == winner["evidence"].get("comparison_context"))
 
@@ -167,7 +168,7 @@ def _against_frozen_source(run, contract_digest):
             and manifest.get("identity", {}).get("source_identity") == run["source_hash"])
 
 
-def _performance_baseline(ticket, by_id):
+def _performance_baseline(ticket, by_id, repair_witness=None):
     origin = by_id.get(ticket["baseline_run_id"])
     if not _usable(origin):
         return None, None
@@ -190,13 +191,16 @@ def _performance_baseline(ticket, by_id):
     start, finish = ids.index(initial_id), ids.index(origin["id"])
     if start >= finish:
         return None, None
-    for key in ids[:finish]:
-        earlier = by_id[key]
-        if not _against_frozen_source(earlier, contract_digest):
-            continue
-        if _usable(earlier) or (earlier["source_hash"] == original_hash and earlier["status"] == VERIFIED
-                                and earlier["evidence"].get("verified") is True):
-            return None, None
+    if repair_witness is None:
+        for key in ids[:finish]:
+            earlier = by_id[key]
+            if not _against_frozen_source(earlier, contract_digest):
+                continue
+            if _usable(earlier) or (earlier["source_hash"] == original_hash and earlier["status"] == VERIFIED
+                                    and earlier["evidence"].get("verified") is True):
+                return None, None
+    elif repair_witness(origin, original_hash, contract_digest):
+        return None, None
     return origin, {**proof, "basis": "first_qualified_repair", "initial_run_id": initial_id,
                     "initial_source_hash": original_hash}
 
@@ -208,7 +212,7 @@ def _compared_conditions(samples, require_observation):
             and (not require_observation or all(_has_context(result) for result in results)))
 
 
-def _observations(ticket, terms, by_id, origin, proof):
+def _observations(ticket, terms, by_id, origin, proof, pair_runs=None):
     """Use one observation for every criterion. Never compose gains across a chain of champions."""
     winner = by_id.get(ticket["champion_run_id"])
     if not _usable(winner):
@@ -223,7 +227,7 @@ def _observations(ticket, terms, by_id, origin, proof):
     if winner["source_hash"] == origin["source_hash"]:
         return winner, winner if not require_observation or _has_context(winner["evidence"]) else None, False
     # A fresh paired measurement of this exact source may live in a separate run.
-    for run in reversed(by_id.values()):
+    for run in pair_runs(winner, origin) if pair_runs is not None else reversed(by_id.values()):
         if run["source_hash"] != winner["source_hash"] or not _usable(run):
             continue
         paired = run["evidence"].get("paired")
@@ -280,13 +284,13 @@ def _measure(term, metric, run, origin, proof):
     return result
 
 
-def assess(ticket, inputs, runs):
+def assess(ticket, inputs, runs, *, repair_witness=None, pair_runs=None):
     spec = ticket["spec"]
     terms, ongoing, revision = _current(spec, inputs)
     metrics = {m["name"]: m for m in spec.get("contract", {}).get("metrics", [])}
     by_id = {r["id"]: r for r in runs if r["ticket_id"] == ticket["id"]}
-    baseline, proof = _performance_baseline(ticket, by_id)
-    run, origin, needs_pair = _observations(ticket, terms, by_id, baseline, proof)
+    baseline, proof = _performance_baseline(ticket, by_id, repair_witness)
+    run, origin, needs_pair = _observations(ticket, terms, by_id, baseline, proof, pair_runs)
     rows = []
     for key, term in terms.items():
         if term.get("op") == "verified":

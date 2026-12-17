@@ -55,7 +55,7 @@ class PersistentResearch(unittest.TestCase):
             "acceptance": {"paired_pairs": 1, "comparison_anchor": "champion"}})["project"]["id"]
 
     def open(self):
-        self.app = Runtime(self.home / "state")
+        self.app = Runtime(self.home / "state", work_protocol=1)
         self.addCleanup(self.app.close)
         self.app.providers.complete = self.complete
 

@@ -32,6 +32,8 @@ def current(messages):
 
 
 class ResearchDialogue(WorkspaceCase):
+    work_protocol = 1  # Replay the original serial handoff protocol.
+
     def setUp(self):
         super().setUp()
         self.steps = {"ticket_planner": deque(), "ticket_coder": deque()}

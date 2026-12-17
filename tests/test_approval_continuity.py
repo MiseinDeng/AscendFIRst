@@ -48,7 +48,7 @@ class ApprovalContinuity(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         copies, decisions = [], []
 
-        def command(_command, cwd, _timeout):
+        def command(_command, cwd, _timeout, cancel=None, output_limit=None):
             copy = Path(cwd)
             copies.append(copy)
             entered.set()
@@ -71,6 +71,45 @@ class ApprovalContinuity(unittest.TestCase):
         self.assertEqual(decisions[0]["approval"]["status"], "succeeded")
         self.assertFalse(copies[0].exists())
 
+    def assert_command_not_started(self, action):
+        rt = self.runtime
+        with patch("ascendfirst.runtime.run_command") as shell:
+            result = rt.confirm_approval(action["id"], expected_digest=action["digest"])
+        shell.assert_not_called()
+        self.assertEqual(result["approval"]["status"], "failed")
+        self.assertIs(result["result"]["started"], False)
+        receipt, = [row["content"] for row in rt.chat_messages()["messages"] if row["role"] == "approval"]
+        self.assertTrue(receipt["command_not_started"])
+
+    def test_default_binding_change_after_claim_reports_not_started(self):
+        rt = self.runtime
+        rt.actions.set_policy("confirm", expected_version=0)
+        replies = iter([call("run_command", "command", command="fixture"), {"content": "Ready."}])
+        rt.providers.complete = lambda *_args, **_kwargs: next(replies)
+        action, = rt.route("Run a check", project_id=None)["approvals"]
+        binding = rt._command_binding(**action["params"])
+        changed = {**binding, "root_identity": [0, 0]}
+        with patch.object(rt, "_command_binding", side_effect=[binding, changed]):
+            self.assert_command_not_started(action)
+
+    def test_late_approval_for_retired_copy_reports_not_started(self):
+        rt = self.runtime
+        project = rt.store.save_project({"root": str(self.project)})
+        rt.actions.set_policy("confirm", expected_version=0)
+
+        def offer_command():
+            with rt._command_copy(self.project, create=True):
+                pass
+            return call("run_command", "command", command="fixture")
+
+        replies = iter([offer_command, lambda: {"content": "Ready."}])
+        rt.providers.complete = lambda *_args, **_kwargs: next(replies)()
+        action, = rt.route("Run in the existing copy", project_id=project["id"])["approvals"]
+        self.assertTrue(action["bindings"]["_authority"]["scope"]["copy_id"])
+        rt.providers.complete = lambda *_args, **_kwargs: {"content": "New topic."}
+        rt.route("Unrelated turn", project_id=None)
+        self.assert_command_not_started(action)
+
     def test_rejection_reaches_active_original_turn_before_a_queued_message(self):
         rt = self.runtime
         (self.project / "notes.txt").write_text("notes", encoding="utf-8")
@@ -81,7 +120,8 @@ class ApprovalContinuity(unittest.TestCase):
         def model(messages, **_):
             requests.append(messages)
             if len(requests) == 1:
-                return call("read_file", "read", root=str(self.project), path="notes.txt")
+                return call("read_file", "read", root=str(self.project), path="notes.txt",
+                            approval_reason="Read notes outside the active project")
             if len(requests) == 2:
                 entered.set()
                 self.assertTrue(release.wait(4))
@@ -106,7 +146,8 @@ class ApprovalContinuity(unittest.TestCase):
     def test_settled_decision_is_projected_once_after_restart(self):
         rt = self.runtime
         (self.project / "notes.txt").write_text("notes", encoding="utf-8")
-        replies = iter([call("read_file", "read", root=str(self.project), path="notes.txt"),
+        replies = iter([call("read_file", "read", root=str(self.project), path="notes.txt",
+                             approval_reason="Read the specified external notes"),
                         {"content": "Awaiting review"}])
         rt.providers.complete = lambda *_args, **_kwargs: next(replies)
         turn = rt.submit_chat("Read notes")["turn_id"]

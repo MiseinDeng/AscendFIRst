@@ -11,12 +11,16 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from ascendfirst.eval import VERIFIED
+from ascendfirst.evidence import ticket_run_view
 from ascendfirst.runtime import EventHub, Runtime
 from ascendfirst.server import CLIENT_HEADER, CSRF_HEADER, TOKEN_HEADER, WorkspaceServer
 from ascendfirst.store import encode, new_id, now
 
 
 class WorkspaceCase(unittest.TestCase):
+    work_protocol = 2
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -27,7 +31,7 @@ class WorkspaceCase(unittest.TestCase):
         self.web.mkdir()
         (self.web / "index.html").write_text("<title>Workspace</title>", encoding="utf-8")
         (self.root / "private.html").write_text("outside web", encoding="utf-8")
-        self.runtime = Runtime(self.root / "state")
+        self.runtime = Runtime(self.root / "state", work_protocol=self.work_protocol)
         self.addCleanup(self.runtime.close)
         self.server = WorkspaceServer(self.runtime, port=0, web_dir=self.web)
         self.addCleanup(self.server.server_close)
@@ -64,8 +68,8 @@ class WorkspaceCase(unittest.TestCase):
         return self.request("POST", "/api/chat/messages", {"message": message, "client_turn_id": client_turn_id},
                             status=202)
 
-    def wait_until(self, read, condition):
-        deadline = time.monotonic() + 5
+    def wait_until(self, read, condition, *, timeout=5):
+        deadline = time.monotonic() + timeout
         value = read()
         while not condition(value) and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -163,6 +167,14 @@ class ServerTests(WorkspaceCase):
         self.request("DELETE", "/api/targets/cpu")
         self.assertEqual(self.request("GET", "/api/targets")["targets"], [])
 
+    def test_custom_launcher_validation_is_shared_with_the_web_editor(self):
+        target = {"type": "custom", "name": "remote runner", "command": ["runner", "{argv}"]}
+        saved = self.request("POST", "/api/targets", target)
+        self.assertEqual(saved["command"], target["command"])
+        for bad in (["runner", "{argv}", "{argv}"], "runner {argv}", ["runner", "{argv}xxx"]):
+            self.request("POST", "/api/targets", {**saved, "command": bad}, status=400)
+        self.assertEqual(self.request("GET", "/api/targets")["targets"], [saved])
+
     def test_project_contract_and_memory_rest(self):
         project = self.request("POST", "/api/projects", {"root": str(self.project_dir)})
         self.assertEqual(self.request("GET", "/api/projects")["projects"], [project])
@@ -199,6 +211,49 @@ class ServerTests(WorkspaceCase):
         self.request("DELETE", f'/api/projects/{project["id"]}')
         self.assertEqual(self.request("GET", "/api/projects")["projects"], [])
 
+    def test_pending_work_command_stays_with_the_ticket_and_out_of_chat(self):
+        project = self.runtime.save_contract(self.project_dir, {
+            "python_check": "def check(source_dir, work_dir):\n    return True\n"
+        })["project"]
+        calls = []
+        def model(messages, *, purpose, conversation, **options):
+            calls.append((purpose, conversation))
+            if len(calls) == 1:
+                return {"content": "", "tool_calls": [
+                    {"id": "probe", "name": "run_command", "arguments": {"command": "fixture version"}}]}
+            if len(calls) == 2:
+                result = json.loads(messages[-1]["content"])
+                self.assertEqual((result["status"], result["execution_state"]), ("outside_grant", "not_run"))
+                self.assertFalse(self.runtime.actions.list("pending"))
+                return {"content": "", "tool_calls": [
+                    {"id": "job", "name": "run_command", "arguments": {"command": "fixture version",
+                                                                      "approval_reason": "Need exact host version"}},
+                    {"id": "return", "name": "finish", "arguments": {"summary": "Awaiting receipt."}}]}
+            return {"content": "No further commands needed."}
+        self.runtime.providers.complete = model
+        ticket = self.runtime.create_ticket(project["id"], "Review the current environment.", {
+            "continue_research": True, "budget_grant": {"max_model_calls": 4}, "distill": False})
+        path = "/api/tickets/" + ticket["id"]
+        waiting = self.wait_until(lambda: self.request("GET", path), lambda t: t.get("wait_reason") == "work_approval")
+        offer, = self.request("GET", "/api/approvals?status=pending")["approvals"]
+        self.assertEqual(offer["arguments"]["command"], "fixture version")
+        owner = offer["arguments"]["work"]
+        self.assertEqual(owner["ticket_id"], ticket["id"])
+        self.assertEqual(owner["work_id"], waiting["work_items"][0]["id"])
+        self.assertEqual(offer["origin"], "work:" + owner["work_id"])
+        self.assertNotIn("session_id", owner)
+        self.assertNotIn("grant_identity", owner)
+        self.assertNotIn("root", offer["arguments"])
+        receipt_path = f'/api/approvals/{offer["id"]}'
+        self.assertEqual(self.request("GET", receipt_path), offer)
+        result = self.request("POST", receipt_path + "/reject", {"expected_digest": offer["digest"]})
+        self.assertEqual(result["approval"]["status"], "rejected")
+        self.assertNotIn("continued_turn_id", result)
+        self.wait_until(lambda: self.request("GET", path), lambda t: t.get("wait_reason") == "no_new_evidence")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(set(calls)), 1)
+        self.assertNotIn(offer["id"], self.runtime.store.chat_approval_ids())
+
     def test_model_tool_approval(self):
         contract = {"name": "Approved sample", "stages": {"correctness": {"command": ["python", "check.py"]}}}
         expected_file = self.project_dir / "ascendfirst.json"
@@ -207,7 +262,8 @@ class ServerTests(WorkspaceCase):
             if messages[-1]["role"] == "user":
                 return {"role": "assistant", "content": "", "tool_calls": [{
                     "id": "first-call", "name": "save_contract",
-                    "arguments": {"root": str(self.project_dir), "contract": contract},
+                    "arguments": {"root": str(self.project_dir), "contract": contract,
+                                  "approval_reason": "Persist the project contract."},
                 }]}
             return {"role": "assistant", "content": "Waiting for approval."}
 
@@ -239,6 +295,46 @@ class ServerTests(WorkspaceCase):
         self.assertTrue(any(message["role"] == "user" for message in history))
         self.request("POST", "/api/chat/reset")
         self.assertEqual(self.request("GET", "/api/chat/messages")["messages"], [])
+
+    def test_chat_role_choices_are_bound_to_the_turn_and_follow_its_approval(self):
+        rt = self.runtime
+        policy = rt.actions.policy()
+        rt.actions.set_policy("confirm", policy["roots"], policy["mounts"], policy["budget_grant"],
+                              expected_version=policy["revision"])
+        for model in ("dialog", "plan", "work"):
+            rt.save_model({"id": model, "base_url": self.server.url, "model": model})
+        project = rt.save_contract(self.project_dir, {
+            "python_check": "def check(source_dir, work_dir): return True",
+        })["project"]
+        calls = []
+
+        def complete(messages, **kwargs):
+            calls.append((kwargs.get("purpose"), kwargs.get("model_id")))
+            if len(calls) == 1:
+                return {"content": "", "tool_calls": [{"id": "make", "name": "delegate", "arguments": {
+                    "outcome": "verified_delivery", "approval_reason": "请确认这次交付",
+                    "options": {"criteria": {"verified": {"op": "verified"}}},
+                }}]}
+            return {"content": "已接受委托。"}
+
+        rt.providers.complete = complete
+        url = "/api/chat/messages"
+        body = {"message": "检查工程并交付。", "client_turn_id": "assigned", "project_id": project["id"],
+                "model_id": "dialog", "role_models": {"planner": "plan", "coder": "work"}}
+        for invalid in ({"other": "plan"}, {"planner": "missing"}, {"coder": []}):
+            self.request("POST", url, {**body, "role_models": invalid}, status=400)
+        sent = self.request("POST", url, body, status=202)
+        retry = self.request("POST", url, {**body, "role_models": {"coder": "work", "planner": "plan"}}, status=202)
+        self.assertEqual(sent["turn_id"], retry["turn_id"])
+        self.request("POST", url, {**body, "role_models": {"planner": "work"}}, status=409)
+        pending, = self.wait_until(lambda: rt.actions.list("pending"), bool)
+        self.assertEqual(calls[0], ("main_chat", "dialog"))
+        self.assertEqual(pending["bindings"]["role_models"], body["role_models"])
+        self.request("POST", f'/api/approvals/{pending["id"]}/approve',
+                     {"expected_digest": pending["digest"], "continue_turn": True})
+        ticket, = rt.store.tickets()
+        self.assertEqual(ticket["spec"]["role_models"], body["role_models"])
+        self.assertEqual(ticket["spec"]["model_id"], "dialog")
 
     def test_chat_submission_replays_key_and_pages_display_messages(self):
         entered, release = threading.Event(), threading.Event()
@@ -497,6 +593,124 @@ class ServerTests(WorkspaceCase):
         self.assertEqual(self.runtime.store.project(project["id"])["archived"], 1)
         self.assertEqual(self.request("GET", ticket_path)["champion_run_id"], run_id)
 
+    def test_metric_track_uses_exact_baseline_pairs_outside_the_run_page(self):
+        project = self.request("POST", "/api/projects", {"root": str(self.project_dir)})
+        store = self.runtime.store
+        contract = {"metrics": [{"name": "latency", "unit": "ms", "direction": "min"}]}
+        ticket = store.create_ticket(project["id"], "Measured improvement", {
+            "contract": contract,
+            "execution_grant": {"contract_digest": "fixture", "contract": contract},
+            "track": {"view": "speedup", "metrics": ["latency"]},
+        }, status="completed")
+        ids = [f"{index:032x}" for index in range(1, 15)]
+        baseline, champion = ids[:2]
+
+        def observed(value, **more):
+            return {"status": VERIFIED, "verified": True, "metrics": {"latency": value},
+                    "comparison_context": {"protocol": "fixture"}, **more}
+
+        stamp = now()
+        with store.transaction() as db:
+            for index, run_id in enumerate(ids):
+                evidence = observed(80 if index else 120)
+                reference = None
+                if index in (2, 3, 4):
+                    reference = champion if index == 4 else baseline
+                    evidence["paired"] = {"reference_run_id": reference, "valid_pairs": 1, "samples": [{
+                        "a": observed(60, stages=[{"stderr": "unpublished raw sample"}]),
+                        "b": {**observed(30), "verified": index != 3},
+                    }]}
+                manifest = {"contract_digest": "fixture",
+                            "identity": {"measurement_protocol": "fixture", "input_set_digest": "fixture"}}
+                result = {"evidence": evidence} if index == 2 else evidence
+                db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (run_id, ticket["id"], 1, None, reference, f"{index:064x}", "a" * 64,
+                            VERIFIED, 2 if reference else 1, encode(manifest), encode(result), stamp))
+            db.execute("UPDATE tickets SET baseline_run_id=?,champion_run_id=? WHERE id=?",
+                       (baseline, champion, ticket["id"]))
+
+        page = ticket_run_view(self.runtime, ticket["id"])
+        self.assertIsNotNone(page["next_offset"])
+        self.assertNotIn(ids[2], [item["id"] for item in page["runs"]])
+        detail = self.request("GET", f'/api/tickets/{ticket["id"]}')
+        track = detail["metric_track"]
+        self.assertEqual((track["baseline_run_id"], track["unit"], track["excluded"]), (baseline, "×", 2))
+        points = track["points"]
+        self.assertEqual(points[:3], [
+            {"run_id": baseline, "ordinal": 1, "value": 1},
+            {"run_id": champion, "ordinal": 2, "value": 1.5},
+            {"run_id": ids[2], "ordinal": 3, "value": 2, "pairs": 1},
+        ])
+        self.assertEqual(points[3], {"run_id": ids[5], "ordinal": 6, "value": 1.5, "break_before": True})
+        self.assertEqual(points[-1]["run_id"], ids[-1])
+        self.assertEqual(detail["champion_run_id"], champion)
+        self.assertEqual(detail["assessment"], self.runtime.ticket_details(ticket["id"])["assessment"])
+        self.assertNotIn("unpublished raw sample", json.dumps(detail))
+        self.assertNotIn("track_samples", json.dumps(detail))
+        self.assertNotIn("metric_track", self.runtime.tickets_service.focused_detail(ticket["id"]))
+        self.assertNotIn("metric_track", self.request("GET", "/api/tickets")["tickets"][0])
+
+    def test_metric_track_and_run_rows_share_historical_unit_evidence(self):
+        project = self.request("POST", "/api/projects", {"root": str(self.project_dir)})
+        store = self.runtime.store
+        contract = {"metrics": [{"name": "latency", "unit": "ms", "direction": "min"},
+                                {"name": "score", "direction": "max"}]}
+        ticket = store.create_ticket(project["id"], "Keep original measurement units", {
+            "contract": contract,
+            "execution_grant": {"contract_digest": "current", "contract": contract},
+        }, status="completed")
+        ids = [f"{index:032x}" for index in range(1, 6)]
+        rows = [
+            ("current", 1000, 0, {"latency": "us", "score": None}, None),
+            ("current", 2, 3, None, None),
+            ("current", 3, 3, None, None),
+            ("current", 4, 5, None, None),
+            ("other", 9000, 0, None, {"latency": "us"}),
+        ]
+        with store.transaction() as db:
+            for run_id, (digest, value, pairs, header, overrides) in zip(ids, rows):
+                identity = {"input_set_digest": "fixture", "repeat_spec": {"pairs": pairs, "repeat_id": run_id}}
+                manifest = {"contract_digest": digest, "identity": identity}
+                if header is not None:
+                    manifest["measurement"] = {"schema_version": 1, "metric_units": header}
+                evidence = {"status": VERIFIED, "verified": True, "metrics": {"latency": value, "score": 1}}
+                if pairs:
+                    evidence["paired"] = {"valid_pairs": pairs}
+                if overrides:
+                    evidence["unit_overrides"] = overrides
+                db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (run_id, ticket["id"], 1, None, None, run_id.zfill(64), "a" * 64, VERIFIED,
+                            2 * pairs if pairs else 1, encode(manifest), encode(evidence), "2026-01-01T00:00:00Z"))
+        detail = self.request("GET", f'/api/tickets/{ticket["id"]}')
+        self.assertEqual([run["metric_units"] for run in detail["runs"]], [
+            {"latency": "us", "score": ""},
+            {"latency": "ms", "score": ""},
+            {"latency": "ms", "score": ""},
+            {"latency": "ms", "score": ""},
+            {"latency": "us", "score": None},
+        ])
+        track = detail["metric_track"]
+        self.assertEqual((track["metrics"], track["unit"]), (["latency"], "ms"))
+        self.assertEqual(track["points"], [
+            {"run_id": ids[0], "ordinal": 1, "value": 1},
+            {"run_id": ids[1], "ordinal": 2, "value": 2, "pairs": 3, "break_before": True},
+            {"run_id": ids[2], "ordinal": 3, "value": 3, "pairs": 3},
+            {"run_id": ids[3], "ordinal": 4, "value": 4, "pairs": 5, "break_before": True},
+            {"run_id": ids[4], "ordinal": 5, "value": 9, "break_before": True},
+        ])
+
+    def test_metric_track_option_is_validated_at_ticket_creation(self):
+        project = self.runtime.save_contract(self.project_dir, {
+            "stages": {"verify": ["fixture"]},
+            "metrics": [{"name": "score", "direction": "max"}],
+        })["project"]
+        body = {"project_id": project["id"], "goal": "Validate the score", "options": {
+            "track": {"view": "speedup", "metrics": ["score"]},
+        }}
+        self.assertIn("Speedup requires duration metrics", self.request("POST", "/api/tickets", body,
+                                                                      status=400)["error"])
+        self.assertEqual(self.request("GET", "/api/tickets")["tickets"], [])
+
     def test_sse_delivery_and_replay(self):
         epoch = self.session["event_epoch"]
         connection, response = self.open_events(f"?event_epoch={epoch}")
@@ -527,6 +741,39 @@ class ServerTests(WorkspaceCase):
                 self.assertEqual(event["type"], "resync.required")
                 self.assertEqual(event["payload"]["event_epoch"], epoch)
                 response.close()
+
+    def test_tray_status_and_exit_keep_active_and_queued_turns(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def held(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(6))
+            return {"content": "Completed."}
+
+        self.runtime.providers.complete = held
+        activity = "/api/tray/activity"
+        self.request("GET", activity, status=403)
+        headers = {TOKEN_HEADER: self.token}
+        idle = {"chatting": 0, "pending": 0, "tasks": 0}
+        self.assertEqual(self.request("GET", activity, headers=headers), idle)
+        self.submit("Investigate.", "tray-running")
+        self.assertTrue(entered.wait(2))
+        self.submit("Summarize.", "tray-queued-1")
+        last = self.submit("Review.", "tray-queued-2")["turn_id"]
+        self.assertEqual(self.request("GET", activity, headers=headers),
+                         {"chatting": 1, "pending": 2, "tasks": 0})
+        self.request("POST", "/api/desktop/shutdown", {"mode": "graceful"}, status=409)
+        self.assertFalse(self.server.stopping.is_set())
+        release.set()
+        self.wait_until(lambda: self.request("GET", "/api/chat/messages"), lambda value:
+                        value["turn"]["id"] == last and value["turn"]["status"] == "completed")
+        self.assertEqual(self.request("GET", activity, headers=headers), idle)
+        project = self.runtime.store.save_project({"root": str(self.project_dir), "name": "tray"})
+        self.runtime.store.create_ticket(project["id"], "Review", status="running")
+        self.assertEqual(self.request("GET", activity, headers=headers), {**idle, "tasks": 1})
+        self.request("POST", "/api/desktop/shutdown", {"mode": "graceful"}, status=409)
+        self.assertFalse(self.server.stopping.is_set())
 
     def test_shutdown(self):
         self.assertEqual(self.request("GET", "/api/desktop/runtime"), {"active_count": 0, "active_tasks": []})

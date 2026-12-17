@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -10,8 +11,9 @@ from unittest.mock import patch
 
 from ascendfirst import delivery
 from ascendfirst.actions import ExecutionGrant
-from ascendfirst.eval import (VERIFIED, CleanupUnknown, Evaluator, ProjectContract, evaluation_identity,
+from ascendfirst.eval import (VERIFIED, CleanupUnknown, EvaluationBlocked, Evaluator, ProjectContract, evaluation_identity,
                              measurement_issues, run_snapshot)
+from ascendfirst.feedback import tool_failure
 from ascendfirst.runtime import Runtime
 from ascendfirst.store import Store
 
@@ -343,9 +345,15 @@ path.write_text(json.dumps({{"verified": verified, "metrics": metrics}}))
         ticket = self.ticket(physical=4)["id"]
         draft = self.evaluator.prepare(ticket)
         self.write(draft, 90)
-        with self.assertRaisesRegex(RuntimeError, "budget exhausted"):
+        with self.assertRaisesRegex(EvaluationBlocked, "budget exhausted") as failure:
             self.evaluator.evaluate(ticket)
         self.assertEqual([run["units"] for run in self.store.runs(ticket)], [1])
+        receipt = tool_failure(failure.exception, check_effect=True)
+        self.assertEqual(receipt["execution_state"], "not_run")
+        self.assertEqual(receipt["shortfall"], {"max_physical_runs": 1})
+        self.assertEqual(receipt["planned_physical_runs"], 4)
+        self.assertIn("read_run", receipt["next_step"])
+        self.assertNotIn("retry", receipt)
 
     def test_single_run_references_the_comparison_anchor_separately_from_source_parent(self):
         ticket = self.ticket()["id"]
@@ -467,6 +475,8 @@ path.write_text(json.dumps({{"verified": verified, "metrics": metrics}}))
             elif "runner.py" in shell:
                 self.assertEqual(len(list((self.root / "resource-locks").glob("*.unknown"))), 1)
                 result.update(exit_code=255, timed_out=True)
+            elif token := re.search(r"ascendfirst-group:[a-z0-9-]+", shell):
+                result["stderr"] = f"\n{token.group()} exited 0\n"
             return result
 
         with patch("ascendfirst.eval.run_command", side_effect=disconnected):

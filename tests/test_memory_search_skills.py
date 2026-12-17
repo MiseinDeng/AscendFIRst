@@ -306,7 +306,10 @@ class MemorySearchSkillsTest(unittest.TestCase):
         self.assertNotEqual(first["content_digest"], second["content_digest"])
         self.assertEqual(self.knowledge.read(path, root=root, seen=seen)["content"], "distinctive revision")
         self.assertEqual(self.knowledge.read(path, root=root, snapshot=snapshot)["content"], first_text)
-        self.assertEqual(self.knowledge.search("msprof", root=root), [])
+        # The bundled performance method can also mention msprof. Only the
+        # superseded project revision must disappear from live search.
+        self.assertNotIn(path, [hit["path"] for hit in self.knowledge.search("msprof", root=root)])
+        self.assertIn(path, [hit["path"] for hit in self.knowledge.search("msprof", snapshot=snapshot)])
         with patch("ascendfirst.knowledge.os.walk", side_effect=AssertionError("query scanned an unchanged skill tree")):
             self.assertEqual(self.knowledge.search("distinctive", root=root)[0]["path"], path)
         draft = self.store.state_dir / "tickets" / "test" / "attempts" / "1" / "draft"

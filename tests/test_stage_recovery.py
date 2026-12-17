@@ -41,7 +41,7 @@ class StageRecoveryTest(unittest.TestCase):
     def open_runtime(self, responder):
         # Install the scripted endpoint before the real startup scheduler claims persisted work.
         with patch.object(Tickets, "start"):
-            runtime = Runtime(self.root / "state")
+            runtime = Runtime(self.root / "state", work_protocol=1)
         self.addCleanup(runtime.close)
         runtime.providers.complete = responder
         runtime.tickets_service.start()

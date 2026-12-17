@@ -1,4 +1,4 @@
-"""Verify Coder resumes the actual messages sent on an existing page."""
+"""The main conversation alone resumes an existing page across turns."""
 
 import json
 import tempfile
@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ascendfirst.agent import AgentLoop
-from ascendfirst.briefing import research_scope
 from ascendfirst.context import ContextLimits, project
 from ascendfirst.history import tool_meta, transcript
 from ascendfirst.memory import ExperienceMemory
@@ -21,7 +20,7 @@ class PageReplayTests(unittest.TestCase):
         self.store = Store(Path(directory.name))
         self.addCleanup(self.store.close)
         self.memory = ExperienceMemory(self.store)
-        self.scope = research_scope("ticket-page-replay", ())
+        self.scope = "router"
         self.agent = AgentLoop(SimpleNamespace(memory=self.memory), self.scope, None, (),
                                materials=SimpleNamespace(_scopes=lambda: {"workspace"}))
         self.profile = {"protocol": "openai_compatible", "model": "test-model", "streaming": False}
@@ -46,7 +45,7 @@ class PageReplayTests(unittest.TestCase):
         next(row for row in reversed(messages) if row["role"] == "user")["required"] = True
         authorized, _valid = self.agent.visible(messages)
         projected = project(authorized, self.tools, limits=self.limits, estimate=self.estimate,
-                            conversation=self.scope, purpose="ticket_coder", previous=previous)
+                            conversation=self.scope, purpose="main_chat", previous=previous)
         return projected, self.payload(projected.messages, self.tools)["messages"]
 
     def opening(self, focus):
@@ -65,7 +64,7 @@ class PageReplayTests(unittest.TestCase):
         return self.exchange(opening, group, "run_eval", {
             "id": f"run-{opening['turn_id']}-{group}", "status": "failed", "log": "log entry " * 200})
 
-    def test_coder_resume_reloads_retained_groups_before_cut_and_rechecks_memory(self):
+    def test_main_resume_reloads_retained_groups_before_cut_and_rechecks_memory(self):
         note = "The workspace memory records an independent calibration."
         saved = self.memory.save({"topic": "Calibration", "body": note})
         card = self.memory.get_for_model(saved["id"], scopes={"workspace"})
@@ -96,7 +95,7 @@ class PageReplayTests(unittest.TestCase):
         _after_revocation, replayed = self.page(before.state)
         self.assertFalse(any(note in (message.get("content") or "") for message in replayed))
 
-    def test_coder_keeps_page_marker_position_after_second_page_break(self):
+    def test_main_keeps_page_marker_position_after_second_page_break(self):
         first_opening = self.opening("collect the initial evidence")
         for group in range(1, 13):
             self.evaluation(first_opening, group)

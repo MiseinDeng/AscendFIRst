@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue';
 import { isFileDrag } from './intake';
+import WebIcon from '../../app/WebIcon.vue';
 
 const props = defineProps<{ draft: string; contextKey: string }>();
 const emit = defineEmits<{ excerpt: [text: string] }>();
@@ -100,12 +101,12 @@ defineExpose({ handleBrowserDrop });
 
 <template>
   <button ref="trigger" class="icon-button material-attachment-button" type="button" aria-label="附加文本文件"
-    title="附加文本文件" aria-haspopup="dialog" @click="pick">+</button>
+    title="附加文本文件，也可以直接拖入" aria-haspopup="dialog" @click="pick"><WebIcon name="add" /></button>
   <input ref="picker" type="file" hidden @change="select">
   <dialog ref="dialog" class="material-preview-dialog" :aria-labelledby="titleId" @cancel.prevent="close">
     <div class="panel-head">
       <h2 :id="titleId">文本材料预览</h2>
-      <button class="icon-button" type="button" aria-label="关闭材料预览" autofocus @click="close">×</button>
+      <button class="icon-button" type="button" aria-label="关闭材料预览" autofocus @click="close"><WebIcon name="close" /></button>
     </div>
     <p v-if="reading" role="status">正在读取文件…</p>
     <template v-if="file">
@@ -137,4 +138,42 @@ defineExpose({ handleBrowserDrop });
   border-radius: 7px;
 }
 .material-preview-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+[data-shell="web"] .material-preview-dialog {
+  width: min(35rem, calc(100% - 1.5rem));
+  max-height: min(44rem, calc(100dvh - 1.5rem));
+  padding: .85rem 1rem 1rem;
+  border-radius: var(--panel-radius);
+  box-shadow: var(--shadow);
+}
+[data-shell="web"] .material-preview-dialog .panel-head {
+  gap: .65rem;
+  padding-bottom: .48rem;
+  border-bottom: 1px solid var(--line);
+}
+[data-shell="web"] .material-preview-dialog h2 { font-size: 1rem; line-height: 1.42; }
+[data-shell="web"] .material-preview-dialog .icon-button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border-radius: var(--control-radius);
+  color: var(--control);
+  font-size: .94rem;
+}
+[data-shell="web"] .material-preview-dialog .icon-button:hover { background: var(--subtle); }
+[data-shell="web"] .material-preview-dialog .material-preview-name { margin-top: .72rem; }
+[data-shell="web"] .material-preview-dialog .material-preview-count { font-size: .82rem; }
+[data-shell="web"] .material-preview-text {
+  margin-block: .62rem;
+  padding: .58rem .65rem;
+  border-radius: var(--control-radius);
+  background: var(--subtle);
+  font-size: .8rem;
+  line-height: 1.58;
+}
+[data-shell="web"] .material-preview-text:focus-visible { outline: 1px solid var(--control); outline-offset: -1px; }
+[data-shell="web"] .material-preview-actions { flex-wrap: wrap; gap: .45rem; margin-top: .68rem; }
 </style>
