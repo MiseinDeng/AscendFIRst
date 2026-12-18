@@ -18,7 +18,8 @@ exec 2>&3 3>&-
 finish() {
     trap '' USR1
     printf '%s %s %s\n' "$$" "$1" "$2" > "$state/result"
-    kill -s KILL "-$$"
+    # dash needs the option terminator before a negative process-group ID.
+    kill -s KILL -- "-$$"
 }
 trap 'finish timed_out 124' USR1
 (
@@ -26,7 +27,7 @@ trap 'finish timed_out 124' USR1
     sleep "$duration" || exit 125
     kill -s USR1 "$$" 2>/dev/null
     sleep 0.5
-    kill -s KILL "-$$"
+    kill -s KILL -- "-$$"
 ) </dev/null &
 sh -c "$payload" </dev/null &
 wait "$!"

@@ -9,6 +9,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlencode, urlsplit
 from xml.etree import ElementTree
 
+from . import __version__
 from .feedback import ToolProblem
 from .web_transport import PublicConnection, public_address, request_timeout, within_web_deadline
 
@@ -92,7 +93,7 @@ def _download(query, remaining):
     path = "/search?" + urlencode({"format": "rss", "q": query})
     connection = PublicConnection(_BING_HOST, 443, remaining=remaining, connect_timeout=2.0)
     try:
-        connection.request("GET", path, headers={"Host": _BING_HOST, "User-Agent": "AscendFIRst/1.0",
+        connection.request("GET", path, headers={"Host": _BING_HOST, "User-Agent": f"AscendFIRst/{__version__}",
                            "Accept-Encoding": "identity", "Accept": "application/rss+xml, application/xml, text/xml"})
         with connection.getresponse() as response:
             if response.status != 200:

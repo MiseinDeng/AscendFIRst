@@ -304,11 +304,22 @@ class SkillSnapshotTests(unittest.TestCase):
             (self.skill / "outside").symlink_to(outside, target_is_directory=True)
         except (NotImplementedError, OSError) as error:
             self.skipTest(f"Symlinks unavailable: {error}")
-        frozen = self.ticket_snapshot("First ticket")
-        skill = self.skill_revision(frozen)
-        for relative in ("outside.md", "outside/SKILL.md"):
-            with self.assertRaises(KeyError):
-                self.knowledge.read(f"{skill['prefix']}/{relative}", snapshot=frozen)
+        # Execution grants reject linked project entries. A skill can also be
+        # selected independently of the files included in an execution grant.
+        with self.assertRaisesRegex(ValueError, "Directory links are unsupported"):
+            self.propose("Project with links")
+        self.runtime.store.save_project({"root": str(self.project)})
+        project_skill = self.knowledge.capture(self.project)
+
+        self.knowledge.skill_directory.mkdir(exist_ok=True)
+        self.skill.rename(self.knowledge.skill_directory / self.skill.name)
+        ticket_skill = self.ticket_snapshot("Project with a user skill")
+        for frozen in (project_skill, ticket_skill):
+            prefix = self.skill_revision(frozen)["prefix"]
+            self.assertEqual(self.knowledge.read(f"{prefix}/method.md", snapshot=frozen)["content"], "attachment A")
+            for relative in ("outside.md", "outside/SKILL.md"):
+                with self.assertRaises(KeyError):
+                    self.knowledge.read(f"{prefix}/{relative}", snapshot=frozen)
 
 
 if __name__ == "__main__":
