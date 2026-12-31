@@ -71,16 +71,25 @@ export async function fetchVerifiedDelivery(
   return { blob, filename };
 }
 
-export async function fetchVerifiedRunSource(connection: Connection, ticketId: string, runId: string) {
+async function fetchRunArchive(connection: Connection, ticketId: string, runId: string, kind: 'source' | 'champion') {
   if (!isWorkspaceId(ticketId) || !isWorkspaceId(runId)) throw new Error('工单或运行编号无效。');
-  const response = await fetchArchive(connection, `/api/tickets/${ticketId}/runs/${runId}/source.zip`);
+  const label = kind === 'champion' ? '冠军版本' : '候选源码';
+  const response = await fetchArchive(connection, `/api/tickets/${ticketId}/runs/${runId}/${kind}.zip`);
   if (response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/zip') {
-    throw new Error('工作台未返回候选源码 ZIP。');
+    throw new Error(`工作台未返回${label} ZIP。`);
   }
   const digest = response.headers.get('ETag')?.match(/^"([0-9a-f]{64})"$/)?.[1];
-  if (!digest) throw new Error('工作台未提供候选源码归档的 SHA-256。');
-  const blob = await checkedZip(response, digest, '候选源码 ZIP 的 SHA-256 与服务器返回的指纹不符。');
-  return { blob, filename: `候选源码-${runId}.zip` };
+  if (!digest) throw new Error(`工作台未提供${label}归档的 SHA-256。`);
+  const blob = await checkedZip(response, digest, `${label} ZIP 的 SHA-256 与服务器返回的指纹不符。`);
+  return { blob, filename: `${label}-${runId}.zip` };
+}
+
+export function fetchVerifiedRunSource(connection: Connection, ticketId: string, runId: string) {
+  return fetchRunArchive(connection, ticketId, runId, 'source');
+}
+
+export function fetchVerifiedChampion(connection: Connection, ticketId: string, runId: string) {
+  return fetchRunArchive(connection, ticketId, runId, 'champion');
 }
 
 export function saveDownload({ blob, filename }: { blob: Blob; filename: string }) {

@@ -34,6 +34,7 @@ const label = computed(() => selected.value?.id === latest.value?.id ? '最近�
 <template>
   <section class="delivery" id="task-delivery" aria-labelledby="delivery-title" tabindex="-1">
     <h3 id="delivery-title">可下载版本</h3>
+    <slot />
     <p v-if="task.assessment?.status === 'unmet' && previousMet" class="note">
       当前验收未达标，此前的达标版仍可下载。
       <button v-if="previousMet.id !== selected?.id" class="text-button" @click="emit('delivery', previousMet.id)">查看该版本</button>
@@ -68,11 +69,11 @@ const label = computed(() => selected.value?.id === latest.value?.id ? '最近�
           </button>
         </div>
       </details>
-      <button type="button" class="web-action download" :disabled="!!busy" @click="emit('download', selected)">
+      <button type="button" class="web-action download" title="下载冻结的源码、评测产物与验收报告" :disabled="!!busy" @click="emit('download', selected)">
         <WebIcon name="download" />{{ busy === selected.id ? '正在验证交付…' : '下载并校验 ZIP' }}
       </button>
     </div>
-    <p v-else-if="!canFreeze" class="note">暂无冻结交付。</p>
+    <p v-else-if="!canFreeze && !$slots.default" class="note">暂无冻结交付。</p>
     <button v-if="canFreeze" type="button" class="secondary freeze" :disabled="disabled" @click="emit('freeze')">
       {{ busy === 'freeze' ? '正在冻结…' : '冻结已验证版本' }}
     </button>
@@ -100,7 +101,7 @@ summary::-webkit-details-marker { display: none; }
 details[open] > summary .title svg { transform: rotate(90deg); }
 .stamp { grid-column: 2; color: var(--muted); font-size: .78rem; }
 .note { font-size: .815rem; color: var(--muted); }
-.download { position: absolute; right: -.4rem; top: .25rem; font-size: .84rem; font-weight: 480; }
+.download { position: absolute; right: 0; top: .25rem; font-size: .84rem; font-weight: 480; }
 .download svg { width: 1rem; }
 .freeze { justify-self: start; }
 .proof { padding-top: .8rem; display: grid; gap: .8rem; }

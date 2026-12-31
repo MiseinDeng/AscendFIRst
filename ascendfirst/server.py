@@ -22,9 +22,9 @@ from .chat_quotes import QuoteError
 from .chat_files import linked_file
 from .chat_activity import live_target, valid_target
 from .chat_edits import edit_preview, edit_summaries
-from .delivery import candidate_zip, source_available
+from .delivery import candidate_zip, champion_zip, source_available, was_champion
 from .evidence import artifact_page, run_artifacts
-from .eval import ProjectContract
+from .eval import EvaluationBlocked, ProjectContract
 from .launch import stage_command, validate_launcher
 from .memory import MemoryConflict
 from .source_versions import VersionReader
@@ -643,6 +643,17 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 page = artifact_page(store, files, query["artifact"], root=spec.get("contract", {}).get("root"),
                                      redact=runtime._redact, offset=int(query.get("offset", 0)))
                 return {**identity, **page}
+            case "GET", ["tickets", ticket_id, "runs", run_id, "champion.zip"]:
+                self._require_token()
+                ticket = found(store.ticket(ticket_id))
+                run = found(store.run(run_id))
+                if run["ticket_id"] != ticket_id or not was_champion(run, ticket["champion_run_id"]):
+                    raise RequestError(404, "No such champion for this ticket")
+                try:
+                    payload = champion_zip(store, run)
+                except (EvaluationBlocked, OSError, ValueError, KeyError, TypeError) as error:
+                    raise RequestError(409, "该冠军的源码或评测记录缺失或校验失败，无法生成下载包。") from error
+                return self._archive(payload, hashlib.sha256(payload).hexdigest(), "champion.zip")
             case "GET", ["tickets", ticket_id, "runs", run_id, "source.zip"]:
                 run = found(store.run(run_id))
                 if run["ticket_id"] != ticket_id or not source_available(run):

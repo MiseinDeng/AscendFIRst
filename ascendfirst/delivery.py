@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .actions import ActionConflict
-from .eval import EvaluationBlocked, VERIFIED, relative_path, source_identity
+from .eval import EvaluationBlocked, VERIFIED, digest, relative_path, source_identity
 from .objectives import assess
 from .store import encode, new_id, now
 
@@ -97,6 +97,56 @@ def candidate_zip(store, run):
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         _write_source(store, archive, run)
         archive.writestr(zipfile.ZipInfo("candidate.json"), encode(metadata))
+    return buffer.getvalue()
+
+
+def was_champion(run, current_id):
+    """Use the committed run, never a ranking recomputed from today's metrics."""
+    evidence = run["evidence"]
+    return (run["status"] == VERIFIED and evidence.get("verified") is True
+            and not evidence.get("probe") and not evidence.get("measurement_issues")
+            and not evidence.get("promotion_issues")
+            and evidence.get("promoted", run["id"] == current_id) is True)
+
+
+def _observation(result):
+    # A runner can report arbitrary host metadata. Bind the observed conditions
+    # by their recorded digest without copying logs, paths or credentials.
+    fields = ("status", "verified", "promoted", "metrics", "unit_overrides")
+    observed = {key: result[key] for key in fields if key in result}
+    if context := result.get("comparison_context"):
+        observed["comparison_context_digest"] = digest(context)
+    return observed
+
+
+def champion_zip(store, run):
+    """Rebuild a selected run's proof from its own snapshot, with no ticket mutation."""
+    if not source_available(run):
+        raise EvaluationBlocked("No recorded source for this champion")
+    manifest = run["manifest"]
+    champion = {key: run[key] for key in ("id", "ticket_id", "attempt_no", "created_at", "parent_run_id",
+                                          "ref_run_id", "status", "source_hash", "eval_key")}
+    champion.update(source_dir=_SOURCE_DIRECTORY, version_id=manifest.get("version_id"),
+                    contract_digest=manifest.get("contract_digest"), evidence=_observation(run["evidence"]))
+    measurement = manifest.get("measurement", {})
+    champion["measurement"] = {key: measurement[key] for key in ("primary_metric", "metric_units", "directions")
+                               if key in measurement}
+    if paired := run["evidence"].get("paired"):
+        fields = ("metric", "reference_run_id", "reference", "median_improvement_percent",
+                  "confidence_interval_95", "sign_p_value", "valid_pairs", "paired_improvements", "mixed_directions")
+        comparison = {key: paired[key] for key in fields if key in paired}
+        comparison["samples"] = [
+            {"order": sample["order"], "a": _observation(sample["a"]), "b": _observation(sample["b"]),
+             "improvement_percent": sample.get("improvement_percent")}
+            for sample in paired["samples"]]
+        champion["evidence"]["paired"] = comparison
+    report = {"kind": "champion", "champion": champion,
+              "note": "本包记录该版本晋升时的受测源码和评测依据。工单验收结论请查看冻结交付。"}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        _write_source(store, archive, run)
+        for name, content in (("champion.diff", run["diff"]), ("evaluation.json", encode(report))):
+            archive.writestr(zipfile.ZipInfo(name), content, compress_type=zipfile.ZIP_DEFLATED)
     return buffer.getvalue()
 
 

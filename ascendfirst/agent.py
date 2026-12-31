@@ -1826,7 +1826,11 @@ class MainChatAgent(MaterialsTools):
                      contract={"type": "object", "description":
                                "writable: paths, python_check: source or {from_copy:path}, or stages. "
                                "Optional metrics: [{name,unit,direction}], acceptance: {primary_metric,paired_pairs:int}, "
-                               "input_set and measurement_protocol. User instructions are already attached."},
+                               "input_set and measurement_protocol. For remote or resource-bound comparisons, or "
+                               "acceptance.require_comparison_context, each metric-producing stage must report its own "
+                               "observed comparison_context. Follow any configured measurement_protocol. Where "
+                               "comparison context is required or reported, include the matching actual "
+                               "comparison_context.protocol. User instructions are already attached."},
                      draft_from_copy={"type": "array", "items": {"type": "string"}}, **target),
             ]
         reference_help = ("Temporary reply: scratch references. Formal ticket: up to "
@@ -2008,11 +2012,17 @@ class MainChatAgent(MaterialsTools):
                 project["new_check"] = (
                     "最简契约含 writable 文件列表和 python_check 源码或 {from_copy:相对路径}。"
                     "def check(source_dir, work_dir) 接收两个 Path。bool 只报告正确性，测量时返回 "
-                    "{'verified': bool, 'metrics': {声明名称: 实测值}}，可用 comparison_context 说明实测条件。"
+                    "{'verified': bool, 'metrics': {声明名称: 实测值}}。"
+                    "远端或绑定 resource_id 的比较，以及设置 acceptance.require_comparison_context 时，"
+                    "每个产出指标的阶段都须在同一报告中提供非空 comparison_context，记录实际环境、输入和计时条件。"
+                    "设有 measurement_protocol 时按约定执行计时，需上报或已上报比较条件时，"
+                    "在 comparison_context.protocol 填写匹配的实际口径。"
+                    "字符串约定可返回同名字符串或含同名 id 的对象，结构化约定须报告匹配的实际设置。"
                     "source_dir 只读，产物放 work_dir。draft_from_copy 可移交副本中选定的可写文件。")
                 project["existing_commands"] = (
                     "stages 为有序数组，每步含 name 和 command。verify=true 时向 {result_path} 写含布尔 verified 的 JSON，"
-                    "或用 stdout_json 映射原字段。已有步骤可与 python_check 共用 {work_dir}。")
+                    "或用 stdout_json 映射原字段。需提供比较条件时，将 comparison_context 写在该 JSON 顶层。"
+                    "已有步骤可与 python_check 共用 {work_dir}。")
                 project["contract_example"] = {
                     "writable": ["implementation.py"],
                     "stages": [{"name": "test", "command": ["{python}", "tests/check.py", "{work_dir}"],

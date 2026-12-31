@@ -403,7 +403,8 @@ class Tickets:
         runs = sorted(selected.values(), key=lambda run: (run["created_at"], run["id"]))
         return runs, assess(ticket, inputs, runs, pair_runs=pair_runs, repair_witness=repair_witness)
 
-    def detail(self, ticket_id, *, focused=False, scheduling=False, include_metric_track=False):
+    def detail(self, ticket_id, *, focused=False, scheduling=False, include_metric_track=False,
+               include_champion_history=False):
         ticket = self.store.ticket(ticket_id)
         if ticket is None:
             raise KeyError(ticket_id)
@@ -421,6 +422,12 @@ class Tickets:
             assessment = assess(ticket, inputs, full_runs)
         metric_spec = ticket["spec"] if include_metric_track and not focused else None
         runs = [_run_summary(run, metric_spec=metric_spec) for run in full_runs]
+        # The planner hashes the original summaries when reusing a consultation.
+        # Keep presentation fields out of that evidence, including on old tickets.
+        if include_champion_history and not focused:
+            for run, summary in zip(full_runs, runs):
+                if delivery.was_champion(run, ticket["champion_run_id"]):
+                    summary["was_champion"] = True
         baseline = next((run for run in runs if run["id"] == ticket["baseline_run_id"]), None)
         champion = next((run for run in runs if run["id"] == ticket["champion_run_id"]), None)
         versions = {f"{name}_version_id": run["version_id"] for name, run in
@@ -439,8 +446,8 @@ class Tickets:
         else:
             deliveries = self.store.query("SELECT * FROM deliveries WHERE ticket_id=? ORDER BY attempt_no DESC, rowid DESC",
                                           (ticket_id,))
-            for delivery in deliveries:
-                delivery["manifest"] = json.loads(delivery["manifest"])
+            for item in deliveries:
+                item["manifest"] = json.loads(item["manifest"])
             delivery_fields = {"deliveries": deliveries, "last_delivery": deliveries[0] if deliveries else None}
             run_counts = {"evals": len(runs), "physical_runs": sum(run["units"] for run in runs)}
         consumed = {"cycles": sum(self._started(item) for item in cycles), **run_counts,

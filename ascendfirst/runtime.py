@@ -2255,7 +2255,8 @@ class Runtime:
         return self.ticket_details(ticket_id)
 
     def ticket_details(self, ticket_id, *, include_metric_track=False):
-        details = self.tickets_service.detail(ticket_id, include_metric_track=include_metric_track)
+        details = self.tickets_service.detail(ticket_id, include_metric_track=include_metric_track,
+                                              include_champion_history=True)
         return {**details, "environment": self.environments.ticket_summary(self.ticket(ticket_id))}
 
     def distill_ticket(self, ticket_id, *, automatic=False):
