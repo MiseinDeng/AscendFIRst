@@ -5,7 +5,7 @@ import { isWorkspaceId } from '../../api/ids';
 import WebIcon from '../../app/WebIcon.vue';
 import { copy } from '../../platform/context-menu';
 import { messageFor, request, WorkspaceError, type Connection } from '../../api/workspace';
-import { downloadDelivery, downloadRunSource, ticketDeliveryReference } from './download';
+import { downloadDelivery, downloadRunSource, fetchVerifiedChampion, saveDownload, ticketDeliveryReference } from './download';
 import AssessmentSummary from './AssessmentSummary.vue';
 import RunEvidence from './RunEvidence.vue';
 import ChatEdits from '../chat/ChatEdits.vue';
@@ -16,7 +16,8 @@ import TicketMetric from './TicketMetric.vue';
 import TicketTimeline from './TicketTimeline.vue';
 import TicketTools from './TicketTools.vue';
 import TicketDelivery from './TicketDelivery.vue';
-import { evidenceGroups, primaryMetric, runMeasurement, runRole, sourceLabel, startedAt } from './ticketRuns';
+import TicketChampions from './TicketChampions.vue';
+import { championVersions, evidenceGroups, primaryMetric, runMeasurement, runRole, sourceLabel, startedAt } from './ticketRuns';
 import ProposalCard from '../chat/ProposalCard.vue';
 import { workApprovalBlocked, type Approval } from '../chat/approval';
 import { assessmentLabels, budgetLabels, continuousResearchLabel, criterionText, durationText, executionTarget, isBudgetCount, isBudgetValue, pairedCeiling,
@@ -149,6 +150,7 @@ const stopReason = computed(() => {
 const pairs = computed(() => task.value?.spec?.contract?.acceptance?.paired_pairs ?? 0);
 const target = computed(() => task.value?.spec?.contract?.target);
 const deliveries = computed(() => task.value?.deliveries ?? (task.value?.last_delivery ? [task.value.last_delivery] : []));
+const champions = computed(() => championVersions(task.value));
 const lastMet = computed(() => deliveries.value.find(item =>
   item.manifest?.assessment?.status === 'met' && item.manifest.assessment.revision === task.value?.assessment?.revision));
 const previousMet = computed(() => deliveries.value.find(item => item.manifest?.assessment?.status === 'met'));
@@ -614,6 +616,19 @@ function downloadCandidate(run: TicketRun) {
   void act(`source-${run.id}`, () => downloadRunSource(props.connection, props.taskId, run.id), false);
 }
 
+function downloadChampion(run: TicketRun) {
+  // Older archives may have a published ZIP but no separately saved execution tree.
+  if (!run.source_available) {
+    const archived = deliveries.value.find(item => item.run_id === run.id);
+    if (archived) download(archived);
+    return;
+  }
+  const { connection, taskId } = props;
+  void act(`champion-${run.id}`, async () => {
+    saveDownload(await fetchVerifiedChampion(connection, taskId, run.id));
+  }, false);
+}
+
 async function copyTicketId(event: MouseEvent) {
   const id = props.taskId;
   const connection = props.connection;
@@ -987,14 +1002,22 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
             <p v-else class="muted">暂无当前验收记录。</p>
           </section>
 
-          <TicketDelivery v-else-if="isWeb && part === 'delivery' && (deliveries.length || canFreeze || anchor === 'task-delivery' || anchor?.startsWith('delivery-'))"
+          <TicketDelivery v-else-if="isWeb && part === 'delivery' && (champions.visible || deliveries.length || canFreeze || anchor === 'task-delivery' || anchor?.startsWith('delivery-'))"
             :task="task" :primary="primaryDelivery" :others="secondaryDeliveries" :previous-met="previousMet" :metric-units="metricUnits"
             :anchor="anchor" :can-freeze="canFreeze" :disabled="operationsDisabled" :busy="busy"
             @freeze="freeze" @download="download" @run="openRun" @highlight="highlightedDelivery = $event"
             @delivery="go('overview', 'delivery-' + $event)"
-            @history="go('history', 'deliveries')" @changes="go('changes', 'lineage-' + $event)" />
+            @history="go('history', 'deliveries')" @changes="go('changes', 'lineage-' + $event)">
+            <template v-if="champions.visible" #default>
+              <TicketChampions :key="task.id" :task="task" :versions="champions" :metric-units="metricUnits"
+                :busy="busy" @run="openRun" @changes="go('changes', 'lineage-' + $event)" @download="downloadChampion"
+                @highlight="highlightedDelivery = $event" />
+            </template>
+          </TicketDelivery>
           <section v-else-if="!isWeb && part === 'delivery'" id="task-delivery" class="card delivery-card" tabindex="-1">
             <h3>交付归档</h3>
+            <TicketChampions v-if="champions.visible" :key="task.id" :task="task" :versions="champions" :metric-units="metricUnits"
+              :busy="busy" @run="openRun" @changes="go('lineage', 'lineage-' + $event)" @download="downloadChampion" />
             <p v-if="lastMet && lastMet.id !== deliveries[0]?.id">
               最新交付尚未证明达到当前目标。第 {{ lastMet.attempt_no }} 轮的交付已有达标证据。
               <button class="secondary" type="button" :disabled="!!busy" @click="download(lastMet)">下载最近达标版</button>
@@ -1002,8 +1025,8 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
             <div v-if="canFreeze" class="buttons">
               <button class="secondary" type="button" :disabled="operationsDisabled" @click="freeze">{{ busy === 'freeze' ? '正在冻结…' : '冻结已验证版本' }}</button>
             </div>
-            <p v-if="!deliveries.length" class="muted">暂无冻结交付。</p>
-            <ul v-else class="records">
+            <p v-if="!deliveries.length && !champions.visible" class="muted">暂无冻结交付。</p>
+            <ul v-if="deliveries.length" class="records">
               <li v-for="item in deliveries" :key="item.id">
                 <strong>第 {{ item.attempt_no }} 轮交付</strong> · <code>{{ item.run_id }}</code>
                 <details v-if="item.manifest?.assessment">

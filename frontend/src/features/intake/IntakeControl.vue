@@ -576,8 +576,8 @@ defineExpose({ open, handleDesktopDrop, handleBrowserDrop, editWebProject, disca
             <div class="management-fields">
               <label>研究周期<input v-model.number="cycles" type="number" min="1" step="1" :placeholder="ordinaryCountHint('max_cycles')"></label>
               <label>逻辑评测<input v-model.number="evals" type="number" min="1" step="1" :placeholder="ordinaryCountHint('max_evals')"></label>
-              <label>单周期修复<input v-model.number="repairs" type="number" min="0" step="1" :required="!web"
-                :placeholder="web ? ordinaryCountHint('max_repairs_per_cycle') : undefined"></label>
+              <label>单周期修复<input v-model.number="repairs" type="number" min="0" step="1"
+                :placeholder="ordinaryCountHint('max_repairs_per_cycle')"></label>
               <label>授权物理运行上限
                 <input v-model.number="physicalBudget" type="number" min="1" step="1" :placeholder="ordinaryCountHint('max_physical_runs')">
               </label>

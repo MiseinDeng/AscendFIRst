@@ -16,6 +16,19 @@ export function primaryMetric(ticket?: TicketDetail) {
   return contract?.acceptance?.primary_metric || contract?.metrics?.[0]?.name;
 }
 
+// The selected run can change between two UI refreshes. Rebuild from the persisted
+// promotion history, including earlier attempts, rather than inferring wins from a chart.
+export function championVersions(ticket?: TicketDetail) {
+  const currentId = ticket?.champion_run_id;
+  const runs = ticket?.runs ?? [];
+  const selected = runs.filter(run => run.was_champion === true);
+  const current = selected.find(run => run.id === currentId);
+  const history = selected.filter(run => run.id !== currentId).reverse();
+  const blocked = !currentId && runs.find(run => run.id === ticket?.baseline_run_id
+    && run.verified && !run.probe && run.measurement_issues?.length);
+  return { current, history, blocked: blocked || undefined, visible: !!(current || history.length || blocked) };
+}
+
 export function runMeasurement(run: TicketRun, name: string | undefined, units: Record<string, string>) {
   const value = name ? run.metrics?.[name] : undefined;
   if (!name || typeof value !== 'number' || !Number.isFinite(value) || run.measurement_issues?.length || run.status === 'running') return '';

@@ -170,6 +170,7 @@ export interface TicketRun {
   stages?: { name: string; exit_code?: number; timed_out?: boolean; cancelled?: boolean }[];
   paired?: RunComparison;
   promoted?: boolean;
+  was_champion?: boolean;
   measurement_issues?: string[];
   promotion_issues?: string[];
   comparison_context_digest?: string;

@@ -74,7 +74,9 @@ assign_work(role="coder", brief="验证草稿", from_work=work_id, resume=True)
 
 [评测器](../ascendfirst/eval.py) 冻结实际输入，按工程契约运行校验和测量。需要配对数据或比较上下文时，缺少一侧样本、单位冲突或条件不一致，都可能让 `verified=true` 的实现无法晋升。选优、验收目标和交付分别处理。临时探针和独立命令不直接参与正式选优。
 
-[交付程序](../ascendfirst/delivery.py) 先按固定源码生成 ZIP，再在发布事务里核对工单、周期、版本和当前入选运行。期间如果结果已经变化，则拒绝把旧包发布成新成果。已经发布的阶段包仍可按当时的记录取回。
+[交付程序](../ascendfirst/delivery.py) 提供两种下载。工单详情根据正式运行的晋升记录标记 `was_champion`，以 `champion_run_id` 区分当前与历史。带工作区令牌访问 `GET /api/tickets/{ticket_id}/runs/{run_id}/champion.zip` 时，服务端复核工单归属和晋升资格，读取受测快照及当次证据。下载不会触发评测、修改当前冠军或添加正式交付。重启后仍从已提交的运行记录恢复列表。
+
+冻结阶段交付时，工作台先按固定源码生成 ZIP，再在发布事务里核对工单、周期、版本和当前入选运行。期间如果结果已经变化，则拒绝把旧包发布成新成果。已经发布的阶段包仍可按当时的记录取回。
 
 ## 可以独立验证的行为
 
@@ -83,6 +85,7 @@ assign_work(role="coder", brief="验证草稿", from_work=work_id, resume=True)
 | 测试 | 观察点 |
 | --- | --- |
 | [交接](../tests/test_ticket_handoff_example.py) | 相同草稿分别交给新旧会话，验证历史可见性与交付内容 |
+| [历任冠军](../tests/test_champion_downloads.py) | 连续晋升、同源复测、重启后按运行下载、归档校验和错误工单拒绝 |
 | [回执唤醒](../tests/test_work_receipt_wakeup.py) | 慢分支尚未结束时完成另一条分支的修复和评测。两份回执送回各自的持有者 |
 | [恢复](../tests/test_work_recovery.py) | 完整终止组可以结算，残缺的工具组不能冒充完成 |
 | [版本组合](../tests/test_source_versions.py) | 合并有收益、出现退步、结果错误、文本冲突或草稿继续变化时分别处理 |

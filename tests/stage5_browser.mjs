@@ -701,6 +701,7 @@ async function verifyDesktopWorkbench({ evaluate, press, decideCard, contains, f
     assert.equal(creation.body.options.budget_grant.max_cycles, undefined);
     assert.equal(creation.body.options.budget_grant.max_evals, undefined);
     assert.equal(creation.body.options.budget_grant.max_physical_runs, undefined);
+    assert.equal(creation.body.options.budget_grant.max_repairs_per_cycle, undefined);
     await until(() => contains('工单已创建：'), 'Verification-only intake did not finish');
     await evaluate(`(() => {
       const panel = document.querySelector('dialog[open][aria-labelledby="intake-title"]');

@@ -262,6 +262,12 @@ def run_diagnostic(run, *, include_stderr=False, redact=None, reader="read_run")
             step = (f"Use {reader} to inspect the stage reports. Emit the missing values as finite numbers in the "
                     "metrics object in {result_path}, or in the fields configured by stdout_json.metrics. "
                     "Changes to a frozen checker or mapping require fresh approval.")
+        elif "measurement protocol" in reason:
+            step = (f"Use {reader}. Follow measurement_protocol and report the matching actual comparison_context.protocol. "
+                    "Get fresh approval for frozen checker changes. Retry after fixing the evidence.")
+        elif any(term in reason for term in ("comparison context", "comparison_context", "comparison conditions")):
+            step = (f"Use {reader}. Report each metric stage's observed comparison_context and align actual run conditions. "
+                    "Get fresh approval for frozen checker changes. Retry after fixing the evidence.")
         else:
             step = (f"Inspect the reported metrics and comparison conditions with {reader}. Resolve the listed "
                     "evidence gaps before comparing performance.")
