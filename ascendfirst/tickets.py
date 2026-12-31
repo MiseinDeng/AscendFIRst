@@ -403,7 +403,8 @@ class Tickets:
         runs = sorted(selected.values(), key=lambda run: (run["created_at"], run["id"]))
         return runs, assess(ticket, inputs, runs, pair_runs=pair_runs, repair_witness=repair_witness)
 
-    def detail(self, ticket_id, *, focused=False, scheduling=False, include_metric_track=False):
+    def detail(self, ticket_id, *, focused=False, scheduling=False, include_metric_track=False,
+               include_champion_history=False):
         ticket = self.store.ticket(ticket_id)
         if ticket is None:
             raise KeyError(ticket_id)
@@ -421,7 +422,9 @@ class Tickets:
             assessment = assess(ticket, inputs, full_runs)
         metric_spec = ticket["spec"] if include_metric_track and not focused else None
         runs = [_run_summary(run, metric_spec=metric_spec) for run in full_runs]
-        if not focused:
+        # The planner hashes the original summaries when reusing a consultation.
+        # Keep presentation fields out of that evidence, including on old tickets.
+        if include_champion_history and not focused:
             for run, summary in zip(full_runs, runs):
                 if delivery.was_champion(run, ticket["champion_run_id"]):
                     summary["was_champion"] = True

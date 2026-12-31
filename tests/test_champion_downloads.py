@@ -163,6 +163,11 @@ class ChampionDownloads(unittest.TestCase):
             self.assertEqual(detail["champion_run_id"], current["id"])
             self.assertEqual({run["id"] for run in detail["runs"] if run.get("was_champion")},
                              {run["id"] for run in promoted})
+            # The same evidence is hashed by the planner without presentation metadata.
+            internal = runtime.tickets_service.detail(ticket_id)
+            self.assertTrue(all("was_champion" not in run for run in internal["runs"]))
+            self.assertEqual({run["id"] for run in internal["runs"] if run.get("promoted")},
+                             {run["id"] for run in promoted})
             self.assertEqual([delivery["run_id"] for delivery in detail["deliveries"]], [current["id"]])
             self.assertEqual(detail["last_delivery"]["run_id"], current["id"])
 
