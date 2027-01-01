@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { isWorkspaceId } from '../../api/ids';
 import { messageFor, request, type Connection } from '../../api/workspace';
 import RunDiagnostic from './RunDiagnostic.vue';
+import RunFailureSummary from './RunFailureSummary.vue';
 import RunChanges from './RunChanges.vue';
 import type { TicketRun } from './ticket';
 
@@ -22,6 +23,10 @@ const seenOffsets = ref<number[]>([]);
 const page = shallowRef<ArtifactPage>();
 const error = ref('');
 const loading = ref(false);
+const diagnostic = computed(() => {
+  const problem = props.run.diagnostic;
+  return props.mode === 'artifacts' && problem?.run_id !== props.run.id ? undefined : problem;
+});
 const previousOffset = computed(() => page.value ? seenOffsets.value[seenOffsets.value.indexOf(page.value.offset) - 1] : undefined);
 const shownRange = computed(() => {
   const item = page.value;
@@ -107,7 +112,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <RunDiagnostic v-if="run.diagnostic && mode !== 'changes'" :diagnostic="run.diagnostic" @artifact="openArtifact" />
+  <RunDiagnostic v-if="diagnostic && mode !== 'changes'" :diagnostic="diagnostic" @artifact="openArtifact">
+    <template v-if="mode === 'artifacts' && !run.verified && run.status !== 'running'" #summary>
+      <RunFailureSummary :connection="connection" :ticket-id="ticketId" :source-hash="run.source_hash" :diagnostic="diagnostic" />
+    </template>
+  </RunDiagnostic>
   <details ref="panel" class="run-evidence" :open="mode === 'changes' || undefined" @toggle="onToggle">
     <summary>{{ mode === 'changes' ? '相对授权快照的文件差异' : mode === 'artifacts' ? '本次运行的报告与工件' : '本次运行的源码差异与工件' }}</summary>
     <p v-if="loading" class="evidence-feedback" role="status">{{ selected ? '正在读取工件…' : '正在读取证据…' }}</p>

@@ -59,6 +59,7 @@ async function move(event: KeyboardEvent) {
     <button v-if="primary" type="button" class="web-action" :disabled="disabled" :aria-label="primary.label"
       :data-hint="primary.label" @click="choose(primary.key)">
       <WebIcon :name="primary.key === 'pause' ? 'hold' : 'play'" />
+      <span v-if="primary.label === '启动'" class="first-start">启动</span>
     </button>
     <div ref="menu" class="disclosure" @keydown="move">
       <button type="button" ref="trigger" class="web-action" aria-label="更多操作" data-hint="更多操作"
@@ -86,6 +87,7 @@ async function move(event: KeyboardEvent) {
 <style scoped>
 .ticket-tools { display: flex; align-items: center; gap: .16rem; color: var(--control); }
 .disclosure { position: relative; }
+@container ticket-space (max-width: 29rem) { .first-start { display: none; } }
 .choices { position: absolute; z-index: 5; min-width: 11.6rem; right: 0; top: calc(100% + .4rem);
   display: grid; gap: .12rem; padding: .36rem; background: var(--surface); border-radius: .96rem; border: 1px solid var(--line);
   box-shadow: var(--shadow); max-height: calc(100dvh - 6rem); overflow: auto; }

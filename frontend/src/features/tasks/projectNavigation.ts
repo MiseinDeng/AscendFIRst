@@ -59,3 +59,11 @@ export function groupPreview(rows: ProjectGroup['rows'], selected?: string, expa
   if (expanded) return rows;
   return rows.filter((row, i) => i < 4 || row.keep || row.id === selected);
 }
+
+export interface SearchPoint {
+  query: string;
+  href: string;
+  ticketId: string;
+  offset: number;
+  scrollTop: number;
+}

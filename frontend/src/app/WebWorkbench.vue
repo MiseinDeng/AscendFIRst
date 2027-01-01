@@ -21,9 +21,12 @@ import type { useMainTurn } from '../features/chat/useMainTurn';
 import ReplyText from '../features/chat/ReplyText.vue';
 import WebTemporaryChat from '../features/chat/WebTemporaryChat.vue';
 import WebComposer from '../features/chat/WebComposer.vue';
+import TicketSearch from '../features/tasks/TicketSearch.vue';
+import type { SearchPoint } from '../features/tasks/projectNavigation';
 import WorkPanel from '../features/tasks/WorkPanel.vue';
 import ProjectNavigation from '../features/tasks/ProjectNavigation.vue';
 import WebSettings from './WebSettings.vue';
+import NavigationToggle from './NavigationToggle.vue';
 import WebIcon from './WebIcon.vue';
 import WebHint from './WebHint.vue';
 import WorkbenchMark from './WorkbenchMark.vue';
@@ -55,14 +58,15 @@ const settings = ref<InstanceType<typeof WebSettings>>();
 const temporary = ref<{ projectId: string; projectName: string }>();
 const temporaryModel = computed(() => composer.value?.temporaryModel());
 const temporaryVisible = ref(false);
-const workButton = ref<HTMLButtonElement>();
 const shortcutName = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
 const navigation = ref<InstanceType<typeof ProjectNavigation>>();
-const mainToggle = ref<HTMLButtonElement>();
-const workToggle = ref<HTMLButtonElement>();
+const mainToggle = ref<InstanceType<typeof NavigationToggle>>();
+const workToggle = ref<InstanceType<typeof NavigationToggle>>();
 const projectId = ref('');
+const pickedProject = ref(false);
 const projects = ref<RegisteredProject[]>([]);
 const projectError = ref('');
+const projectsReady = ref(false);
 const models = ref<SessionResponse['models']>();
 const modelSelection = ref<WorkspaceModelSelection>();
 const catalogError = ref('');
@@ -108,11 +112,15 @@ const dragging = ref(false);
 const reading = ref(false);
 const below = ref(false);
 const disabled = computed(() => props.connecting || !!props.connectionError);
-const initial = taskTarget(location.hash);
-const visible = ref(!!initial);
+const target = ref(taskTarget(location.hash));
+const visible = computed(() => !!target.value);
 const sideVisible = computed(() => visible.value || temporaryVisible.value);
-const fromList = ref(false);
-const target = ref(initial);
+const searching = ref(false);
+const searchOrigin = ref<SearchPoint>();
+const restoreSearch = ref<SearchPoint>();
+const syncError = computed(() => props.connectionError || props.activityError || projectError.value);
+const attention = computed(() => pending.value.length ? pending.value.length + ' 项待审批' :
+  syncError.value ? '同步中断' : '');
 const navKey = 'ascendfirst.web.navigation.' + (props.connection?.id ?? '');
 const collapsed = ref(false);
 try { collapsed.value = localStorage.getItem(navKey) === 'closed'; } catch { /* Layout storage is optional. */ }
@@ -126,7 +134,7 @@ const workAlone = computed(() => visible.value && windowWidth.value < 820);
 watch(inlineNavigation, () => { drawer.value = false; });
 function focusNavigationToggle() {
   if (navShown.value) navigation.value?.focusToggle();
-  else (visible.value ? workToggle : mainToggle).value?.focus({ preventScroll: true });
+  else (visible.value ? workToggle : mainToggle).value?.focus();
 }
 function toggleNavigation() {
   if (inlineNavigation.value) {
@@ -138,7 +146,7 @@ function toggleNavigation() {
 }
 // Checkpoints can change between pushed ticket events. Re-read the lightweight
 // list only while it is in view, and defer the check whenever a push arrives.
-watch(() => [navShown.value || (visible.value && !target.value), props.activityAt, props.connecting, props.connection] as const,
+watch(() => [navShown.value || searching.value, props.activityAt, props.connecting, props.connection] as const,
   ([open, synced, loading, connection], _, cleanup) => {
     if (!open || loading || !connection || !synced) return;
     const read = () => { if (!document.hidden) emit('readWork'); };
@@ -182,11 +190,13 @@ watch(feed, entries => {
 });
 async function refreshProjects() {
   const c = props.connection, serial = ++projectRequest;
+  projectsReady.value = false;
   if (!c) return;
   try {
     const result = await listProjects(c);
     if (serial !== projectRequest || c !== props.connection) return;
     projects.value = result.projects;
+    projectsReady.value = true;
     projectError.value = '';
   } catch (e) {
     if (serial === projectRequest && c === props.connection) projectError.value = messageFor(e);
@@ -243,7 +253,9 @@ function refreshSettings() {
 }
 // Model and project changes made in another window need not produce an event.
 function resumeLists() {
-  if (!props.connection || props.connecting || document.querySelector('dialog[open]')) return;
+  if (!props.connection || props.connecting) return;
+  if (searching.value) return void refreshProjects();
+  if (document.querySelector('dialog[open]')) return;
   refreshSettings();
   void refreshProjects();
 }
@@ -353,7 +365,8 @@ function leaveDrag(event: DragEvent) {
 async function reset(c: Connection, kind: 'reset' | 'delete' = 'reset') {
   composer.value?.clearDrafts();
   projectId.value = '';
-  notice.value = kind === 'delete' ? '已删除主对话历史，后台工作保持原状。' : '已开始新的主对话，后台工作保持原状。';
+  pickedProject.value = false;
+  notice.value = kind === 'delete' ? '已删除主对话历史，已有工单不受影响。' : '已开始新的主对话，已有工单不受影响。';
   try { await props.chat.load(c); }
   catch (e) { error.value = messageFor(e); }
   emit('refresh');
@@ -387,29 +400,65 @@ function receiveDraft(text: string) {
   if (workAlone.value) hideWork();
   composer.value?.append(text);
 }
-function revealWork() {
-  drawer.value = false;
-  if (!visible.value) returnFocus = temporaryVisible.value ? workButton.value : document.activeElement as HTMLElement;
-  temporaryVisible.value = false;
-  visible.value = true;
+function ticketProject(id: string) {
+  const project = tasks.value.get(id)?.project_id;
+  if (!isWorkspaceId(project) || projectError.value) return;
+  return projects.value.find(p => p.id === project && !p.archived);
 }
-function open(next: TaskTarget, from: boolean = false) {
+const currentProject = computed(() => target.value && ticketProject(target.value.id));
+const canContinue = computed(() => canUseProject.value && projectsReady.value && !syncError.value && !!currentProject.value &&
+  (!inFlight.value || currentProject.value.id === projectId.value));
+function selectProject(id: string) {
+  // Choosing the default workspace is an explicit choice too.
+  pickedProject.value = true;
+  projectId.value = id;
+}
+function browse(next: TaskTarget, origin?: SearchPoint) {
   if (!isWorkspaceId(next.id)) return;
-  revealWork();
-  fromList.value = from;
+  // Evaluate before hiding temporary chat. Never bind later on an async refresh,
+  // or from a hash link, an approval, or navigation inside an existing ticket.
+  if (!next.anchor && !next.tab && empty.value && !props.chatError && !syncError.value && projectsReady.value &&
+      !projectId.value && !pickedProject.value && !temporaryVisible.value && composer.value?.canAutoSelectProject()) {
+    const project = ticketProject(next.id);
+    if (project) projectId.value = project.id;
+  }
+  const sameTicket = target.value?.id === next.id;
+  searching.value = false;
+  open(next, origin);
+  if (sameTicket) panel.value?.focusHeader();
+}
+function open(next: TaskTarget, origin?: SearchPoint) {
+  if (!isWorkspaceId(next.id)) return;
+  if (!visible.value) returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+  drawer.value = false;
+  temporaryVisible.value = false;
+  searchOrigin.value = origin;
   target.value = next;
   writeTarget(next);
 }
-function showList() {
-  revealWork();
-  target.value = undefined;
-  fromList.value = false;
-  writeTarget();
+let searchTrigger: HTMLElement | undefined;
+function showSearch(restore?: SearchPoint) {
+  if (!restore) searchTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+  restoreSearch.value = restore;
+  searching.value = true;
+}
+function restoreFocus(trigger?: HTMLElement) {
+  if (trigger && trigger !== document.body && trigger.isConnected && trigger.getClientRects().length &&
+      !trigger.closest('dialog, [inert]')) trigger.focus({ preventScroll: true });
+  else focusNavigationToggle();
+}
+function dismissSearch() {
+  searching.value = false;
+  void nextTick(() => restoreFocus(searchTrigger));
+}
+function backToSearch() {
+  const origin = searchOrigin.value;
+  hideWork();
+  if (origin) showSearch(origin);
 }
 function hideWork() {
-  visible.value = false;
   target.value = undefined;
-  fromList.value = false;
+  searchOrigin.value = undefined;
   writeTarget();
 }
 function showChat() {
@@ -419,25 +468,19 @@ function showChat() {
   composer.value?.focus();
 }
 function chatInProject(id: string) {
-  if (!canUseProject.value || !projects.value.some(project => project.id === id && !project.archived)) return;
-  projectId.value = id;
+  if (!canUseProject.value || !projectsReady.value || !projects.value.some(project => project.id === id && !project.archived)) return;
+  selectProject(id);
   showChat();
 }
-function toggleAllWork() {
-  drawer.value = false;
-  if (visible.value && !target.value) closePanel();
-  else showList();
+function continueInChat() {
+  if (canContinue.value && currentProject.value) chatInProject(currentProject.value.id);
 }
 function closePanel() {
   hideWork();
-  void nextTick(() => {
-    if (returnFocus?.isConnected && returnFocus.getClientRects().length && !returnFocus.closest('dialog'))
-      returnFocus.focus({ preventScroll: true });
-    else if (pinned.value) navigation.value?.focusWork();
-    else workButton.value?.focus({ preventScroll: true });
-  });
+  void nextTick(() => restoreFocus(returnFocus));
 }
 function hashChange() {
+  searching.value = false;
   const next = taskTarget(location.hash);
   if (next) open(next);
   else if (visible.value) closePanel();
@@ -448,6 +491,9 @@ function follow(event: MouseEvent, id: string) {
   open({ id });
 }
 async function locate(id: string) {
+  searching.value = false;
+  drawer.value = false;
+  temporaryVisible.value = false;
   closePanel();
   await nextTick();
   const row = document.getElementById('approval-' + id);
@@ -477,13 +523,15 @@ function shortcut(e: KeyboardEvent) {
     if (temporaryVisible.value) hideTemporary();
     else if (visible.value) {
       if (panel.value?.backWithinTicket()) return;
-      if (target.value && fromList.value) showList();
-      else closePanel();
+      if (searchOrigin.value) {
+        // The browser would otherwise dismiss the newly restored modal on this same Escape.
+        e.preventDefault();
+        backToSearch();
+      } else closePanel();
     }
   } else if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
     e.preventDefault();
-    showList();
-    panel.value?.focusSearch();
+    if (!e.repeat) showSearch();
   }
 }
 const icon = document.createElement('link');
@@ -525,39 +573,42 @@ onBeforeUnmount(() => {
     <WebHint />
     <div v-if="drawer" class="rail-scrim" aria-hidden="true" @click="toggleNavigation"></div>
     <ProjectNavigation ref="navigation" v-show="navShown" :visible="navShown" :projects="projects"
-      :tasks="activity.tasks" :pending="pending" :target="target" :browsing="visible" :project-id="projectId"
-      :loading="connecting || !activityRead" :error="connectionError || activityError || projectError"
-      :shortcut="shortcutName" :active-count="activeCount" :can-use-project="canUseProject"
-      @chat="showChat" @open="open($event)" @all="toggleAllWork" @collapse="toggleNavigation"
+      :tasks="activity.tasks" :pending="pending" :target="target" :project-id="projectId"
+      :loading="connecting || !activityRead" :error="syncError"
+      :shortcut="shortcutName" :active-count="activeCount" :can-use-project="canUseProject && projectsReady"
+      @chat="showChat" @open="browse" @search="showSearch()" @collapse="toggleNavigation"
       @manage="settings?.open('projects', true)" @use="chatInProject">
       <div class="web-brand">
         <img class="day-mark" :src="brand" alt="AscendFIRst" />
         <img class="night-mark" :src="reverse" alt="AscendFIRst" />
       </div>
     </ProjectNavigation>
-    <WorkPanel ref="panel" :visible="visible" :target="target" :from-list="fromList" :revision="taskRevision"
-      :inert="drawer || (temporaryVisible && workAlone)" :synced-at="activityAt" :sync-error="connectionError || activityError"
-      :connection="connection" :tasks="activity.tasks" :pending="pending" :approvals="approvals" :loading="connecting || !activityRead"
-      :project-names="projectNames" @open="open($event, true)" @navigate="open($event, fromList)"
-      @close="closePanel" @back="showList" @updated="emit('refresh')" @locate="locate"
+    <TicketSearch v-if="searching" :tasks="activity.tasks" :pending="pending" :connection="connection"
+      :project-names="projectNames" :synced-at="activityAt" :sync-error="syncError" :loading="connecting || !activityRead"
+      :restore="restoreSearch" @open="browse" @close="dismissSearch" @locate="locate"
+      @approval="item => { emit('approval', item); emit('refresh'); }" />
+    <WorkPanel ref="panel" :target="target" :from-search="!!searchOrigin" :revision="taskRevision"
+      :inert="drawer || (temporaryVisible && workAlone)" :connection="connection" :tasks="activity.tasks"
+      :approvals="approvals" :project-names="projectNames" @navigate="open($event, searchOrigin)"
+      @close="closePanel" @back="backToSearch" @updated="emit('refresh')"
       @approval="item => { emit('approval', item); emit('refresh'); }">
-      <button v-if="!pinned" ref="workToggle" type="button" class="web-action web-nav-toggle"
-        aria-label="展开侧栏" data-hint="展开侧栏" aria-keyshortcuts="Control+B Meta+B" aria-controls="project-navigation"
-        :aria-expanded="navShown" @click="toggleNavigation"><WebIcon name="sidebar" /></button>
+      <NavigationToggle v-if="!pinned && visible" ref="workToggle" :expanded="navShown" :attention="attention" @click="toggleNavigation" />
+      <template #continue>
+        <button v-if="currentProject" type="button" class="web-action ticket-continue" :disabled="!canContinue"
+          aria-label="在主对话中继续" :data-hint="'在主对话中使用工程「' + currentProject.name + '」'"
+          @click="continueInChat">
+          <span>在主对话中继续</span><WebIcon name="arrow" /><WebIcon name="conversation" />
+        </button>
+      </template>
     </WorkPanel>
     <main class="web-main" :inert="drawer" @dragover.prevent="dragging = !!$event.dataTransfer?.types.includes('Files')"
       @dragleave="leaveDrag" @drop.prevent="dragging = false; composer?.drop($event)">
       <header class="web-bar web-top">
         <div class="web-chat-heading">
-          <button v-if="!pinned && !visible" ref="mainToggle" type="button" class="web-action web-nav-toggle"
-            aria-label="展开侧栏" data-hint="展开侧栏" aria-keyshortcuts="Control+B Meta+B" aria-controls="project-navigation"
-            :aria-expanded="navShown" @click="toggleNavigation"><WebIcon name="sidebar" /></button>
+          <NavigationToggle v-if="!pinned && !visible" ref="mainToggle" :expanded="navShown"
+            :attention="attention" @click="toggleNavigation" />
           <button v-if="visible" type="button" class="web-quiet web-expand-chat" aria-label="展开主对话"
             data-hint="展开主对话" @click="showChat"><WebIcon name="expand" />主对话</button>
-          <div v-else-if="!pinned" class="web-brand">
-            <img class="day-mark" :src="brand" alt="AscendFIRst" />
-            <img class="night-mark" :src="reverse" alt="AscendFIRst" />
-          </div>
         </div>
         <div class="web-actions">
           <button v-if="connection && (!noModel || temporary)" type="button" class="web-action web-temporary" aria-label="临时对话"
@@ -565,14 +616,6 @@ onBeforeUnmount(() => {
             :aria-expanded="temporaryVisible" :aria-controls="temporary ? 'web-temporary' : undefined"
             :disabled="!temporary && (disabled || !composer?.canOpenTemporary())" @click="toggleTemporary">
             <WebIcon name="temporary" /><span>临时对话</span>
-          </button>
-          <button v-if="!pinned" type="button" ref="workButton" class="web-action web-open-work" aria-controls="web-work"
-            aria-keyshortcuts="Control+K Meta+K" :aria-expanded="visible" data-hint="后台工作"
-            aria-label="后台工作" @click="toggleAllWork">
-            <WebIcon name="list" /><span class="web-action-name">后台工作</span>
-            <span class="web-badge" v-if="pending.length" :aria-label="pending.length + ' 项待审批'">{{ pending.length }}</span>
-            <span v-else-if="activeCount" class="web-active-count" :title="activeCount + ' 张工单进行中'">{{ activeCount }}</span>
-            <kbd v-else aria-hidden="true">{{ shortcutName }}</kbd>
           </button>
           <button type="button" class="web-action" aria-label="工作区设置" data-hint="工作区设置"
             @click="settings?.open()"><WebIcon name="gear" /></button>
@@ -641,7 +684,7 @@ onBeforeUnmount(() => {
               <article v-else-if="row.role === 'assistant' && row.meta?.kind === 'notice'" class="web-update" :data-message-id="row.id">
                 <a v-if="isWorkspaceId(row.meta.notice_ticket_id)" class="web-quiet"
                   :href="taskLink(row.meta.notice_ticket_id)" @click="follow($event, row.meta.notice_ticket_id!)">
-                  {{ tasks.get(row.meta.notice_ticket_id)?.title || '后台工作' }}<WebIcon name="right" />
+                  {{ tasks.get(row.meta.notice_ticket_id)?.title || '查看工单' }}<WebIcon name="right" />
                 </a>
                 <div class="web-notice">{{ row.content }}</div>
               </article>
@@ -676,7 +719,7 @@ onBeforeUnmount(() => {
           @retry-settings="refreshSettings" :stopping="stoppingTurn" @stop="stopTurn"
           :decisions-revision="decisionsRevision" :task-revision="taskRevision" :tasks="tasks"
           :project-id="projectId" :projects="projects" :project-error="projectError" :mode="policyLabel" :no-model="noModel"
-          @project="projectId = $event" @models="settings?.open('models')" @manage="settings?.open('projects', true)"
+          @project="selectProject" @models="settings?.open('models')" @manage="settings?.open('projects', true)"
           @refresh="refreshProjects" @sync="emit('sync')" @sent="notice = ''; scrollBottom()" />
       </div>
     </main>

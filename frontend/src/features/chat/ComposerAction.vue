@@ -10,7 +10,7 @@ const emit = defineEmits<{ send: []; stop: [] }>();
 const stop = computed(() => !!props.active && !props.text.trim());
 const waiting = computed(() => props.sending || (stop.value && (props.active?.stopping || props.stopping)));
 const title = computed(() => {
-  if (stop.value) return '停止本轮，后台工作继续运行';
+  if (stop.value) return '停止本轮，工单继续运行';
   const action = props.active ? '排队发送' : '发送';
   return /[\r\n]/.test(props.text) ? action + '，Enter 换行' : 'Enter ' + action + '，Ctrl + Enter 换行';
 });
