@@ -24,22 +24,13 @@
 }
 .web-shell .work-panel > .web-bar h2 { font-size: .92rem; color: var(--control); font-weight: 550; }
 .web-shell .work-panel > .web-bar > .web-nav-toggle { margin-left: -.4rem; }
-.web-shell .work-panel > .web-work-list {
-  --list-gutter: max(clamp(1.25rem, 4cqi, 2.6rem), (100cqi - 45rem) / 2);
-  padding-inline: var(--list-gutter);
+.ticket-continue { white-space: nowrap; }
+.ticket-continue [data-icon="conversation"] { display: none; }
+@container ticket-space (max-width: 29rem) {
+  .ticket-continue :is(span, [data-icon="arrow"]) { display: none; }
+  .ticket-continue [data-icon="conversation"] { display: block; }
+  .web-shell.work-open .work-panel > .web-bar { gap: .24rem; }
 }
-.web-shell .work-panel .work-search-bar { background: var(--paper); padding-top: .2rem; }
-.web-shell .work-panel .work-search-bar input { background: color-mix(in srgb, var(--ink) 3.5%, var(--paper)); }
-.web-shell .work-panel .work-search-bar input:focus-visible { outline-color: var(--line); }
-.web-shell .work-panel .work-section:not(.work-active) .work-ticket { padding-block: .6rem; }
-.web-shell .work-panel .work-section:not(.work-active) .work-row-meta { margin-top: .1rem; }
-.web-shell .work-panel .work-approval { padding-block: .64rem; }
-.web-shell .work-panel .work-approval small { padding-inline-start: 1.48rem; }
-.web-shell .work-panel .work-active .work-ticket + .work-ticket { border-color: transparent; }
-.web-shell .work-panel .work-active .work-ticket { padding: .78rem .65rem; }
-.web-shell .work-panel .work-active .work-usage { gap: 1.5rem; margin-top: .28rem; }
-.web-shell .work-panel .work-usage meter { color: var(--muted); height: 2px; }
-
 @media (min-width: 820px) {
   .web-shell.work-open .web-main, .web-shell.work-open .temporary-chat {
     width: var(--chat-width); flex: none; min-width: 0; margin: 0;
@@ -63,12 +54,8 @@
 @container main-chat (max-width: 36rem) {
   .web-main .web-body { --web-edge: 1rem; }
   .web-main .web-top { padding-inline: .8rem .72rem; }
-  .web-top .web-brand img { width: 7rem; }
   .web-chat-heading { gap: .48rem; }
   .web-top .web-actions { gap: .52rem; }
-  .web-top .web-actions :is(kbd, .web-open-work .web-action-name) { display: none; }
-  .web-top .web-actions .web-open-work { gap: .26rem; padding-inline: .38rem; }
-  .web-top .web-actions .web-open-work > svg { display: block; }
   .web-top .web-actions .web-action:last-child::before { left: -.3rem; }
 }
 @container main-chat (max-width: 27rem) {
@@ -76,12 +63,9 @@
   .web-top .web-actions .web-temporary { padding-inline: .3rem; }
   .web-top .web-actions { gap: .38rem; }
   .web-top .web-actions .web-action:last-child::before { display: none; }
-  .web-top .web-brand img { width: 6.2rem; }
 }
 @container main-chat (max-width: 20rem) {
-  .web-top .web-brand img { width: 5.35rem; }
   .web-top .web-actions { gap: .05rem; }
-  .web-top .web-actions .web-open-work:has(.web-badge) > svg { display: none; }
   .web-main .web-body { --web-edge: .72rem; }
 }
 .web-shell.drawer-open .project-navigation {

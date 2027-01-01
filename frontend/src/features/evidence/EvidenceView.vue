@@ -167,8 +167,22 @@ const pageSize = 40;
 const pageLimits = () => ({ history: pageSize, deliveries: pageSize, runs: pageSize, trials: pageSize });
 const limits = ref(pageLimits());
 const openRecords = ref(new Set<string>());
+let inspectedRecords = false;
+// Open one actionable failure on first inspection. An explicit run link, an
+// ongoing assessment or a user's own choice of record always takes precedence.
+watch([selected, () => props.anchor, task], ([tab, anchor, current]) => {
+  if (!isWeb.value || tab !== 'evidence' || anchor || inspectedRecords || !current ||
+      ['queued', 'running'].includes(current.status)) return;
+  const failures = changeRuns.value.filter(run => !run.verified && run.status !== 'running' &&
+    run.diagnostic?.run_id === run.id);
+  if (failures.length === 1 && groups.value.some(group => group.runs.includes(failures[0]))) {
+    inspectedRecords = true;
+    openRecords.value.add(failures[0].id);
+  }
+});
 function toggleRecord(id: string, event: Event) {
   if (!isWeb.value || selectedRun.value) return;
+  inspectedRecords = true;
   if ((event.currentTarget as HTMLDetailsElement).open) openRecords.value.add(id);
   else openRecords.value.delete(id);
 }
@@ -683,6 +697,7 @@ watch([() => props.connection.id, () => props.connection.origin, () => props.con
   expandedTicketId.value = false;
   limits.value = pageLimits();
   openRecords.value.clear();
+  inspectedRecords = false;
   shownAnchor = undefined;
   seriesMode.value = 'all';
   void load();

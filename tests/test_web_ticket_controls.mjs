@@ -33,7 +33,7 @@ const initial = {
   cycles: [{ attempt_no: 1, status: 'completed' }, { attempt_no: 2, status: 'queued' }],
 };
 
-async function mount(t, request, variant = 'web') {
+async function mount(t, request, variant = 'web', route = {}) {
   class WorkspaceError extends Error {
     constructor(status) {
       super('fixture error');
@@ -65,7 +65,7 @@ async function mount(t, request, variant = 'web') {
   // Exercise the component's actual setup and unmount hooks without DOM or HTTP.
   component.render = () => null;
   const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {} });
-  const app = renderer.createApp(component, { connection, taskId: id, variant });
+  const app = renderer.createApp(component, { connection, taskId: id, variant, ...route });
   const instance = app.mount({});
   t.after(() => app.unmount());
   await setImmediate();
@@ -95,6 +95,40 @@ async function mountForm(t, file, props, request, imports = {}) {
   await setImmediate();
   return instance.$.setupState;
 }
+
+test('only one unambiguous failure opens in Web evidence and a manual close survives refresh', async t => {
+  const failure = id => ({ id, status: 'failed', verified: false, diagnostic: { code: 'failed', run_id: id } });
+  const one = failure('c'.repeat(32)), two = failure('e'.repeat(32));
+  const route = { tab: 'evidence' };
+  const failed = { ...initial, status: 'failed', runs: [one, { ...two, verified: true }] };
+  const { state } = await mount(t, async () => ({ ...failed }), 'web', route);
+  assert.deepEqual([...state.openRecords], [one.id]);
+  state.toggleRecord(one.id, { currentTarget: { open: false } });
+  await state.load();
+  await setImmediate();
+  assert.equal(state.openRecords.size, 0);
+  for (const [variant, params, detail] of [
+    ['web', {}, failed], ['desktop', route, failed], ['web', { ...route, anchor: 'run-' + two.id }, failed],
+    ['web', route, { ...failed, status: 'running' }], ['web', route, { ...failed, status: 'queued' }],
+    ['web', route, { ...failed, runs: [one, two] }],
+    ['web', route, { ...failed, runs: [{ ...one, diagnostic: two.diagnostic }] }],
+  ]) {
+    const other = await mount(t, async () => detail, variant, params);
+    assert.equal(other.state.openRecords.size, 0);
+  }
+});
+
+test('only the initial unused queued cycle can be labelled start and still uses resume', async t => {
+  const queued = { ...initial, version: 2, attempt_no: 1, cycles: [{ attempt_no: 1, status: 'queued' }],
+    consumed: { cycles: 0, model_calls: 0, evals: 0, physical_runs: 0, repairs: 0 } };
+  const { state } = await mount(t, async () => queued);
+  assert.deepEqual(state.primaryControl, { key: 'resume', label: '启动' });
+  assert.equal(ticket.webResumeLabel({ ...queued, can_resume_draft: false }), undefined);
+  assert.equal(ticket.webResumeLabel({ ...queued, can_resume_draft: undefined }), '继续排队');
+  assert.equal(ticket.webResumeLabel({ ...queued, consumed: { ...queued.consumed, model_calls: 1 } }), '继续排队');
+  assert.equal(ticket.webResumeLabel({ ...queued, runs: [{ id }] }), '继续排队');
+  assert.equal(ticket.webResumeLabel({ ...queued, cycles: [{ attempt_no: 1, status: 'paused' }] }), '继续工单');
+});
 
 test('a paused Web ticket uses the current queued cycle even after another cycle ran', async t => {
   const { state } = await mount(t, async () => initial);

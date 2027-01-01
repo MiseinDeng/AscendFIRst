@@ -273,6 +273,7 @@ function temporaryModel() {
 }
 defineExpose({
   escape, reuse, focus, clearDrafts, append, canUseRegisteredProject, useRegisteredProject,
+  canAutoSelectProject: () => canUseRegisteredProject() && !choosing.value && !draft.value && !input.value?.value,
   temporaryModel, canOpenTemporary: () => !invalid.value && !missingModel.value && temporaryModel()?.blocked === false,
   drop: (event: DragEvent) => attach.value?.handleBrowserDrop(event),
   canPickEffort: () => !props.disabled && !pending.value && !switching.value && !!modelPicker.value && !!model.active.value?.efforts?.length,

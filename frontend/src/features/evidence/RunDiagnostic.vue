@@ -18,6 +18,10 @@ const nextStep = computed(() => {
   if (problem.failed_side === 'reference') return '先核对参考版本的失败证据，再考虑修改候选版本。';
   return shortEvidence(problem.next_step);
 });
+// The server's general-purpose instruction is addressed to the agent. Keep it
+// verbatim in the disclosure and use a short instruction for the Web reader.
+const webNextStep = computed(() => nextStep.value.startsWith('Inspect the failed stage with read_run ')
+  ? '核对失败阶段的输出。修改评测配置前需重新确认授权。' : nextStep.value);
 const hasDetails = computed(() => props.diagnostic.error.trim() !== error.value
   || props.diagnostic.next_step.trim() !== nextStep.value || !!props.diagnostic.preparation || !!props.diagnostic.artifacts?.length
   || !!props.diagnostic.report_excerpt);
@@ -25,11 +29,14 @@ const hasDetails = computed(() => props.diagnostic.error.trim() !== error.value
 
 <template>
   <section class="run-diagnostic" aria-label="评测诊断">
-    <p><strong>{{ ticketLabel(diagnostic.code) }}</strong><span v-if="location"> · {{ location }}</span></p>
-    <p v-if="error && error !== diagnostic.code">原因 {{ error }}</p>
-    <p v-if="nextStep">下一步 {{ nextStep }}</p>
-    <details v-if="hasDetails">
-      <summary>查看诊断详情</summary>
+    <slot name="summary">
+      <p><strong>{{ ticketLabel(diagnostic.code) }}</strong><span v-if="location"> · {{ location }}</span></p>
+      <p v-if="error && error !== diagnostic.code">原因 {{ error }}</p>
+    </slot>
+    <p v-if="nextStep">下一步 {{ $slots.summary ? webNextStep : nextStep }}</p>
+    <details v-if="hasDetails || $slots.summary">
+      <summary>{{ $slots.summary ? '查看完整诊断' : '查看诊断详情' }}</summary>
+      <p v-if="$slots.summary && location">{{ location }}</p>
       <template v-if="diagnostic.preparation">
         <p v-if="diagnostic.preparation.step || diagnostic.preparation.category">
           依赖准备 <code>{{ [diagnostic.preparation.step, diagnostic.preparation.category].filter(Boolean).join(' · ') }}</code>
@@ -48,14 +55,14 @@ const hasDetails = computed(() => props.diagnostic.error.trim() !== error.value
         </li></ul>
       </template>
       <template v-if="diagnostic.report_excerpt"><p>阶段报告摘录</p><pre>{{ diagnostic.report_excerpt }}</pre></template>
-      <pre v-if="diagnostic.error.trim() !== error">{{ diagnostic.error }}</pre>
-      <p v-if="diagnostic.next_step.trim() !== nextStep">原始处理提示 {{ diagnostic.next_step }}</p>
+      <pre v-if="$slots.summary ? diagnostic.error : diagnostic.error.trim() !== error">{{ diagnostic.error }}</pre>
+      <p v-if="diagnostic.next_step.trim() !== ($slots.summary ? webNextStep : nextStep)">原始处理提示 {{ diagnostic.next_step }}</p>
     </details>
   </section>
 </template>
 
 <style scoped>
-.run-diagnostic { display: grid; gap: 4px; padding: 8px; margin: 5px 0; background: var(--wash); border-radius: 6px; }
+.run-diagnostic { min-width: 0; overflow-wrap: anywhere; display: grid; gap: 4px; padding: 8px; margin: 5px 0; background: var(--wash); border-radius: 6px; }
 .run-diagnostic p, .run-diagnostic ul { margin: 0; }
 .run-diagnostic ul { padding-inline-start: 17px; }
 .run-diagnostic details p, .run-diagnostic details ul { margin-top: 4px; }

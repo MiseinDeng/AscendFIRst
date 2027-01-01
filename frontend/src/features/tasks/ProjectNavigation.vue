@@ -8,17 +8,16 @@ import { groupPreview, groupProjects } from './projectNavigation';
 
 const props = defineProps<{
   tasks: Task[]; pending: Approval[]; projects: RegisteredProject[];
-  target?: TaskTarget; browsing: boolean; loading: boolean; error: string; visible: boolean;
+  target?: TaskTarget; loading: boolean; error: string; visible: boolean;
   canUseProject: boolean; projectId: string; shortcut: string; activeCount: number;
 }>();
 const emit = defineEmits<{
-  chat: []; collapse: []; manage: []; open: [target: TaskTarget]; all: []; use: [id: string];
+  chat: []; collapse: []; manage: []; open: [target: TaskTarget]; search: []; use: [id: string];
 }>();
 const collapsed = ref(new Map<string, boolean>());
 const fullGroups = ref(new Set<string>());
 const nav = ref<HTMLElement>();
 const collapseButton = ref<HTMLButtonElement>();
-const allButton = ref<HTMLButtonElement>();
 const groups = computed(() => groupProjects(props.projects, props.tasks, props.pending));
 const selectedGroup = computed(() => groups.value.find(g => g.rows.some(row => row.id === props.target?.id))?.id);
 const entries = computed(() => groups.value.map((group, index) => {
@@ -56,7 +55,6 @@ watch([selectedGroup, () => props.target?.id, () => props.visible], ([group, id,
 }, { immediate: true });
 defineExpose({
   focusToggle: () => collapseButton.value?.focus({ preventScroll: true }),
-  focusWork: () => allButton.value?.focus({ preventScroll: true }),
 });
 </script>
 
@@ -67,11 +65,18 @@ defineExpose({
       <button ref="collapseButton" type="button" class="rail-control" aria-label="收起侧栏" data-hint="收起侧栏"
         aria-keyshortcuts="Control+B Meta+B" @click="emit('collapse')"><WebIcon name="sidebar" /></button>
     </header>
-    <button type="button" class="rail-row rail-chat" :aria-current="!browsing ? 'page' : undefined"
+    <button type="button" class="rail-row rail-chat" :aria-current="!target ? 'page' : undefined"
       @click="emit('chat')"><WebIcon name="conversation" />主对话</button>
+    <button v-if="pending.length" class="rail-row rail-pending" type="button" aria-haspopup="dialog"
+      @click="emit('search')"><WebIcon name="shield" />待审批<span>{{ pending.length }}</span></button>
+    <p v-if="error" class="rail-error" role="status" :title="error"><WebIcon name="alert" />同步中断</p>
     <section class="rail-projects" aria-labelledby="rail-projects-heading">
       <div class="rail-label">
         <h2 id="rail-projects-heading">工程</h2>
+        <small v-if="activeCount">{{ activeCount }} 项进行中</small>
+        <button type="button" class="rail-control rail-search" aria-label="搜索工单" aria-haspopup="dialog"
+          aria-keyshortcuts="Control+K Meta+K" :data-hint="'搜索工单 · ' + shortcut"
+          @click="emit('search')"><WebIcon name="find" /></button>
         <button type="button" class="rail-control" aria-label="添加或管理工程" data-hint="添加或管理工程"
           @click="emit('manage')"><WebIcon name="add" /></button>
       </div>
@@ -119,15 +124,6 @@ defineExpose({
         </div>
       </div>
     </section>
-    <button class="rail-row rail-all" ref="allButton" :aria-controls="visible ? 'web-work' : undefined" type="button"
-      :aria-current="browsing && !target ? 'page' : undefined" aria-keyshortcuts="Control+K Meta+K"
-      :aria-expanded="browsing" data-hint="查看和搜索后台工作" @click="emit('all')">
-      <WebIcon name="list" />后台工作
-      <span v-if="pending.length" class="rail-pending">{{ pending.length }} 项待审批</span>
-      <span v-else-if="error" class="rail-pending" :title="error">同步中断</span>
-      <small v-else-if="activeCount">{{ activeCount }} 项进行中</small>
-      <kbd v-else>{{ shortcut }}</kbd>
-    </button>
   </nav>
 </template>
 
@@ -157,8 +153,8 @@ defineExpose({
 .rail-row { min-width: 0; width: 100%; gap: .6rem; padding: .45rem .58rem; }
 .rail-control:hover:enabled, .rail-row:is(:hover, :focus-visible):not(:disabled) { background: var(--rail-hover); color: var(--ink); }
 .rail-row[aria-current], .rail-row[aria-current]:hover:not(:disabled) { background: var(--rail-on); color: var(--ink); }
-.rail-chat, .rail-all { flex: none; padding-block: .55rem; color: var(--ink); font-weight: 500; }
-.rail-chat > svg, .rail-all > svg { width: 1.08rem; height: 1.08rem; }
+.rail-chat { flex: none; padding-block: .55rem; color: var(--ink); font-weight: 500; }
+.rail-chat > svg { width: 1.08rem; height: 1.08rem; }
 .rail-projects {
   min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
   padding: 0 var(--rail-gutter) 1rem; margin: 1.02rem calc(-1 * var(--rail-gutter)) .45rem;
@@ -169,7 +165,7 @@ defineExpose({
 .rail-label button { font-size: .86rem; }
 .rail-folder { position: relative; }
 .rail-folder .rail-row { color: var(--ink); font-weight: 500; padding-right: .7rem; }
-.rail-folder small, .rail-all :is(kbd, small) { color: var(--muted); line-height: 1.4; font-family: inherit; margin-left: auto; white-space: nowrap; }
+.rail-folder small { color: var(--muted); line-height: 1.4; font-family: inherit; margin-left: auto; white-space: nowrap; }
 .rail-folder small { font-size: .73rem; font-weight: 400; }
 .rail-folder-mark { flex: none; display: grid; color: var(--muted); }
 .rail-folder-mark svg { width: 1.08rem; height: 1.08rem; grid-area: 1/1; }
@@ -198,10 +194,14 @@ defineExpose({
 .rail-more { font-size: .77rem; color: var(--muted); padding-inline-start: .73rem; gap: .22rem; }
 .rail-empty { color: var(--muted); font-size: .82rem; }
 .rail-empty > span { display: block; padding: .52rem; }
-.rail-all { font-size: .84rem; }
-.rail-pending { margin-left: auto; color: var(--error); font-size: .75rem; }
-.rail-all :is(kbd,small) { font-size: .74rem; font-weight: 400; }
-.rail-all kbd { letter-spacing: .01em; }
+.rail-label small { margin-left: .55rem; color: var(--muted); font-size: .73rem; white-space: nowrap; }
+.rail-search { margin-left: auto; }
+.rail-pending, .rail-error { flex: none; font-size: .82rem; }
+.rail-pending span {
+  margin-left: auto; padding-inline: .44rem; border-radius: 1rem; background: var(--brand-red);
+  color: var(--accent-ink); font-weight: 600; font-size: .74rem;
+}
+.rail-error { display: flex; gap: .6rem; align-items: center; padding: .45rem .58rem; color: var(--error); }
 .rail-signal { flex: none; display: flex; align-items: center; gap: 2px; height: 1.12rem; color: var(--brand-red); }
 .rail-signal i { width: 2px; height: .45rem; background: currentColor; border-radius: 1rem; }
 .rail-signal i:nth-child(2) { height: .86rem; animation-delay: -.66s; }

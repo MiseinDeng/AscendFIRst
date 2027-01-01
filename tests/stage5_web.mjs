@@ -27,17 +27,28 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
     return true;
   })()`);
   const draft = () => read('.web-shell textarea[aria-label="消息"]', element => element?.value);
-  const workToggle = '.web-shell button[aria-controls="web-work"]';
+  const searchButton = '#project-navigation button[aria-label="搜索工单"]';
+  const searchField = '#ticket-search[open] input[aria-label="搜索工单"]';
+  async function key(key, code, modifiers = 0) {
+    // Native dialog cancellation requires the browser's virtual key code.
+    const windowsVirtualKeyCode = { Escape: 27, ArrowDown: 40, Enter: 13, KeyK: 75 }[code];
+    const event = { key, code, modifiers, windowsVirtualKeyCode };
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...event });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+  }
   const projectToggle = '.web-shell button[aria-controls="web-projects"]';
-  const showWork = () => until(() => click(workToggle), 'Web background work entry is unavailable');
-  const closeWork = () => until(() => press('关闭后台工作'), 'Could not close the work panel');
+  async function showSearch(selector = searchButton) {
+    await until(() => click(selector), 'Web ticket search entry is unavailable');
+    await until(() => read(searchField, field => !!field && field === document.activeElement), 'Search did not focus its input');
+  }
+  const closeWork = () => until(() => press('关闭工单详情'), 'Could not close the ticket');
   const selectProject = async name => {
     await until(() => click(projectToggle), 'Web project selector is unavailable');
     await until(() => click('#web-projects button', name), 'Web project is unavailable: ' + name);
   };
   const openListedTicket = async (id, title) => {
-    await showWork();
-    await until(() => click(`#web-work a[href*="task=${id}"]`), 'Ticket was missing from Web background work: ' + id);
+    await showSearch();
+    await until(() => click(`#ticket-search a[href*="task=${id}"]`), 'Ticket was missing from search: ' + id);
     await until(async () => await read('#task-detail-heading h2', element => element?.textContent) === title,
       'Web details did not open the selected ticket: ' + title);
   };
@@ -49,9 +60,11 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
   const approval = approvalDetails(approvalId);
   await until(() => read(approval, element => !!element && !element.open), 'The original Web approval did not start collapsed');
   assert.equal(await read(approval, element => [...element.querySelectorAll('button')].some(button => button.getClientRects().length > 0)), false);
-  await showWork();
-  await until(() => click('#web-work button.web-work-item > span', '运行命令'), 'Original approval was missing from Web background work');
-  await until(() => read(approval, element => element?.open), 'Background work did not expand the same approval ID');
+  assert.equal(await snapshot(() => !!document.querySelector('.rail-all, .web-open-work') ||
+    document.querySelector('.web-shell').innerText.includes('后台工作')), false);
+  await showSearch('#project-navigation .rail-pending');
+  await until(() => click('#ticket-search button.web-work-item > span', '运行命令'), 'Original pending approval was missing');
+  await until(() => read(approval, element => element?.open), 'Search did not expand the same approval ID');
   assert.equal(await snapshot(() => document.querySelector('#web-work')?.getClientRects().length), 0);
   assert.equal(await read(approval, element => element.querySelector('summary') === document.activeElement), true);
   assert.match(await read(approval, element => element.innerText), /echo fixture/);
@@ -79,7 +92,7 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
   await until(() => read(rejected, element => !!element && !element.open && element.querySelector('summary')?.innerText.includes('已拒绝')),
     'The rejected Web approval did not collapse to the real rejection');
   assert.equal(seen('POST', '/api/tickets').length, 0);
-  console.log('Web approvals: one disclosure per approval ID, task-list return, frozen digest, real command receipt and rejection passed');
+  console.log('Web approvals: one disclosure per approval ID, sidebar return, frozen digest, real command receipt and rejection passed');
 
   const unboundMessage = 'Web browser draft without a project';
   const delegatedMessage = 'Fixture delegate background verification';
@@ -158,6 +171,15 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
     'Narrow ticket view did not offer the project drawer');
   await until(() => snapshot(() => !!document.querySelector('#project-navigation')?.getClientRects().length &&
     document.querySelector('#web-work')?.inert), 'The narrow drawer did not open over the same ticket');
+  await showSearch();
+  assert.ok(await setValue(searchField, handoffId));
+  await until(() => read('#ticket-search .work-ticket', item => !!item), 'The drawer search did not find the current ticket');
+  await key('ArrowDown', 'ArrowDown');
+  assert.ok(await read('#ticket-search .work-ticket', item => item === document.activeElement));
+  await key('Enter', 'Enter');
+  await until(() => snapshot(() => !document.querySelector('#ticket-search') &&
+    !!document.activeElement?.closest('#web-work .web-bar')), 'Selecting the current ticket left focus in the drawer');
+  await until(() => click('#web-work button[aria-controls="project-navigation"]'), 'Could not reopen the narrow drawer');
   await until(() => click('#project-navigation .rail-head button'), 'Could not dismiss the narrow project drawer');
   await until(() => snapshot(() => !document.querySelector('#project-navigation')?.getClientRects().length &&
     !document.querySelector('#web-work')?.inert), 'Closing the narrow drawer did not restore the ticket controls');
@@ -170,7 +192,10 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   console.log('Web conversation: IME protection, idempotent retry, project draft isolation and narrow handoff navigation passed');
 
-  await verifyProjectNavigation({ snapshot, read, click, until, draft, projectToggle, ticketId, retainedDraft });
+  const postsBeforeBrowse = requests.filter(item => item.method === 'POST').length;
+  await verifyProjectNavigation({ snapshot, read, click, until, draft, projectToggle, ticketId, retainedDraft, fill });
+  assert.equal(requests.filter(item => item.method === 'POST').length, postsBeforeBrowse,
+    'Switching project via a ticket must not send a message or resume work');
 
   await openListedTicket(ticketId, 'Frontend acceptance ticket');
   assert.equal(await read('#task-assessment h3', element => element?.textContent), '当前验收');
@@ -184,11 +209,12 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
   assert.equal(createHash('sha256').update(await readFile(join(profile, filename))).digest('hex'), digest);
   await closeWork();
 
-  await showWork();
-  await until(() => setValue('#web-work input[aria-label="搜索后台工作"]', assessmentTicketId), 'Web work search was unavailable');
-  await until(() => read('#web-work .web-work-list', element => element?.querySelectorAll('a').length === 1),
-    'Web work search did not filter to one matching ticket');
-  await until(() => click(`#web-work a[href*="task=${assessmentTicketId}"]`), 'Web evidence ticket link was missing');
+  await read(searchButton, button => button.focus());
+  await key('k', 'KeyK', 2);
+  await until(() => setValue(searchField, assessmentTicketId), 'Ctrl+K did not open ticket search');
+  await until(() => read('#ticket-search .web-work-list', element => element?.querySelectorAll('a').length === 1),
+    'Ticket search did not filter to one matching ticket');
+  await until(() => click(`#ticket-search a[href*="task=${assessmentTicketId}"]`), 'Web evidence ticket link was missing');
   await until(() => read('.ticket-metric .headline', element => element?.innerText.includes('84')),
     'The slower, later measurement replaced the selected version');
   assert.equal(await read('.ticket-metric [role=slider]', slider => slider?.ariaValueMax), '3');
@@ -224,6 +250,13 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
   await until(() => read('#task-dual-timing details[open] .run-body', row => row?.innerText.includes('88 us')),
     'Returning from source lost the open measurement');
   await until(() => click('#web-work .web-bar button', '工单详情'), 'Could not return from measurements');
+  await key('Escape', 'Escape');
+  await until(async () => (await read(searchField, field => field?.value)) === assessmentTicketId &&
+    read('#ticket-search .work-ticket', row => row === document.activeElement), 'Back did not restore search query and focus');
+  await key('Escape', 'Escape');
+  await until(() => read(searchButton, button => button === document.activeElement &&
+    !document.querySelector('#ticket-search') && !location.hash), 'Closing restored search lost the original trigger');
+  await openListedTicket(assessmentTicketId, 'Frontend assessment ticket');
   await until(() => click('#task-tab-history'), 'Web did not expose the research timeline');
   await until(() => click('.timeline button.active'), 'Timeline did not tag the selected run');
   await until(() => read('#task-dual-timing details[open] .run-body', row => row?.innerText.includes('84 us')),
@@ -322,7 +355,7 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
   await verifyWebTrace({ evaluate, press, fill, seen, until, read, click, send, profile });
 }
 
-async function verifyProjectNavigation({ snapshot, read, click, until, draft, projectToggle, ticketId, retainedDraft }) {
+async function verifyProjectNavigation({ snapshot, read, click, until, draft, projectToggle, ticketId, retainedDraft, fill }) {
   const chat = '#project-navigation .rail-chat';
   const ticket = `#project-navigation a[href*="task=${ticketId}"]`;
   const fixtureGroup = '#project-navigation .rail-group:has(.rail-folder button[title="example"])';
@@ -384,7 +417,22 @@ async function verifyProjectNavigation({ snapshot, read, click, until, draft, pr
   assert.equal(await selected(), null);
   assert.equal(await scope(), originalScope);
   assert.equal(await draft(), retainedDraft);
-  console.log('Web project navigation: persistent sidebar, three-column ticket view, collapse and restored conversation passed');
+  await until(() => click(ticket), 'Could not reopen the ticket for explicit continuation');
+  await until(() => click('#web-work button[aria-label="在主对话中继续"]'), 'Ticket project continuation was unavailable');
+  await until(() => read(projectToggle, button => button?.textContent.trim() === 'example'), 'Continuation chose the wrong project');
+  assert.equal(await draft(), '', 'A different project inherited the source draft');
+  assert.equal(await selected(), null);
+  const secondDraft = 'Keep the ticket project draft separate';
+  await fill(secondDraft);
+  const returnToSource = '#project-navigation .rail-use[aria-label="在主对话中使用handoff fixture"]';
+  await until(() => click(returnToSource), 'Cannot return to the source project');
+  assert.equal(await draft(), retainedDraft);
+  await until(() => click(ticket), 'Cannot inspect the ticket again');
+  await until(() => click('#web-work button[aria-label="在主对话中继续"]'), 'Cannot return to the ticket project');
+  assert.equal(await draft(), secondDraft);
+  await until(() => click(returnToSource), 'Cannot restore the source project');
+  assert.equal(await draft(), retainedDraft);
+  console.log('Web project navigation: sidebar, three-column ticket, search, explicit continuation and isolated drafts passed');
 }
 
 async function verifyCommittedReply({ evaluate, press, fill, seen, until, read, click, send, profile,

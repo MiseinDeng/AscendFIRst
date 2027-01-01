@@ -361,14 +361,14 @@ test('briefs show frozen results without treating archived acceptance as current
   } }), '有交付');
 });
 
-test('the Web work list renders progress, archive availability and explicit pending approval in existing links', async () => {
+test('ticket search renders progress, archive availability and explicit pending approval in existing links', async () => {
   const placeholder = { default: { render: () => null } };
-  const html = await render('tasks/WorkPanel.vue', {
-    tasks: [waiting, blocked, pending], pending: [], loading: false, visible: true, revision: 0,
-    projectNames: {}, fromList: false,
+  const html = await render('tasks/TicketSearch.vue', {
+    tasks: [waiting, blocked, pending], pending: [], loading: false,
+    projectNames: {},
   }, {
     '../chat/activity': activity, '../chat/approval': approval, '../chat/ProposalCard.vue': placeholder, '../../app/WebIcon.vue': placeholder,
-    '../evidence/EvidenceView.vue': placeholder, '../evidence/ticket': ticket,
+    '../evidence/ticket': ticket,
   });
   assert.match(html, /等待新证据 · 有历史交付/);
   assert.match(html, /已暂停 · 待审批/);
@@ -377,18 +377,18 @@ test('the Web work list renders progress, archive availability and explicit pend
   assert.equal([...html.matchAll(/<a /g)].length, 3);
 });
 
-test('work sidebar shows only actual live roles, usage and current proof without fetching any ticket', async () => {
+test('ticket search shows only actual live roles, usage and current proof without fetching any ticket', async () => {
   const placeholder = { default: { render: () => null } };
   const live = { ...waiting, status: 'running', summary: '上一轮的结论', attempt_no: 2, ticket_briefing: {
     current_phase: 'work', work_counts: { running: 3, queued: 1, waiting: 0, total: 5, planning: 1, implementing: 2 },
     budget: { max_evals: 12 }, consumed: { evals: 3, physical_runs: 8 },
   } };
   const done = { ...blocked, status: 'delivered', summary: '已保留验证记录', ticket_briefing: { assessment_status: 'unmet' } };
-  const html = await render('tasks/WorkPanel.vue', {
-    tasks: [live, done], pending: [], loading: false, visible: true, revision: 0, projectNames: {}, fromList: false,
+  const html = await render('tasks/TicketSearch.vue', {
+    tasks: [live, done], pending: [], loading: false, projectNames: {},
   }, {
     '../chat/activity': activity, '../chat/approval': approval, '../chat/ProposalCard.vue': placeholder,
-    '../../app/WebIcon.vue': placeholder, '../evidence/EvidenceView.vue': placeholder, '../evidence/ticket': ticket,
+    '../../app/WebIcon.vue': placeholder, '../evidence/ticket': ticket,
   });
   assert.match(html, /运行中 · 规划器 1 项 · 编排器 2 项/);
   assert.match(html, /第 2 轮 · 1 项委托排队/);
@@ -404,6 +404,30 @@ const background = {
   origin: 'work:' + '3'.repeat(32),
   arguments: { command: 'python check.py', workspace: 'fresh', work: { ticket_id: id, work_id: '3'.repeat(32), input_cut: 8 } },
 };
+
+test('search keeps unassigned work approvals actionable, and filters by full project, goal and ID', async () => {
+  const icon = { default: { render: () => null } };
+  const proposal = { default: { props: ['approval'], render() {
+    return h('details', { 'data-approval-disclosure': '' }, [h('summary', this.approval.id)]);
+  } } };
+  const unassigned = { ...background, id: '9'.repeat(32), arguments: { command: 'echo test' } };
+  const task = { ...waiting, project_id: suspendedId, goal: '精度与吞吐量对照' };
+  const search = query => render('tasks/TicketSearch.vue', {
+    tasks: [task, blocked], pending: [unassigned, background], loading: false, projectNames: { [suspendedId]: '分块策略' },
+    restore: { query, href: '', ticketId: id, offset: 0, scrollTop: 0 },
+  }, { '../chat/activity': activity, '../chat/approval': approval, '../chat/ProposalCard.vue': proposal,
+    '../../app/WebIcon.vue': icon, '../evidence/ticket': ticket });
+  const alone = await search(unassigned.id);
+  assert.match(alone, new RegExp('<summary>' + unassigned.id + '</summary>'));
+  assert.doesNotMatch(alone, /class="web-work-item/);
+  for (const text of ['精度与吞吐量', id, '分块策略']) {
+    const html = await search(text);
+    assert.match(html, /首次调优/);
+    assert.doesNotMatch(html, /等待可用设备|data-approval-disclosure/);
+  }
+  const owned = await search('分块策略');
+  assert.match(owned, new RegExp('anchor=approval-' + background.id));
+});
 
 test('background approvals are counted on their owning ticket and link to their actionable card outside chat', async () => {
   const client = load(readFileSync(new URL('chat/activity.ts', source), 'utf-8'), {
@@ -421,10 +445,10 @@ test('background approvals are counted on their owning ticket and link to their 
   const oldReceipt = { id: 4, turn_id: 2, role: 'approval', content: { ...background, status: 'succeeded' } };
   assert.deepEqual(webFeed([oldReceipt], [], new Map(), () => false), []);
   const placeholder = { default: { render: () => null } };
-  const html = await render('tasks/WorkPanel.vue', { tasks: snapshot.tasks, pending: [background],
-    loading: false, visible: true, revision: 0, projectNames: {}, fromList: false }, {
+  const html = await render('tasks/TicketSearch.vue', { tasks: snapshot.tasks, pending: [background],
+    loading: false, projectNames: {} }, {
     '../chat/activity': activity, '../chat/approval': approval, '../chat/ProposalCard.vue': placeholder,
-    '../../app/WebIcon.vue': placeholder, '../evidence/EvidenceView.vue': placeholder, '../evidence/ticket': ticket,
+    '../../app/WebIcon.vue': placeholder, '../evidence/ticket': ticket,
   });
   assert.match(html, new RegExp('task=' + id + '&amp;tab=overview&amp;anchor=approval-' + background.id));
 });

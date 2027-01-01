@@ -88,11 +88,6 @@
 .web-shell .web-icon:is([data-icon="trash"], [data-icon="edit"]) { stroke-width: 1.72; }
 .web-actions { gap: .7rem; color: var(--control); }
 .web-actions .web-temporary[aria-expanded="false"][aria-controls] svg { color: var(--accent); }
-.web-actions kbd {
-  font: 500 .72rem/1.5 "Segoe UI", system-ui, sans-serif; color: var(--muted);
-  padding: 0 .33rem; margin-left: .18rem; border: 1px solid var(--line); border-radius: .52rem;
-}
-.web-active-count { font-size: .78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .web-actions .web-action:last-child { position: relative; }
 .web-actions .web-action:last-child::before {
   position: absolute; content: ""; left: -.38rem; width: 1px; height: 1rem; background: var(--line);
@@ -118,10 +113,6 @@
 .web-shell .web-actions .web-action:last-child:hover { color: var(--ink); }
 .web-shell .web-actions [data-icon="list"], .web-shell .web-actions [data-icon="temporary"] {
   width: 1.03rem; height: 1.03rem;
-}
-.web-badge {
-  background: var(--brand-red); color: var(--accent-ink); font-weight: 650; font-size: .71rem;
-  display: grid; place-items: center; height: 1.25rem; min-width: 1.25rem; padding-inline: .3rem; border-radius: 1rem;
 }
 .web-feed { min-height: 0; overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none; scrollbar-width: thin; }
 /* Once a conversation starts, new lines must not move the typing target. */
@@ -446,9 +437,7 @@
   .web-shell :is(.web-bar, .panel-head) [data-icon="close"], .web-shell .web-collapse svg { transition: transform .14s ease-out; }
   .web-shell :is(.web-bar, .panel-head) button:active [data-icon="close"] { transform: scale(.89); }
   .web-shell .web-collapse:hover svg { transform: translateX(1px); }
-  .web-shell .web-badge, .web-shell .web-active-count { animation: web-arrive .18s ease-out; }
   .web-shell .web-panel .web-evidence, .web-shell.with-work .web-panel { animation: web-enter-work .2s cubic-bezier(.18,.74,.26,1); }
-  .web-shell .web-panel .web-work-list { animation: web-fade .15s ease-out; }
 }
 @keyframes web-arrive { from { opacity: 0; transform: translateY(4px); } }
 @keyframes web-live { 0%, 100% { opacity: .52; } 50% { opacity: 1; color: var(--control); } }

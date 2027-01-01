@@ -279,7 +279,13 @@ export function webResumeLabel(ticket?: TicketDetail) {
   if (!ticket || ticket.can_resume_draft === false) return;
   if (ticket.status === 'paused') {
     const cycle = ticket.cycles?.find(item => item.attempt_no === ticket.attempt_no);
-    if (cycle?.status === 'queued' || (!cycle && ticket.consumed.cycles === 0)) return '继续排队';
+    // A pause before the first dequeue still uses the ordinary resume action.
+    const used = ticket.consumed;
+    if (ticket.can_resume_draft && ticket.attempt_no === 1 && ticket.cycles?.length === 1 &&
+        cycle?.status === 'queued' && !ticket.baseline_run_id && !ticket.champion_run_id &&
+        !ticket.runs?.length && !ticket.work_items?.length && used.cycles === 0 && used.model_calls === 0 &&
+        used.evals === 0 && used.physical_runs === 0 && used.repairs === 0) return '启动';
+    if (cycle?.status === 'queued' || (!cycle && used.cycles === 0)) return '继续排队';
     if (ticket.can_resume_draft === true && ticket.baseline_run_id) return '继续当前草稿';
     return '继续工单';
   }
