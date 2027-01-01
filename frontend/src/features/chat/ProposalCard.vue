@@ -8,10 +8,10 @@ import { budgetLabels, continuousResearchLabel, criterionText, durationText, exe
 import WebReceipt from './WebReceipt.vue';
 import ChatFileChange from './ChatFileChange.vue';
 import { revealInFeed } from './revealInFeed';
-import { approvalLabel, approvalState, approvalSubject, approvalTitle, isTemporaryWorkspacePath, isWorkApproval, terminalOperation, webApprovalState, webApprovalWorkspace, workCommandEnvironment,
+import { approvalLabel, approvalSubject, approvalTitle, isTemporaryWorkspacePath, isWorkApproval, terminalOperation, webApprovalState, webApprovalWorkspace, workCommandEnvironment,
   type Approval, type ApprovalExecutionStage, type ApprovalExecutionTarget } from './approval';
 
-const props = defineProps<{ approval: Approval; connection?: Connection; disabled?: boolean; web?: boolean;
+const props = defineProps<{ approval: Approval; connection?: Connection; disabled?: boolean;
   historical?: boolean; expanded?: boolean; approvalBlocked?: string }>();
 const emit = defineEmits<{ update: [approval: Approval]; reveal: [] }>();
 const disclosure = useTemplateRef<HTMLElement>('disclosure');
@@ -24,7 +24,7 @@ function reveal(event: Event) {
   if (props.historical && event.target instanceof HTMLDetailsElement && event.target.open) emit('reveal');
   if (event.target === disclosure.value && event.target instanceof HTMLDetailsElement) {
     openPreview.value = event.target.open;
-    if (props.web && openPreview.value) void nextTick(() => {
+    if (openPreview.value) void nextTick(() => {
       if (openPreview.value) revealInFeed(disclosure.value);
     });
   }
@@ -35,10 +35,10 @@ const resumesTurn = computed(() => !background.value && ['run_command', 'read_fi
   .includes(props.approval.kind));
 const validId = computed(() => isWorkspaceId(props.approval.id));
 const reviewable = computed(() => validId.value && /^[0-9a-f]{64}$/.test(props.approval.digest));
-const rejectable = computed(() => props.web ? validId.value : reviewable.value);
+const rejectable = computed(() => validId.value);
 const parameters = computed(() => props.approval.params ?? props.approval.arguments ?? {});
 const skill = computed(() => props.approval.kind === 'create_private_skill');
-const openPreview = ref(!props.web || !!props.expanded);
+const openPreview = ref(!!props.expanded);
 watch(() => props.approval, () => {
   if (props.historical && openPreview.value) revealInFeed(disclosure.value);
 }, { flush: 'post' });
@@ -75,10 +75,10 @@ async function previewSkill() {
 watch([() => props.approval.id, () => props.approval.digest, () => props.connection, pending, openPreview,
   () => parameters.value.draft_id, () => parameters.value.digest, () => parameters.value.name],
   previewSkill, { immediate: true, flush: 'sync' });
-const terminal = computed(() => props.web ? terminalOperation(props.approval) : undefined);
+const terminal = computed(() => terminalOperation(props.approval));
 const workspaceOperation = computed(() => props.approval.kind === 'workspace' && typeof parameters.value.operation === 'string'
   ? parameters.value.operation : undefined);
-const binding = computed(() => props.web && workspaceOperation.value === 'bind_target'
+const binding = computed(() => workspaceOperation.value === 'bind_target'
   ? props.approval.target_preview ?? {} : undefined);
 const targetType = computed(() => ({ local: '本机', ssh: 'SSH', custom: '自定义' } as Record<string, string>)[binding.value?.type ?? '']);
 const workspaceDetails = computed(() => {
@@ -111,14 +111,14 @@ const icon = computed(() => {
     default: return 'shield';
   }
 });
-const webWorkspace = computed(() => props.web ? webApprovalWorkspace(props.approval) : '');
+const webWorkspace = computed(() => webApprovalWorkspace(props.approval));
 const commandEnvironment = computed(() => workCommandEnvironment(props.approval));
 const operationDescription = computed(() => background.value ? approvalSubject(props.approval) : props.approval.subject ?? '');
 const commandWorkspace = computed(() => {
   if (parameters.value.workspace === 'scratch') return '一次性临时目录';
   if (webWorkspace.value) return webWorkspace.value;
   const mode = parameters.value.workspace;
-  if (mode === 'copy') return props.web ? '本轮临时工作目录' : '同轮工程副本';
+  if (mode === 'copy') return '本轮临时工作目录';
   if (mode === 'fresh') return '全新工程副本';
   if (mode === 'project') return '原工程';
   return '';
@@ -200,7 +200,7 @@ const ticketProposal = computed(() => {
 const operationLabel = computed(() => {
   const kind = props.approval.kind;
   if (commandEnvironment.value) return '在工单环境中运行命令';
-  if (terminal.value || workspaceOperation.value || (props.web && !pending.value)) return approvalTitle(props.approval);
+  if (terminal.value || workspaceOperation.value || (!pending.value)) return approvalTitle(props.approval);
   if (kind === 'run_command' && commandWorkspace.value) return `在${commandWorkspace.value}中运行命令`;
   if (kind === 'write_file') return props.approval.overwrites === true ? '覆盖文件' :
     props.approval.overwrites === false ? '新增文件' : '写入文件（可能覆盖原件）';
@@ -223,9 +223,9 @@ const operationFacts = computed(() => {
 const operationSubject = computed(() => {
   const item = props.approval;
   if (commandEnvironment.value) return commandEnvironment.value.location;
-  if (props.web && (item.kind === 'write_file' || item.kind === 'edit_file') && operationFacts.value.path)
+  if ((item.kind === 'write_file' || item.kind === 'edit_file') && operationFacts.value.path)
     return approvalSubject(item);
-  if (props.web && !terminal.value && !background.value && item.kind === 'run_command')
+  if (!terminal.value && !background.value && item.kind === 'run_command')
     return item.command_target || (pending.value && commandWorkspace.value ? '' : commandWorkspace.value);
   return webWorkspace.value || approvalSubject(item);
 });
@@ -325,10 +325,10 @@ async function decide(decision: 'approve' | 'reject') {
 </script>
 
 <template>
-  <component :is="web ? 'details' : 'section'" ref="disclosure" class="proposal-card approval-card" @toggle="reveal" :open="expanded || undefined"
-    :class="{ 'web-approval': web }" :data-approval-disclosure="web ? '' : undefined"
-    :aria-label="web ? operationLabel : `审批：${approvalLabel(approval.kind)}`">
-    <summary v-if="web" class="approval-summary" :class="{ awaiting, 'needs-review': needsReview }"
+  <details ref="disclosure" class="proposal-card approval-card web-approval" @toggle="reveal" :open="expanded || undefined"
+    data-approval-disclosure
+    :aria-label="operationLabel">
+    <summary class="approval-summary" :class="{ awaiting, 'needs-review': needsReview }"
       :aria-label="caption + '，' + state" :title="caption">
       <WebIcon class="approval-icon" :name="icon" />
       <span class="approval-caption">
@@ -337,16 +337,12 @@ async function decide(decision: 'approve' | 'reject') {
       <span class="approval-state" :role="historical ? undefined : 'status'">{{ state }}</span>
       <WebIcon class="approval-chevron" name="right" />
     </summary>
-    <div v-if="web && !pending" class="approval-body">
+    <div v-if="!pending" class="approval-body">
       <slot>
         <WebReceipt :approval="approval" :arguments-text="argumentsText" :receipt-text="receiptText" />
       </slot>
     </div>
     <div v-else class="approval-body">
-      <div v-if="!web" class="panel-head">
-        <strong>{{ operationLabel }}</strong>
-        <small role="status">{{ busy ? '正在提交决定…' : commandEnvironment ? state : approvalState(approval.status) }}</small>
-      </div>
       <template v-if="skill">
         <p class="approval-note">批准后把这份说明保存为本工作区的私有技能。其他工程也可按需使用。仅写入 SKILL.md，不会执行其中的命令。</p>
         <pre v-if="markdown" class="skill-preview">{{ markdown }}</pre>
@@ -357,8 +353,8 @@ async function decide(decision: 'approve' | 'reject') {
       </template>
       <p v-else-if="binding" class="approval-note">将更新工程的执行环境，后续工单会使用这个目标。绑定本身不会启动评测。</p>
       <p v-else-if="approvalBlocked" class="approval-note">{{ approvalBlocked }} 可拒绝以关闭请求。</p>
-      <p v-else-if="web && background && pending" class="approval-note">工单中其他已获授权的工作可以继续。</p>
-      <p v-if="!skill && !commandEnvironment && operationDescription && (background || !web || !isTemporaryWorkspacePath(operationDescription))">
+      <p v-else-if="background && pending" class="approval-note">工单中其他已获授权的工作可以继续。</p>
+      <p v-if="!skill && !commandEnvironment && operationDescription && (background || !isTemporaryWorkspacePath(operationDescription))">
         {{ operationDescription }}
       </p>
       <dl v-if="binding" class="proposal-facts">
@@ -369,7 +365,7 @@ async function decide(decision: 'approve' | 'reject') {
       <dl v-else-if="workspaceDetails.length" class="proposal-facts">
         <template v-for="detail in workspaceDetails" :key="detail.key">
           <dt>{{ detail.label }}</dt>
-          <dd><pre v-if="detail.structured">{{ detail.value }}</pre><template v-else-if="web">{{ detail.value }}</template><code v-else>{{ detail.value }}</code></dd>
+          <dd><pre v-if="detail.structured">{{ detail.value }}</pre><template v-else>{{ detail.value }}</template></dd>
         </template>
       </dl>
       <dl v-if="commandEnvironment" class="proposal-facts">
@@ -384,7 +380,7 @@ async function decide(decision: 'approve' | 'reject') {
           <dt>运行时限</dt><dd>{{ parameters.timeout }} 秒</dd>
         </template>
       </dl>
-      <dl v-else-if="web && approval.kind !== 'write_file' && (operationFacts.path || operationFacts.ticketId || (operationFacts.projectId && !operationFacts.root) ||
+      <dl v-else-if="approval.kind !== 'write_file' && (operationFacts.path || operationFacts.ticketId || (operationFacts.projectId && !operationFacts.root) ||
         (!ticketProposal && operationFacts.root) || webWorkspace || approval.kind === 'run_command')" class="proposal-facts">
         <template v-if="webWorkspace && approval.kind !== 'run_command'">
           <dt>工作区</dt><dd>{{ webWorkspace }}</dd>
@@ -418,23 +414,23 @@ async function decide(decision: 'approve' | 'reject') {
       <p v-else-if="terminal === 'write'">批准后将下方输入发送给该终端会话。</p>
       <p v-else-if="approval.kind === 'run_command'">
         <template v-if="parameters.workspace === 'scratch'">命令在空目录中运行，结束后自动清理该目录。</template>
-        <template v-else-if="web && approval.default_workspace">命令在默认工作区运行，文件改动会保留。</template>
-        <template v-else-if="parameters.workspace === 'copy' && web">同轮命令共享工作目录。有工程时使用工程副本。</template>
+        <template v-else-if="approval.default_workspace">命令在默认工作区运行，文件改动会保留。</template>
+        <template v-else-if="parameters.workspace === 'copy'">同轮命令共享工作目录。有工程时使用工程副本。</template>
         <template v-else-if="parameters.workspace === 'copy'">同轮命令共享工程副本。建单时可以选取其中的文件。</template>
         <template v-else-if="background">本次使用委托草稿的临时副本。</template>
         <template v-else-if="parameters.workspace === 'fresh'">本次使用原工程的全新副本，执行完即移除。</template>
-        <template v-else-if="!web || parameters.workspace === 'project'">在原工程中运行，文件改动会保留。</template>
+        <template v-else-if="parameters.workspace === 'project'">在原工程中运行，文件改动会保留。</template>
         命令使用本机账户权限，仍可访问工作目录以外的资源。
       </p>
-      <template v-if="web && approval.kind === 'write_file'">
+      <template v-if="approval.kind === 'write_file'">
         <p class="approval-note write-destination">{{ approval.overwrites === false ? '新建' : '写入' }}到 {{ webWorkspace || operationFacts.root }}{{ webWorkspace ? ' · ' : '/' }}{{ operationFacts.path }}</p>
         <ChatFileChange v-if="openPreview && pending" :connection="connection" :proposal="approval" />
         <p v-if="approval.overwrites !== false" class="approval-note">批准后将覆盖原文件。</p>
       </template>
-      <p v-if="web && approval.kind === 'edit_file'">
+      <p v-if="approval.kind === 'edit_file'">
         {{ approval.default_workspace ? '本次操作会修改目标文件，改动将保留在默认工作区。' : '本次操作会修改目标文件，改动将保留在工程中。' }}
       </p>
-      <details v-if="web && approval.kind === 'run_command' && commandText(parameters.command)"
+      <details v-if="approval.kind === 'run_command' && commandText(parameters.command)"
         :open="pending || undefined">
         <summary>{{ terminal === 'write' ? '核对终端输入' : terminal === 'start' ? '核对启动命令' : '核对执行命令' }}</summary>
         <pre><code>{{ terminal === 'write' ? JSON.stringify(parameters.command) : commandText(parameters.command) }}</code></pre>
@@ -449,13 +445,13 @@ async function decide(decision: 'approve' | 'reject') {
           <template v-if="approval.kind === 'create_ticket' && ticketProposal.unsetLimits">{{ ticketProposal.unsetLimits }}。</template>
           已有授权和预算上限仍有效，已冻结的阶段版本可随时下载。
         </p>
-        <dl v-if="(web && approval.kind === 'create_ticket') || ticketProposal.root || ticketProposal.contract || ticketProposal.location || ticketProposal.stages.length || ticketProposal.environmentKeys.length || ticketProposal.packages.length || ticketProposal.budget.length" class="proposal-facts">
+        <dl v-if="(approval.kind === 'create_ticket') || ticketProposal.root || ticketProposal.contract || ticketProposal.location || ticketProposal.stages.length || ticketProposal.environmentKeys.length || ticketProposal.packages.length || ticketProposal.budget.length" class="proposal-facts">
           <dt v-if="ticketProposal.root">工程</dt><dd v-if="ticketProposal.root"><code>{{ ticketProposal.root }}</code></dd>
           <template v-if="ticketProposal.location">
             <dt>执行目标</dt><dd>{{ ticketProposal.location }}</dd>
             <dt>Python 解释器</dt><dd><code>{{ ticketProposal.python }}</code></dd>
           </template>
-          <template v-else-if="web && approval.kind === 'create_ticket'">
+          <template v-else-if="approval.kind === 'create_ticket'">
             <dt>执行目标</dt><dd>未返回</dd>
           </template>
           <template v-if="ticketProposal.device">
@@ -469,9 +465,9 @@ async function decide(decision: 'approve' | 'reject') {
             <dt>安装包</dt><dd><code>{{ ticketProposal.packages.join('、') }}</code></dd>
           </template>
           <template v-if="ticketProposal.contract">
-            <dt>可写范围</dt><dd>{{ ticketProposal.contract.writable?.join('、') || (web && !ticketProposal.contract.writable ? '未返回' : '无') }}</dd>
+            <dt>可写范围</dt><dd>{{ ticketProposal.contract.writable?.join('、') || (!ticketProposal.contract.writable ? '未返回' : '无') }}</dd>
           </template>
-          <template v-else-if="web && approval.kind === 'create_ticket'">
+          <template v-else-if="approval.kind === 'create_ticket'">
             <dt>可写范围</dt><dd>未返回</dd>
           </template>
           <template v-if="ticketProposal.stages.length">
@@ -483,7 +479,7 @@ async function decide(decision: 'approve' | 'reject') {
           <template v-for="key in ticketProposal.missingCounts" :key="key">
             <dt>{{ budgetLabels[key] }}</dt><dd>未设上限</dd>
           </template>
-          <template v-if="web && approval.kind === 'create_ticket' && !ticketProposal.hasEffectiveBudget && !ticketProposal.budget.length">
+          <template v-if="approval.kind === 'create_ticket' && !ticketProposal.hasEffectiveBudget && !ticketProposal.budget.length">
             <dt>额度</dt><dd>未返回</dd>
           </template>
         </dl>
@@ -492,8 +488,7 @@ async function decide(decision: 'approve' | 'reject') {
         </p>
         <p v-if="ticketProposal.packages.length">工单批准的包及必要依赖只安装到评测临时虚拟环境，优先使用工程 wheelhouse。远端连不上 PyPI 时，工作台按目标平台从 PyPI 下载并转送 wheel，目标机仍会校验。</p>
         <p v-if="ticketProposal.hasExecution">评测使用冻结的源码副本，远端评测会上传该副本。命令和脚本以所选环境的账户权限运行，源码副本不提供系统级隔离。</p>
-        <details v-if="ticketProposal.hasExecution" class="proposal-execution"
-          :open="!web && (ticketProposal.hasOutputMapping || ticketProposal.hasScript) || undefined">
+        <details v-if="ticketProposal.hasExecution" class="proposal-execution">
           <summary>{{ ticketProposal.hasScript ? '核对执行命令、校验字段与脚本' : ticketProposal.hasOutputMapping ? '核对命令与结果字段' : '核对执行命令与受保护文件' }}</summary>
           <component :is="ticketProposal.orderedStages ? 'ol' : 'ul'" v-if="ticketProposal.stages.length">
             <li v-for="stage in ticketProposal.stages" :key="stage.name">
@@ -523,14 +518,13 @@ async function decide(decision: 'approve' | 'reject') {
             {{ criterion ? criterionText(criterion) : `删除条款 ${id}` }}
           </li></ul>
         </template>
-        <p v-else-if="web && approval.kind === 'create_ticket'">验收条款未返回。</p>
-        <p v-if="ticketProposal.continueResearch === false || (web && approval.kind === 'create_ticket' && !ticketProposal.continueResearch)">达标后收尾</p>
+        <p v-else-if="approval.kind === 'create_ticket'">验收条款未返回。</p>
+        <p v-if="ticketProposal.continueResearch === false || (approval.kind === 'create_ticket' && !ticketProposal.continueResearch)">达标后收尾</p>
       </template>
-      <details :open="!web && pending && !ticketProposal || undefined">
+      <details>
         <summary>已冻结的操作参数</summary>
         <pre>{{ argumentsText }}</pre>
-        <p v-if="!web" class="approval-digest">摘要 <code>{{ approval.digest }}</code></p>
-        <dl v-else class="proposal-facts approval-digest">
+        <dl class="proposal-facts approval-digest">
           <dt>审批编号</dt><dd><code>{{ approval.id }}</code></dd>
           <dt>摘要</dt><dd><code>{{ approval.digest || '未返回' }}</code></dd>
         </dl>
@@ -541,14 +535,14 @@ async function decide(decision: 'approve' | 'reject') {
       </details>
       <p v-if="feedback" class="error" role="alert">{{ feedback }}</p>
       <button v-if="needsReadback" class="text-button" type="button" :disabled="busy || !connection" @click="recheck">重新读取审批状态</button>
-      <p v-if="web && pending && !validId" class="approval-note">审批编号无法核对，暂时无法提交决定。</p>
-      <p v-else-if="web && pending && !reviewable" class="approval-note">审批摘要无法核对。可以拒绝这项操作。</p>
+      <p v-if="pending && !validId" class="approval-note">审批编号无法核对，暂时无法提交决定。</p>
+      <p v-else-if="pending && !reviewable" class="approval-note">审批摘要无法核对。可以拒绝这项操作。</p>
       <div v-if="pending" class="panel-actions">
         <button class="secondary" type="button" :disabled="busy || disabled || !connection || !rejectable || needsReadback" @click="decide('reject')">拒绝</button>
-        <button class="primary" type="button" :disabled="busy || disabled || !connection || !canApprove || needsReadback" @click="decide('approve')">{{ skill ? '保存技能' : !web && resumesTurn ? '批准并继续' : '批准' }}</button>
+        <button class="primary" type="button" :disabled="busy || disabled || !connection || !canApprove || needsReadback" @click="decide('approve')">{{ skill ? '保存技能' : '批准' }}</button>
       </div>
     </div>
-  </component>
+  </details>
 </template>
 
 <style scoped>

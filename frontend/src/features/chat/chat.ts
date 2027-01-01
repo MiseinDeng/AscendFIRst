@@ -199,9 +199,8 @@ function mergeThinking(previous: ThinkingTimeline, incoming: ThinkingTimeline, o
     ...(omitted > 0 || previous.omitted !== undefined || incoming.omitted !== undefined ? { omitted: Math.max(0, omitted) } : {}) };
 }
 
-export function useChat(includeActivity = false, includeQueue = false, includeThinking = false, compactTrace = false) {
-  const activityQuery = includeActivity ? '&activity=1' + (includeThinking ? '&thinking=1' : '')
-    + (compactTrace ? '&trace=summary' : '') : '';
+export function useChat() {
+  const activityQuery = '&activity=1&thinking=1&trace=summary';
   const traces = ref(new Map<number, TurnTrace>());
   const onDemand = ref(false);
   const toolRuns = ref(new Map<number, ToolCount[]>());
@@ -237,26 +236,6 @@ export function useChat(includeActivity = false, includeQueue = false, includeTh
       return true;
     });
   });
-  const ordered = computed(() => displayRows.value.flatMap(row => {
-    if ((row.role !== 'user' && row.role !== 'assistant') || typeof row.content !== 'string') return [];
-    return [{ id: row.id, turn_id: row.turn_id, role: row.role, text: row.content,
-      ticketId: row.role === 'assistant' && isWorkspaceId(row.ticket_id) ? row.ticket_id : undefined,
-      forwarded: row.meta?.origin === 'forwarded' }];
-  }));
-
-  const handoffsByMessage = computed(() => {
-    const sourceByTurn = new Map(ordered.value.filter(row => row.role === 'user').map(row => [row.turn_id, row.id]));
-    const grouped = new Map<number, { id: number; turn_id: number; text: string; ticketId: string }[]>();
-    for (const row of ordered.value) {
-      if (!row.ticketId) continue;
-      const anchor = sourceByTurn.get(row.turn_id) ?? row.id;
-      const handoff = { ...row, ticketId: row.ticketId };
-      const entries = grouped.get(anchor);
-      if (entries) entries.push(handoff);
-      else grouped.set(anchor, [handoff]);
-    }
-    return grouped;
-  });
 
   function apply(page: ChatPage, direction: 'load' | 'after' | 'before') {
     const changed = epoch.value !== page.epoch;
@@ -273,67 +252,63 @@ export function useChat(includeActivity = false, includeQueue = false, includeTh
       }
       rows.value = [...combined.values()].sort((a, b) => a.id - b.id);
     }
-    if (includeActivity) {
-      if (direction === 'load') {
-        toolRuns.value.clear();
-        timelines.value.clear();
-        traces.value.clear();
-        onDemand.value = Array.isArray(page.traces);
-        edits.value.clear();
+    if (direction === 'load') {
+      toolRuns.value.clear();
+      timelines.value.clear();
+      traces.value.clear();
+      onDemand.value = Array.isArray(page.traces);
+      edits.value.clear();
+    }
+    for (const trace of page.traces ?? []) {
+      if (direction !== 'before' || !traces.value.has(trace.turn_id))
+        traces.value.set(trace.turn_id, trace);
+    }
+    const byTurn = new Map<number, FileEdit[]>();
+    for (const item of page.file_edits ?? []) {
+      if (!isWorkspaceId(item.id) || !Number.isSafeInteger(item.turn_id)) continue;
+      const group = byTurn.get(item.turn_id) ?? [];
+      group.push(item);
+      byTurn.set(item.turn_id, group);
+    }
+    for (const [turn, changes] of byTurn) {
+      if (direction !== 'before' || !edits.value.has(turn)) edits.value.set(turn, changes);
+    }
+    for (const item of page.activity ?? []) {
+      // An empty ordered projection is authoritative too. An operation
+      // with its own approval card must not reappear via the legacy totals.
+      if (direction === 'before' && (toolRuns.value.has(item.turn_id) || timelines.value.has(item.turn_id))) continue;
+      if (page.timeline !== undefined) {
+        toolRuns.value.delete(item.turn_id);
+        timelines.value.delete(item.turn_id);
+      } else {
+        toolRuns.value.set(item.turn_id, item.tools);
       }
-      for (const trace of page.traces ?? []) {
-        if (direction !== 'before' || !traces.value.has(trace.turn_id))
-          traces.value.set(trace.turn_id, trace);
-      }
-      const byTurn = new Map<number, FileEdit[]>();
-      for (const item of page.file_edits ?? []) {
-        if (!isWorkspaceId(item.id) || !Number.isSafeInteger(item.turn_id)) continue;
-        const group = byTurn.get(item.turn_id) ?? [];
-        group.push(item);
-        byTurn.set(item.turn_id, group);
-      }
-      for (const [turn, changes] of byTurn) {
-        if (direction !== 'before' || !edits.value.has(turn)) edits.value.set(turn, changes);
-      }
-      for (const item of page.activity ?? []) {
-        // An empty ordered projection is authoritative too. An operation
-        // with its own approval card must not reappear via the legacy totals.
-        if (direction === 'before' && (toolRuns.value.has(item.turn_id) || timelines.value.has(item.turn_id))) continue;
-        if (page.timeline !== undefined) {
-          toolRuns.value.delete(item.turn_id);
-          timelines.value.delete(item.turn_id);
-        } else {
-          toolRuns.value.set(item.turn_id, item.tools);
-        }
-      }
-      for (const item of page.timeline ?? []) {
-        if (direction !== 'before' || !timelines.value.has(item.turn_id))
-          timelines.value.set(item.turn_id, item);
-      }
-      if (includeThinking) {
-        if (direction === 'load') thinking.value.clear();
-        for (const item of page.thinking ?? []) {
-          // Different pages can spend their shared text budget on other turns.
-          // An incomplete snapshot should not erase thoughts already received.
-          const previous = thinking.value.get(item.turn_id);
-          thinking.value.set(item.turn_id, previous ? mergeThinking(previous, item, direction === 'before') : item);
-        }
-      }
-      if (direction !== 'before') {
-        const running = page.active_step === undefined ? page.active_tool : page.active_step;
-        activeTool.value = running && running.turn_id === page.active_turn?.id ? running : null;
-        if (changed) approvalTurns.value.clear();
-        // Once the approval is claimed it disappears from pending_approvals.
-        // Keep its origin until the persisted receipt arrives, possibly after a later turn.
-        for (const item of page.pending_approvals ?? []) approvalTurns.value.set(item.id, item.turn_id);
-      }
+    }
+    for (const item of page.timeline ?? []) {
+      if (direction !== 'before' || !timelines.value.has(item.turn_id))
+        timelines.value.set(item.turn_id, item);
+    }
+    if (direction === 'load') thinking.value.clear();
+    for (const item of page.thinking ?? []) {
+      // Different pages can spend their shared text budget on other turns.
+      // An incomplete snapshot should not erase thoughts already received.
+      const previous = thinking.value.get(item.turn_id);
+      thinking.value.set(item.turn_id, previous ? mergeThinking(previous, item, direction === 'before') : item);
+    }
+    if (direction !== 'before') {
+      const running = page.active_step === undefined ? page.active_tool : page.active_step;
+      activeTool.value = running && running.turn_id === page.active_turn?.id ? running : null;
+      if (changed) approvalTurns.value.clear();
+      // Once the approval is claimed it disappears from pending_approvals.
+      // Keep its origin until the persisted receipt arrives, possibly after a later turn.
+      for (const item of page.pending_approvals ?? []) approvalTurns.value.set(item.id, item.turn_id);
     }
     if (direction !== 'after') history.value = page.has_more;
     if (direction !== 'before') {
       // Withdrawing the newest pending turn can legitimately move the tail back.
       if (page.queue !== undefined || direction === 'load' || !latest.value ||
           (page.turn && page.turn.id >= latest.value.id)) latest.value = page.turn;
-      queue.value = includeQueue ? page.queue ?? [] : [];
+      queue.value = page.queue ?? [];
       activeTurn.value = page.active_turn === undefined
         ? (page.turn?.status === 'running' ? page.turn : null) : page.active_turn;
     }
@@ -435,6 +410,6 @@ export function useChat(includeActivity = false, includeQueue = false, includeTh
     retries.clear();
   }
 
-  return { rows: displayRows, ordered, handoffsByMessage, epoch, latest, activeTurn, queue, history, inFlight,
+  return { rows: displayRows, epoch, latest, activeTurn, queue, history, inFlight,
     toolRuns, timelines, traces, onDemand, edits, thinking, activeTool, approvalTurns, load, resume, changes, older, send, clear };
 }

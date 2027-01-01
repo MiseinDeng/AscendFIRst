@@ -344,7 +344,7 @@ test('queue retries bind the chosen strengths across reconnect and start a new i
     },
   };
   const { useChat } = load('chat.ts', { imports });
-  const chat = useChat(false, true);
+  const chat = useChat();
   const initial = workspace('first');
   const reconnected = { ...initial, token: 'replacement-token' };
   const draft = { message: queued.message, project_id: null, model_id: 'alternate', role_models: { planner: 'alternate' },

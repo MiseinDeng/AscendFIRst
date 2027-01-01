@@ -55,7 +55,7 @@ test('failure previews prefer usable recorded fields and restrict output to one 
   assert.equal(helpers.outputFailureSummary(['info complete', 'warning only']), '');
 });
 
-test('Web failed runs expose a summary plus the original disclosure, with the desktop view unchanged', async () => {
+test('Web failed runs expose a summary plus the original disclosure only in report and artifact views', async () => {
   const api = { request: () => assert.fail('SSR issued a request') };
   const component = load(evidence('RunEvidence.vue'), {
     '../../api/ids': ids, '../../api/workspace': api, './RunFailureSummary.vue': summaryComponent(api),
@@ -69,9 +69,8 @@ test('Web failed runs expose a summary plus the original disclosure, with the de
   assert.match(web, /评测失败摘要.*参考版本.*独立校验未通过。/);
   assert.match(web, /下一步.*查看完整诊断.*阶段报告摘录.*Open the recorded artifact/);
   assert.doesNotMatch(web, /查看诊断详情/);
-  const desktop = await render(props);
-  assert.doesNotMatch(desktop, /评测失败摘要|查看完整诊断/);
-  assert.match(desktop, /查看诊断详情/);
+  const changes = await render({ ...props, mode: 'changes' });
+  assert.doesNotMatch(changes, /评测失败摘要|查看完整诊断|查看诊断详情/);
   const verified = await render({ ...props, mode: 'artifacts', run: { ...props.run, verified: true } });
   assert.doesNotMatch(verified, /评测失败摘要|查看完整诊断/);
   const unrelated = await render({ ...props, mode: 'artifacts', run: { ...props.run, id: ticketId } });

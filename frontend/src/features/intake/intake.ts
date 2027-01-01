@@ -10,11 +10,6 @@ export interface RegisteredProject {
   title?: string;
 }
 
-export interface IntakeTarget {
-  project_id: string;
-  project_name: string;
-}
-
 export type ProjectContract = Record<string, unknown> & {
   target?: unknown;
   stages?: Record<string, unknown>;
@@ -46,25 +41,17 @@ export function sameExecutionTarget(previous: unknown, next: ExecutionTarget) {
     && (next.type !== 'custom' || JSON.stringify(old.command) === JSON.stringify(next.command));
 }
 
-export function bindExecutionTarget(previous: unknown, selected: ExecutionTarget, knownFieldsOnly = false) {
+export function bindExecutionTarget(previous: unknown, selected: ExecutionTarget) {
   const { id, name, ...next } = selected;
-  if (knownFieldsOnly) {
-    // Keep this projection consistent with the workspace target operation.
-    const fields = new Set(['type', 'host', 'command', 'python', 'resource_id', 'env', 'packages', 'timeout',
-      'route_digest', 'environment_fingerprint', 'stage_launcher']);
-    for (const key of Object.keys(next)) {
-      if (!fields.has(key)) delete next[key];
-    }
+  // Keep this projection consistent with the workspace target operation.
+  const fields = new Set(['type', 'host', 'command', 'python', 'resource_id', 'env', 'packages', 'timeout',
+    'route_digest', 'environment_fingerprint', 'stage_launcher']);
+  for (const key of Object.keys(next)) {
+    if (!fields.has(key)) delete next[key];
   }
   const old = targetObject(previous);
   if (!old || !sameExecutionTarget(old, next)) return next;
   return { ...old, ...next, ...(old.env || next.env ? { env: { ...old.env, ...next.env } } : {}) };
-}
-
-export function nativeProjectPath(payload: unknown): string | undefined {
-  if (!payload || typeof payload !== 'object') return;
-  const { paths } = payload as { paths?: unknown };
-  if (Array.isArray(paths) && paths.length === 1 && typeof paths[0] === 'string' && paths[0]) return paths[0];
 }
 
 export function isFileDrag(event: DragEvent) {

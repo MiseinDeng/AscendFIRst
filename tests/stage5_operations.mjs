@@ -282,10 +282,10 @@ async function verifyLiveOperations({ evaluate, press, fill, seen, until, read, 
   console.log('Web operations: one live summary for two real tools, with expandable history and no raw arguments');
 }
 
-export async function verifyCommentaryTimeline({ evaluate, press, fill, seen, until, desktop = false }) {
+async function verifyCommentaryTimeline({ evaluate, press, fill, seen, until }) {
   const read = (selector, fn) => evaluate(`(${fn})(document.querySelector(${JSON.stringify(selector)}))`);
   const click = selector => read(selector, el => { if (el) el.click(); return !!el; });
-  const threadSelector = desktop ? '.stream > .messages' : '.web-thread';
+  const threadSelector = '.web-thread';
   const composer = '.web-entry';
   const field = `${composer} textarea[aria-label="消息"]`;
   const replySelector = 'article[data-message-id] .web-reply';
@@ -305,7 +305,6 @@ export async function verifyCommentaryTimeline({ evaluate, press, fill, seen, un
   assert.ok(Number.isSafeInteger(turn));
 
   const process = `${threadSelector} .web-process[data-turn-id="${turn}"]`;
-  const collapsed = `${threadSelector} details.web-process[data-turn-id="${turn}"]`;
   const live = `${process}:not(details)`;
   const release = name => evaluate(`fetch('/api/chat/messages', {
     headers: { 'X-AscendFIRst-Test-Release': ${JSON.stringify(name)} },
@@ -319,22 +318,6 @@ export async function verifyCommentaryTimeline({ evaluate, press, fill, seen, un
     assert.doesNotMatch(await read(process, element => element.outerHTML), /list_projects|probe_environment|executables/);
     assert.doesNotMatch(await read(threadSelector, thread => thread.outerHTML),
       /fixture-private-timeline-(?:executable|reasoning)/);
-  };
-  const desktopStopPosition = async () => {
-    const position = await evaluate(`(() => {
-      const buttons = document.querySelectorAll('.web-stop');
-      const stop = document.querySelector('.web-turn .web-stop');
-      if (buttons.length !== 1 || !stop || stop.disabled || !stop.getClientRects().length ||
-          getComputedStyle(stop).visibility !== 'visible') return null;
-      const rect = stop.getBoundingClientRect();
-      return { top: rect.top, bottom: rect.bottom,
-        feedBottom: document.querySelector('.stream').getBoundingClientRect().bottom,
-        entryTop: document.querySelector('.composer').getBoundingClientRect().top };
-    })()`);
-    assert.ok(position, 'Expected one enabled stop button in the bottom turn controls');
-    assert.ok(position.top >= position.feedBottom && position.bottom <= position.entryTop,
-      'The stop button was not between the scrolling conversation and the composer');
-    return position;
   };
   const actionPosition = async (selector, label) => {
     const position = await until(() => evaluate(`(() => {
@@ -353,14 +336,14 @@ export async function verifyCommentaryTimeline({ evaluate, press, fill, seen, un
       button.top >= entry.top && button.bottom <= entry.bottom, `The ${label} button left the composer bounds`);
     return button;
   };
-  const stopPosition = () => desktop ? desktopStopPosition() : actionPosition(stopSelector, 'stop');
+  const stopPosition = () => actionPosition(stopSelector, 'stop');
   const readingLine = () => evaluate(`(() => {
     const feed = document.querySelector('.web-feed');
     const prompt = [...feed.querySelectorAll('.web-thread > .web-me')].at(-1);
     return { top: prompt.getBoundingClientRect().top, height: feed.clientHeight };
   })()`);
   const assertStable = (first, next, description) => {
-    assert.ok(Math.abs(next.top - first.top) <= 4 && (desktop || Math.abs(next.right - first.right) <= 4), description);
+    assert.ok(Math.abs(next.top - first.top) <= 4 && Math.abs(next.right - first.right) <= 4, description);
   };
   const awaitTool = (position, label) => until(() => read(live, element => {
     const summaries = element?.querySelectorAll('details.web-activity > summary');
@@ -378,49 +361,40 @@ export async function verifyCommentaryTimeline({ evaluate, press, fill, seen, un
   await awaitTool(0, '正在查看工程');
   assertParts(await parts(), completedParts.slice(0, 2));
   assert.ok((await visibleThread()).includes(first));
-  if (!desktop) {
-    assert.ok(await click(`${process} details.web-activity > summary`));
-    await until(() => read(process, el => el?.querySelector('details')?.open), 'Cannot open the first live group');
-  }
+  assert.ok(await click(`${process} details.web-activity > summary`));
+  await until(() => read(process, el => el?.querySelector('details')?.open), 'Cannot open the first live group');
   const firstStopPosition = await stopPosition();
-  if (!desktop) {
-    await fill('Fixture show the shared send control');
-    assertStable(firstStopPosition, await actionPosition(sendSelector, 'send'), 'The shared button moved from stop to send');
-    await verifyQueuedEdits({ evaluate, press, fill, seen, until, read, click, field });
-    assertStable(firstStopPosition, await stopPosition(), 'The shared button moved after the queue cleared');
-  }
+  await fill('Fixture show the shared send control');
+  assertStable(firstStopPosition, await actionPosition(sendSelector, 'send'), 'The shared button moved from stop to send');
+  await verifyQueuedEdits({ evaluate, press, fill, seen, until, read, click, field });
+  assertStable(firstStopPosition, await stopPosition(), 'The shared button moved after the queue cleared');
   await assertPrivate();
   assert.ok(await release('commentary-projects'));
 
   await awaitTool(1, '正在检查执行环境');
-  if (!desktop) {
-    assert.equal(await read(process, el => el.querySelector('details').open), false,
-      'Spoken progress should close the preceding group');
-    await read(process, el => el.querySelectorAll('details.web-activity > summary')[1].click());
-    await until(() => read(process, el => el?.querySelectorAll('details')[1]?.open), 'Cannot expand next live group');
-  }
+  assert.equal(await read(process, el => el.querySelector('details').open), false,
+    'Spoken progress should close the preceding group');
+  await read(process, el => el.querySelectorAll('details.web-activity > summary')[1].click());
+  await until(() => read(process, el => el?.querySelectorAll('details')[1]?.open), 'Cannot expand next live group');
   assertParts(await parts(), completedParts);
   assert.ok((await visibleThread()).includes(second));
   assertStable(firstStopPosition, await stopPosition(), 'The stop button moved when the next tool started');
-  const beforeAnswer = !desktop && await readingLine();
+  const beforeAnswer = await readingLine();
   await assertPrivate();
   assert.ok(await release('commentary-environment'));
 
-  const closed = () => desktop ? read(collapsed, el => el?.open === false)
-    : read(process, el => el?.querySelectorAll('details.web-activity:not([open])').length === 2);
+  const closed = () => read(process, el => el?.querySelectorAll('details.web-activity:not([open])').length === 2);
   await until(async () => await closed()
     && await read(previewSelector, element => element?.innerText.trim()) === '工程清单和执行环境',
     'The process did not fold as the first answer text streamed in');
   const streaming = await visibleThread();
   assert.doesNotMatch(streaming, /AF_FINAL|均已核对/);
-  if (!desktop) assert.ok(streaming.includes(first) && streaming.includes(second), 'Progress must stay between groups');
+  assert.ok(streaming.includes(first) && streaming.includes(second), 'Progress must stay between groups');
   assert.equal(streaming.split('工程清单和执行环境').length, 2);
   assertStable(firstStopPosition, await stopPosition(), 'The stop control moved during the answer');
-  if (!desktop) {
-    const firstChunk = await readingLine();
-    assert.equal(firstChunk.height, beforeAnswer.height, 'The feed resized when the answer started');
-    if (beforeAnswer.top >= 0) assert.ok(firstChunk.top <= beforeAnswer.top + 1, 'Folding the process pushed the prompt down');
-  }
+  const firstChunk = await readingLine();
+  assert.equal(firstChunk.height, beforeAnswer.height, 'The feed resized when the answer started');
+  if (beforeAnswer.top >= 0) assert.ok(firstChunk.top <= beforeAnswer.top + 1, 'Folding the process pushed the prompt down');
   await assertPrivate();
   assert.ok(await release('commentary-answer'));
 
@@ -431,24 +405,16 @@ export async function verifyCommentaryTimeline({ evaluate, press, fill, seen, un
   assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(process)}).length`), 1);
   assert.ok(await closed(), 'The completed process should start collapsed');
   const hidden = await visibleThread();
-  assert.equal(hidden.includes(first), !desktop);
-  assert.equal(hidden.includes(second), !desktop);
+  assert.ok(hidden.includes(first) && hidden.includes(second), 'Completed commentary must remain visible');
   assert.deepEqual(await finalReplies(), [answer]);
-  if (!desktop) {
-    const finished = await readingLine();
-    assert.equal(finished.height, beforeAnswer.height, 'The feed resized on completion');
-    if (beforeAnswer.top >= 0) assert.ok(finished.top <= beforeAnswer.top + 1, 'Completion pushed the prompt down');
-  }
+  const finished = await readingLine();
+  assert.equal(finished.height, beforeAnswer.height, 'The feed resized on completion');
+  if (beforeAnswer.top >= 0) assert.ok(finished.top <= beforeAnswer.top + 1, 'Completion pushed the prompt down');
 
-  if (desktop) {
-    await until(() => click(`${collapsed} > summary`), 'Could not expand the completed process');
-    await until(() => read(collapsed, element => element.open), 'The completed process did not expand');
-  } else {
-    await until(() => click(`${process} details.web-activity > summary`), 'Could not open the first history section');
-    await until(() => read(process, el => el.querySelector('.trace-line')?.innerText.includes('查看工程')),
-      'History did not load on explicit expansion');
-    assert.equal(await read(process, el => el.querySelectorAll('details[open]').length), 1);
-  }
+  await until(() => click(`${process} details.web-activity > summary`), 'Could not open the first history section');
+  await until(() => read(process, el => el.querySelector('.trace-line')?.innerText.includes('查看工程')),
+    'History did not load on explicit expansion');
+  assert.equal(await read(process, el => el.querySelectorAll('details[open]').length), 1);
   assertParts(await parts(), completedParts);
   const expanded = await visibleThread();
   assert.ok(expanded.includes(first) && expanded.includes(second), 'Expanded process did not display both explanations');
@@ -457,7 +423,5 @@ export async function verifyCommentaryTimeline({ evaluate, press, fill, seen, un
   assert.deepEqual([first, second, answer].map(text => thread.split(text).length - 1), [1, 1, 1],
     'The thread duplicated commentary or the final reply');
   await assertPrivate();
-  console.log(desktop
-    ? 'Desktop commentary: ordered steps, stable stop, collapsed on first answer chunk, one separate reply'
-    : 'Web commentary: stable shared send/stop, keyboard queue management, ordered steps, one separate reply');
+  console.log('Web commentary: stable shared send/stop, keyboard queue management, ordered steps, one separate reply');
 }

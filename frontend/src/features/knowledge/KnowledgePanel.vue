@@ -2,8 +2,6 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { isWorkspaceId } from '../../api/ids';
 import { messageFor, request, WorkspaceError, type Connection } from '../../api/workspace';
-import { copy } from '../../platform/context-menu';
-import { desktop } from '../../platform/desktop';
 import { isAbsolutePath, type RegisteredProject } from '../intake/intake';
 import { confirmDiscard, sameWorkspace } from '../settings/unsaved';
 import AgreementList from './AgreementList.vue';
@@ -14,7 +12,7 @@ import { agreementApplies, agreementScope, agreementSource, agreementStateLabels
   type OfficialSearchResult, type OfficialSource, type OfficialSourcePage, type SearchHit } from './knowledge';
 import '../models/management.css';
 
-const props = defineProps<{ connection: Connection; projectId?: string; ticketId?: string; web?: boolean; revision?: number }>();
+const props = defineProps<{ connection: Connection; projectId?: string; ticketId?: string; revision?: number }>();
 const emit = defineEmits<{ openTask: [ticketId: string, evidenceId?: string, candidateId?: string] }>();
 const tab = ref<'memory' | 'sources'>('memory');
 const cards = ref<MemoryCard[]>([]);
@@ -24,9 +22,9 @@ const targets = ref<MemoryScopeOption[]>([]);
 const projectScope = ref('');
 const scopeError = ref('');
 const localMemoryRevision = ref(0);
-const experienceCards = computed(() => props.web ? cards.value.filter(card => !card.preference) : cards.value);
+const experienceCards = computed(() => cards.value.filter(card => !card.preference));
 const selected = ref<MemoryCard>();
-const selectedAgreement = computed(() => props.web ? selected.value?.preference : undefined);
+const selectedAgreement = computed(() => selected.value?.preference);
 const history = ref<MemoryCard[]>([]);
 const old = ref<MemoryCard>();
 const form = ref({ title: '', body: '', scope: 'workspace', anchors: '' });
@@ -51,7 +49,7 @@ const cannVersion = ref('');
 const officialView = ref<{ ticketId?: string; results: OfficialSource[]; search?: OfficialSearchResult }>();
 const officialRead = ref<OfficialSourcePage>();
 const officialUrl = computed(() => officialRead.value && officialSourceUrl(officialRead.value));
-const sourceProjectId = computed(() => props.web ? projectScope.value : props.projectId);
+const sourceProjectId = computed(() => projectScope.value);
 let active: AbortController | undefined;
 let refreshNeeded = false;
 
@@ -85,7 +83,7 @@ function hasUnsavedChanges() {
 }
 
 function mayReplaceMemoryDraft() {
-  return !props.web || confirmDiscard(memoryDraftChanged());
+  return confirmDiscard(memoryDraftChanged());
 }
 
 async function loadCards(signal: AbortSignal, preferences = true) {
@@ -94,15 +92,15 @@ async function loadCards(signal: AbortSignal, preferences = true) {
   const connection = props.connection;
   const [result, unfiltered] = await Promise.all([
     request<{ cards: MemoryCard[] }>('/memory?' + params, connection, undefined, { signal }),
-    props.web && preferences && term ? request<{ cards: MemoryCard[] }>('/memory', connection, undefined, { signal }) : undefined,
+    preferences && term ? request<{ cards: MemoryCard[] }>('/memory', connection, undefined, { signal }) : undefined,
   ]);
   signal.throwIfAborted();
   cards.value = result.cards;
-  if (props.web && preferences) agreements.value = (unfiltered ?? result).cards.filter(card => card.preference);
+  if (preferences) agreements.value = (unfiltered ?? result).cards.filter(card => card.preference);
 }
 
 async function loadMemory(signal: AbortSignal) {
-  await Promise.all([loadCards(signal), ...(props.web ? [loadScopeOptions(signal)] : [])]);
+  await Promise.all([loadCards(signal), loadScopeOptions(signal)]);
 }
 
 async function loadScopeOptions(signal: AbortSignal) {
@@ -135,7 +133,7 @@ function refreshWhenIdle() {
     await Promise.all([loadMemory(signal), loadSources(signal)]);
     const card = selected.value;
     if (!card || memoryDraftChanged()) return;
-    const list = props.web && card.preference ? agreements.value : cards.value;
+    const list = card.preference ? agreements.value : cards.value;
     const listed = list.find(item => item.id === card.id);
     if (listed?.version === card.version) return;
     const latest = await request<MemoryCard>(memoryPath(card.id), props.connection, undefined, { signal });
@@ -147,7 +145,7 @@ watch(() => props.revision, () => { refreshNeeded = true; refreshWhenIdle(); });
 watch(status, refreshWhenIdle);
 
 function openTab(target: 'memory' | 'sources') {
-  if (props.web && saving.value) return;
+  if (saving.value) return;
   tab.value = target;
   void run(target === 'memory' ? '正在读取记忆…' : '正在读取资料来源…', target === 'memory' ? loadMemory : loadSources);
 }
@@ -166,7 +164,7 @@ watch(() => props.ticketId, () => {
   officialRead.value = undefined;
 });
 watch(() => props.connection, (connection, previous) => {
-  if (props.web && sameWorkspace(connection, previous)) {
+  if (sameWorkspace(connection, previous)) {
     refreshNeeded = true;
     refreshWhenIdle();
     return;
@@ -205,10 +203,8 @@ function select(id: string) {
     const card = await request<MemoryCard>(memoryPath(id), props.connection, undefined, { signal });
     signal.throwIfAborted();
     fill(card);
-    if (props.web) {
-      await nextTick();
-      if (!signal.aborted) editorHeading.value?.focus();
-    }
+    await nextTick();
+    if (!signal.aborted) editorHeading.value?.focus();
   });
 }
 
@@ -283,7 +279,7 @@ function update(fields: Partial<MemoryCard>) {
 function deleteCard() {
   const card = selected.value;
   if (!card || !mayReplaceMemoryDraft()) return;
-  if (props.web && !window.confirm(`删除经验卡“${card.title}”？仍可从历史版本恢复。`)) return;
+  if (!window.confirm(`删除经验卡“${card.title}”？仍可从历史版本恢复。`)) return;
   void run('正在创建删除版本…', async signal => {
     await request(memoryPath(card.id), props.connection, { expected_version: card.version }, { method: 'DELETE', signal });
     fill(await request<MemoryCard>(memoryPath(card.id), props.connection, undefined, { signal }));
@@ -373,14 +369,10 @@ function saveMount(item: typeof mount.value, editing = false) {
 
 function refreshSource(item: Mount) {
   const input = { type: 'git', name: item.name, source: item.source_location, reference: item.requested_ref ?? '' };
-  if (props.web) saveMount(input);
-  else {
-    mount.value = input;
-    mountSource();
-  }
+  saveMount(input);
 }
 function unmount(item: Mount) {
-  if (props.web && !window.confirm(`移除“${item.name}”的资料挂载？`)) return;
+  if (!window.confirm(`移除“${item.name}”的资料挂载？`)) return;
   void run('正在移除资料挂载…', async signal => {
     await request('/knowledge/mounts/' + encodeURIComponent(item.id), props.connection, undefined, { method: 'DELETE', signal });
     await loadSources(signal);
@@ -393,7 +385,7 @@ function searchSources() {
   void run('正在查找资料…', async signal => {
     const scope = sourceProjectId.value;
     const query = new URLSearchParams({ q: sourceQuery.value.trim() });
-    if (props.web && scope) query.set('project_id', scope);
+    if (scope) query.set('project_id', scope);
     const found = await request<{ results: SearchHit[] }>('/knowledge/search?' + query, props.connection, undefined, { signal });
     signal.throwIfAborted();
     if (scope !== sourceProjectId.value) return;
@@ -404,7 +396,7 @@ function searchSources() {
 function readSource(hit: SearchHit) {
   const query = new URLSearchParams({ path: hit.path, start_line: String(Math.max(1, hit.line - 8)), end_line: String(hit.line + 8) });
   const scope = sourceProjectId.value;
-  if (props.web && scope) query.set('project_id', scope);
+  if (scope) query.set('project_id', scope);
   void run('正在读取资料原文…', async signal => {
     const page = await request<NonNullable<typeof sourceRead.value>>('/knowledge/read?' + query, props.connection, undefined, { signal });
     signal.throwIfAborted();
@@ -456,33 +448,25 @@ function openOfficial(reference: string, start = 1) {
     officialRead.value = page;
   });
 }
-function copyOfficialUrl(event: MouseEvent) {
-  const url = officialUrl.value;
-  if (!url || !(event.currentTarget instanceof Element)) return;
-  void copy(url, event.currentTarget).then(() => { notice.value = '已复制原文地址。'; })
-    .catch(cause => { error.value = messageFor(cause); });
-}
 defineExpose({ hasUnsavedChanges, isSaving: () => saving.value });
 </script>
 
 <template>
   <div class="management">
-    <div class="management-actions" :class="{ 'web-settings-segment': web }" role="group" aria-label="知识管理">
+    <div class="management-actions web-settings-segment" role="group" aria-label="知识管理">
       <button class="secondary" type="button" :disabled="saving" :aria-pressed="tab === 'memory'" @click="openTab('memory')">长期记忆</button>
       <button class="secondary" type="button" :disabled="saving" :aria-pressed="tab === 'sources'" @click="openTab('sources')">外部资料来源</button>
     </div>
     <p v-if="status || notice" role="status">{{ status || notice }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <template v-if="tab === 'memory'">
-      <template v-if="web">
         <AgreementList :cards="agreements" :projects="projects" :targets="targets" :project-id="projectScope"
           :selected-id="selectedAgreement ? selected?.id : undefined" :busy="!!status" :context-error="scopeError"
           @select="select" @scope="changeScope" />
         <MemoryReferences :connection="connection" :project-id="projectScope" :projects="projects"
           :revision="(revision ?? 0) + localMemoryRevision" :busy="!!status" @select="select" />
-      </template>
       <section class="management-card">
-        <h3 v-if="web">技术经验</h3>
+        <h3>技术经验</h3>
         <form class="management-stack" @submit.prevent="run('正在查找经验…', signal => loadCards(signal, false))">
           <label>搜索经验<input v-model="query" type="search"></label>
           <div class="management-actions"><button class="secondary" :disabled="!!status">搜索</button>
@@ -500,7 +484,7 @@ defineExpose({ hasUnsavedChanges, isSaving: () => saving.value });
         </li></ul>
       </section>
       <section v-if="editor" class="management-card">
-        <h3 ref="editorHeading" :tabindex="web ? -1 : undefined">{{ selected ? selected.title : '新建经验卡' }}</h3>
+        <h3 ref="editorHeading" :tabindex="-1">{{ selected ? selected.title : '新建经验卡' }}</h3>
         <p v-if="selected" class="management-meta">
           v{{ selected.version }} · {{ (selectedAgreement ? agreementStateLabels : stateLabels)[selected.state] }} ·
           {{ selectedAgreement ? agreementSource(selected) : sourceLabels[selected.source] || selected.source }}
@@ -514,7 +498,7 @@ defineExpose({ hasUnsavedChanges, isSaving: () => saving.value });
             <label>标题<input v-model="form.title" required></label>
             <label>{{ selectedAgreement ? '约定内容' : '正文' }}<textarea v-model="form.body" rows="6" required></textarea></label>
             <label v-if="!selectedAgreement">锚点，每行一个<textarea v-model="form.anchors" rows="2"></textarea></label>
-            <label v-if="!selected && web">保存范围<select v-model="form.scope" required>
+            <label v-if="!selected">保存范围<select v-model="form.scope" required>
               <option value="workspace">工作区通用</option>
               <option v-for="project in projects" :key="project.id" :value="'project:' + project.id">工程 {{ project.name }}</option>
             </select></label>
@@ -523,7 +507,7 @@ defineExpose({ hasUnsavedChanges, isSaving: () => saving.value });
           <div class="management-actions">
             <button v-if="selected?.state !== 'deleted'" class="secondary" :disabled="!!status || conflict !== undefined">保存版本</button>
             <button v-if="selected && conflict !== undefined" class="secondary" type="button" :disabled="!!status"
-              @click="web ? reviewConflict(selected) : select(selected.id)">重新读取当前版本</button>
+              @click="reviewConflict(selected)">重新读取当前版本</button>
             <template v-if="selected && selected.state !== 'deleted'">
               <button type="button" class="text-button" :disabled="!!status" @click="update({ state: selected.state === 'active' ? 'disabled' : 'active' })">
                 {{ selectedAgreement ? (selected.state === 'active' ? '撤销约定' : '重新启用约定') : (selected.state === 'active' ? '停用' : '启用') }}</button>
@@ -558,7 +542,7 @@ defineExpose({ hasUnsavedChanges, isSaving: () => saving.value });
       </section>
     </template>
     <template v-else>
-      <label v-if="web && projects.length" class="management-stack">资料查询范围
+      <label v-if="projects.length" class="management-stack">资料查询范围
         <select :value="projectScope" :disabled="!!status" @change="changeScope">
           <option value="">工作区通用</option>
           <option v-for="project in projects" :key="project.id" :value="project.id">{{ project.name }}</option>
@@ -596,8 +580,7 @@ defineExpose({ hasUnsavedChanges, isSaving: () => saving.value });
       <section v-if="officialRead" class="management-card">
         <h3>{{ officialRead.title }}</h3>
         <p>{{ officialSourceLabel(officialRead, !officialView?.search) }}</p>
-        <a v-if="officialUrl && !desktop.available" :href="officialUrl" target="_blank" rel="noreferrer noopener">打开来源</a>
-        <button v-else-if="officialUrl" class="text-button" type="button" @click="copyOfficialUrl">复制原文地址</button>
+        <a v-if="officialUrl" :href="officialUrl" target="_blank" rel="noreferrer noopener">打开来源</a>
         <small v-if="officialRead.source_revision">修订 <code>{{ officialRead.source_revision }}</code></small>
         <small v-if="officialRead.source_path">来源路径 <code>{{ officialRead.source_path }}</code></small>
         <small>{{ officialRead.source_kind === 'ascend_doc' || officialRead.source_kind === 'ascend_repo' ? '保存文本' : '原文' }} SHA-256 <code>{{ officialRead.source_sha256 }}</code></small>
@@ -611,7 +594,7 @@ defineExpose({ hasUnsavedChanges, isSaving: () => saving.value });
       </section>
       <form class="management-card" @submit.prevent="mountSource">
         <h3>挂载外部资料</h3>
-        <fieldset class="management-fields" :disabled="web && saving">
+        <fieldset class="management-fields" :disabled="saving">
           <label>来源类型<select v-model="mount.type"><option value="local">本地目录</option><option value="git">Git 仓库</option></select></label>
           <label>名称<input v-model="mount.name" :required="mount.type === 'git'"></label>
           <label>{{ mount.type === 'git' ? 'Git 仓库地址' : '目录绝对路径' }}<input v-model="mount.source" required></label>

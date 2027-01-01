@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref } from 'vue';
 import WebIcon from '../../app/WebIcon.vue';
-import { copy } from '../../platform/context-menu';
+import { copy } from '../../platform/clipboard';
 
 const props = defineProps<{ text: string; label: string; compact?: boolean }>();
 const status = ref('');

@@ -40,7 +40,7 @@ const approval = load(readFileSync(new URL('chat/approval.ts', source), 'utf-8')
   './webScope': webScope, '../../api/ids': ids, '../evidence/ticket': ticket,
 });
 const activity = load(readFileSync(new URL('chat/activity.ts', source), 'utf-8'), {
-  '../../api/ids': ids, '../../api/workspace': workspace, '../../platform/desktop': { desktop: { path: () => '/' } }, './approval': approval,
+  '../../api/ids': ids, '../../api/workspace': workspace, './approval': approval,
 });
 const { webFeed } = load(readFileSync(new URL('chat/webFeed.ts', source), 'utf-8'), { '../../api/ids': ids, './approval': approval });
 const { turnActivities } = load(readFileSync(new URL('chat/turnActivity.ts', source), 'utf-8'), {});
@@ -70,7 +70,7 @@ test('only a growing paragraph previews incomplete bold and inline code', async 
 function chatClient(request) {
   return load(readFileSync(new URL('chat/chat.ts', source), 'utf-8'), {
     '../../api/ids': ids, '../../api/workspace': { request, WorkspaceError: class extends Error {} },
-  }).useChat(true);
+  }).useChat();
 }
 
 test('a comment splits adjacent tool calls, with one answer, notices and decisions outside the process', () => {
@@ -172,9 +172,11 @@ test('reconnect preserves loaded messages and catches up through every missed pa
   assert.deepEqual(chat.rows.value, []);
   assert.deepEqual([...chat.approvalTurns.value], []);
   assert.deepEqual(calls, [
-    '/chat/messages?limit=50&activity=1', '/chat/messages?after=1&limit=100&activity=1',
-    '/chat/messages?after=4&limit=100&activity=1', '/chat/messages?after=6&limit=100&activity=1',
-    '/chat/messages?limit=50&activity=1',
+    '/chat/messages?limit=50&activity=1&thinking=1&trace=summary',
+    '/chat/messages?after=1&limit=100&activity=1&thinking=1&trace=summary',
+    '/chat/messages?after=4&limit=100&activity=1&thinking=1&trace=summary',
+    '/chat/messages?after=6&limit=100&activity=1&thinking=1&trace=summary',
+    '/chat/messages?limit=50&activity=1&thinking=1&trace=summary',
   ]);
 });
 
@@ -216,7 +218,7 @@ test('a late queued submission receipt does not restore a finished turn', async 
 function workspaceEventReader() {
   return load(readFileSync(new URL('../frontend/src/api/workspace.ts', import.meta.url), 'utf-8'), {
     'eventsource-parser': requireFrontend('eventsource-parser'),
-    '../platform/desktop': { desktop: {} }, './ids': ids,
+    './ids': ids,
   }).readEventStream;
 }
 
@@ -342,7 +344,7 @@ test('a work question keeps the draft on reconnect and accepts a reply without a
 
 test('a workspace request for more budget only marks its own ticket', async () => {
   const client = load(readFileSync(new URL('chat/activity.ts', source), 'utf-8'), {
-    '../../api/ids': ids, '../../platform/desktop': { desktop: {} }, './approval': approval,
+    '../../api/ids': ids, './approval': approval,
     '../../api/workspace': { request: async path => path === '/tickets' ? { tickets: [waiting, blocked] }
       : { approvals: [{ id: suspendedId, status: 'pending', kind: 'workspace',
           arguments: { operation: 'extend_budget', params: { ticket_id: otherId } } }] } },
@@ -431,7 +433,7 @@ test('search keeps unassigned work approvals actionable, and filters by full pro
 
 test('background approvals are counted on their owning ticket and link to their actionable card outside chat', async () => {
   const client = load(readFileSync(new URL('chat/activity.ts', source), 'utf-8'), {
-    '../../api/ids': ids, '../../platform/desktop': { desktop: {} }, './approval': approval,
+    '../../api/ids': ids, './approval': approval,
     '../../api/workspace': { request: async path => path === '/tickets'
       ? { tickets: [{ ...waiting, ticket_briefing: { wait_reason: 'work_approval' } }, blocked] }
       : { approvals: [background] } },
@@ -470,7 +472,7 @@ const approvalPreviews = { '../../app/WebIcon.vue': { default: { render() { retu
   './revealInFeed': { revealInFeed() {} } };
 
 function mountApproval(t, request, item = background) {
-  const props = { approval: item, connection: { id, origin: '/' }, web: true };
+  const props = { approval: item, connection: { id, origin: '/' } };
   const imports = { ...approvalPreviews, '../../api/ids': ids, './approval': approval, './WebReceipt.vue': {},
     '../../api/workspace': { request, WorkspaceError: class extends Error {}, messageFor: cause => cause.message },
     '../evidence/ticket': load(readFileSync(new URL('evidence/ticket.ts', source), 'utf-8'), {}) };
@@ -533,7 +535,7 @@ test('an uncertain main-chat decision requires a readback before another submiss
 
 test('the Web handoff has one detail link with a short result hint and no download button', async () => {
   const html = await render('chat/TicketHandoff.vue', {
-    ticketId: id, messageId: 1, turnId: 2, text: '已提交后台工作', task: waiting, web: true,
+    ticketId: id, messageId: 1, turnId: 2, text: '已提交后台工作', task: waiting,
   }, {
     './activity': activity, '../../api/ids': ids, '../../api/workspace': workspace,
     '../evidence/download': { sha256Pattern: /^[0-9a-f]{64}$/ }, '../evidence/ticket': { shortEvidence: value => value,
@@ -548,7 +550,7 @@ test('the Web handoff has one detail link with a short result hint and no downlo
 test('the Web handoff describes the project without echoing a long original prompt', async () => {
   const prompt = '现在请把当前工程按现有的验证规则做一次正式独立验收，交付带源码、日志和验证证据的 ZIP。';
   const props = { ticketId: id, messageId: 1, turnId: 2, text: prompt, prompt,
-    projectName: '边缘计算工程', task: { ...waiting, title: prompt }, web: true };
+    projectName: '边缘计算工程', task: { ...waiting, title: prompt } };
   const imports = { './activity': activity, '../../api/ids': ids, '../../api/workspace': workspace,
     '../evidence/download': { sha256Pattern: /^[0-9a-f]{64}$/ }, '../evidence/ticket': ticket };
   const html = await render('chat/TicketHandoff.vue', props, imports);
@@ -615,7 +617,7 @@ test('the Web approval summary and receipt distinguish a missing temporary copy 
   const old = { id, digest: 'a'.repeat(64), kind: 'run_command', status: 'unknown',
     subject: 'ascendfirst-scratch-scf3jr6r', arguments: { root: 'D:\\Temp\\ascendfirst-scratch-scf3jr6r', command: 'dir /b' },
     receipt: { error: 'The command copy is no longer available.' } };
-  const html = await render('chat/ProposalCard.vue', { approval: old, web: true }, imports);
+  const html = await render('chat/ProposalCard.vue', { approval: old }, imports);
   const summary = html.match(/<summary[^>]*>[\s\S]*?<\/summary>/)?.[0] ?? '';
   assert.match(summary, /运行命令.*临时工作区.*命令未启动/s);
   assert.doesNotMatch(summary, /ascendfirst-scratch|执行结果未知/);
@@ -626,7 +628,7 @@ test('the Web approval summary and receipt distinguish a missing temporary copy 
   assert.equal(approval.webApprovalState({ ...old, status: 'failed', receipt: { error: 'Child process failed' } }), '执行失败');
 
   const now = { ...old, status: 'pending', default_workspace: true, arguments: { workspace: 'copy', command: 'dir /b' } };
-  const pending = await render('chat/ProposalCard.vue', { approval: now, web: true }, imports);
+  const pending = await render('chat/ProposalCard.vue', { approval: now }, imports);
   assert.match(pending, /命令在默认工作区运行，文件改动会保留。/);
   assert.doesNotMatch(pending, /工程副本/);
 

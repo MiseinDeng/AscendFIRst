@@ -7,11 +7,8 @@
 # CI, release & sync workflows
 /.github/ @MiseinDeng
 
-# Core Harness subsystems (read context, skills, experience memory)
-/core/ @MiseinDeng
-/engines/ @MiseinDeng
-/providers/ @MiseinDeng
-
-# Workbench UI & Windows desktop shell
+# Runtime and Web workbench
+/ascendfirst/ @MiseinDeng
+/frontend/ @MiseinDeng
 /web/ @MiseinDeng
-/desktop/ @MiseinDeng
+/tools/ @MiseinDeng

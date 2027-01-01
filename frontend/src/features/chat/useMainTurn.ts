@@ -1,7 +1,6 @@
 import { computed, ref, shallowRef, watch, type Ref } from 'vue';
 import { isWorkspaceId } from '../../api/ids';
 import { messageFor, readChatStream, request, type Connection } from '../../api/workspace';
-import { desktop } from '../../platform/desktop';
 import { createStreamDeltaBatcher } from '../../vendor/streamDeltaBatcher';
 import type { useChat } from './chat';
 import { turnActivities } from './turnActivity';
@@ -13,7 +12,6 @@ function useTurnStream(connection: Ref<Connection | undefined>, streamId: Ref<st
     preview.value = '';
     if (!c || !id) return;
     const control = new AbortController();
-    const web = !desktop.available;
     const batch = createStreamDeltaBatcher({
       delayMs: interval,
       schedule: (flush, ms) => window.setTimeout(flush, preview.value.length > 8000 ? Math.max(ms, 140) : ms),
@@ -27,7 +25,7 @@ function useTurnStream(connection: Ref<Connection | undefined>, streamId: Ref<st
       clearTimeout(retryTimer);
     });
     function retry() {
-      if (!web || control.signal.aborted) return;
+      if (control.signal.aborted) return;
       retryTimer = window.setTimeout(connectPreview, retryDelay);
       retryDelay = Math.min(retryDelay * 2, 2000);
     }
@@ -50,11 +48,7 @@ function useTurnStream(connection: Ref<Connection | undefined>, streamId: Ref<st
         if (result === 'retry') retry();
       }).catch(() => {
         if (control.signal.aborted) return;
-        if (web) batch.flushBefore(id, retry);
-        else {
-          batch.clear(id);
-          preview.value = '';
-        }
+        batch.flushBefore(id, retry);
       });
     };
     connectPreview();
@@ -83,10 +77,10 @@ export function useMainTurn(chat: ReturnType<typeof useChat>, connection: Ref<Co
   const streamId = computed(() => streamingTurn.value?.stream_id);
   const thinkingStreamId = computed(() => {
     const id = streamingTurn.value?.thinking_stream_id;
-    return !desktop.available && isWorkspaceId(id) ? id : undefined;
+    return isWorkspaceId(id) ? id : undefined;
   });
   const thinkingTurn = computed(() => thinkingStreamId.value ? streamTurnId.value : undefined);
-  const preview = useTurnStream(connection, streamId, streamTurnId, desktop.available ? 60 : 32);
+  const preview = useTurnStream(connection, streamId, streamTurnId, 32);
   const thinking = useTurnStream(connection, thinkingStreamId, thinkingTurn, 60);
   const processes = computed(() => turnActivities(rows.value, chat.timelines.value, chat.toolRuns.value,
     chat.activeTool.value, activeTurn.value?.id, chat.thinking.value, thinkingTurn.value));
@@ -97,31 +91,14 @@ export function useMainTurn(chat: ReturnType<typeof useChat>, connection: Ref<Co
     const active = activeTurn.value;
     // The web composer already shows its queue and stop button. A gap
     // between two events conveys no additional information.
-    if (!desktop.available && inFlight.value) {
+    if (inFlight.value) {
       if (active?.stopping || stoppingTurn.value) return '正在停止本轮';
       return waitingTicket.value ? '正在等待工单结果' : '';
     }
-    if (active) {
-      const queued = !chat.queue.value.length && latest.value && latest.value.id > active.id &&
-        ['pending', 'queued'].includes(latest.value.status);
-      if (active.steering && !stoppingTurn.value) return '';
-      // The inline tool or growing answer already conveys progress. Leave
-      // the dock for waiting, queue information and the stable stop control.
-      if (!active.stopping && !stoppingTurn.value && !active.waiting_ticket_id &&
-          (preview.value || chat.activeTool.value?.turn_id === active.id)) return queued ? '新消息已排队' : '';
-      const state = active.stopping || stoppingTurn.value ? '正在停止本轮' :
-        active.waiting_ticket_id ? '正在等待工单结果' : '正在处理';
-      return queued ? state + ' · 新消息已排队' : state;
-    }
     const last = latest.value;
-    if (!inFlight.value) {
-      if (last && chat.traces.value.get(last.id)?.stopped) return '';
-      if (!last || !['failed', 'interrupted'].includes(last.status) ||
-          rows.value.some(row => row.turn_id === last.id && row.meta?.kind === 'error')) return '';
-      return last.status === 'failed' ? '本轮处理失败' : '本轮已中断';
-    }
-    if (last?.waiting_ticket_id) return '正在等待工单结果';
-    return last?.status === 'running' ? '正在处理' : '消息已排队';
+    if (!last || !['failed', 'interrupted'].includes(last.status) || chat.traces.value.get(last.id)?.stopped ||
+        rows.value.some(row => row.turn_id === last.id && row.meta?.kind === 'error')) return '';
+    return last.status === 'failed' ? '本轮处理失败' : '本轮已中断';
   });
 
   async function stopTurn() {

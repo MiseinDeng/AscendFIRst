@@ -11,7 +11,7 @@ python examples/fused_silu_add/prepare.py path/to/fused-ready
 python examples/fused_silu_add/prepare.py path/to/fused-empty --empty
 ```
 
-登记准备好的目录后，说明要使用的执行环境。主聊可通过 `probe_environment` 获取实际设备、工具链和 Python，在建单时用 `options.environment` 为本次任务绑定目标和环境变量。也可以自行配置工程的 `target`。项目不预选芯片与版本。工单只允许编辑 `kernel.asc`。已有实现可以直接做对照。空工程通过硬件预检后会产生“`kernel.asc` 为空”的编写反馈，首个通过精度且有完整计时的实现才可用于性能比较。
+登记准备好的目录后，说明要使用的执行环境。主对话可通过 `probe_environment` 获取实际设备、工具链和 Python，在建单时用 `options.environment` 为本次任务绑定目标和环境变量。也可以自行配置工程的 `target`。项目不预选芯片与版本。工单只允许编辑 `kernel.asc`。已有实现可以直接做对照。空工程通过硬件预检后会产生“`kernel.asc` 为空”的编写反馈，首个通过精度且有完整计时的实现才可用于性能比较。
 
 空工程在 `kernel.asc` 定义 `__global__ __vector__ void fused_silu_add(GM_ADDR x, GM_ADDR y, GM_ADDR out, uint32_t elements)`。受保护的 `launch.asc` 提供设备流及块数。内核按 `GetBlockIdx()` / `GetBlockNum()` 分配互不重叠的输出区间，32 字节作为 GM 拷贝的最小对齐单位。
 

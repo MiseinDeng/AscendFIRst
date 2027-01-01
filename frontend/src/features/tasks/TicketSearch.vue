@@ -182,7 +182,7 @@ onBeforeUnmount(() => dialog.value?.close());
               <span class="work-item-title"><WebIcon name="shield" />{{ pendingName(item) }}</span>
               <small>{{ title || '工单审批' }}</small>
             </a>
-            <ProposalCard v-else-if="isWorkApproval(item)" web :approval="item" :connection="connection"
+            <ProposalCard v-else-if="isWorkApproval(item)" :approval="item" :connection="connection"
               @update="emit('approval', $event)" />
             <button v-else type="button" class="web-work-item work-approval" @click="emit('locate', item.id)">
               <span class="work-item-title"><WebIcon name="shield" />{{ pendingName(item) }}</span><small>待审批</small>

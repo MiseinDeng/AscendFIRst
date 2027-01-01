@@ -1,6 +1,5 @@
 import { isWorkspaceId } from '../../api/ids';
 import { request, type Connection } from '../../api/workspace';
-import { desktop } from '../../platform/desktop';
 import type { AssessmentState, TicketWaitReason } from '../evidence/ticket';
 import { workApprovalTicket, type Approval } from './approval';
 export type { Approval } from './approval';
@@ -167,11 +166,10 @@ export function webTaskListStatus(task: Task) {
 }
 
 export function taskLink(id: string, anchor = '', tab = 'overview'): string {
-  const path = desktop.path();
-  if (!taskId(id)) return path;
+  if (!taskId(id)) return '/';
   const hash = new URLSearchParams({ task: id, tab: tabs.includes(tab) ? tab : 'overview' });
   if (/^[\w:.-]{1,160}$/.test(anchor)) hash.set('anchor', anchor);
-  return `${path}#${hash}`;
+  return `/#${hash}`;
 }
 
 export function taskTarget(hash: string): TaskTarget | undefined {

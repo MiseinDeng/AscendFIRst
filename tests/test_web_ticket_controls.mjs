@@ -33,7 +33,7 @@ const initial = {
   cycles: [{ attempt_no: 1, status: 'completed' }, { attempt_no: 2, status: 'queued' }],
 };
 
-async function mount(t, request, variant = 'web', route = {}) {
+async function mount(t, request, route = {}) {
   class WorkspaceError extends Error {
     constructor(status) {
       super('fixture error');
@@ -59,13 +59,13 @@ async function mount(t, request, variant = 'web', route = {}) {
         return request(...args);
       },
     };
-    if (name === './download' || name === '../../platform/context-menu' || name.endsWith('.vue')) return {};
+    if (name === './download' || name === '../../platform/clipboard' || name.endsWith('.vue')) return {};
     throw new Error('Unexpected import: ' + name);
   }).default;
   // Exercise the component's actual setup and unmount hooks without DOM or HTTP.
   component.render = () => null;
   const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {} });
-  const app = renderer.createApp(component, { connection, taskId: id, variant, ...route });
+  const app = renderer.createApp(component, { connection, taskId: id, ...route });
   const instance = app.mount({});
   t.after(() => app.unmount());
   await setImmediate();
@@ -101,19 +101,19 @@ test('only one unambiguous failure opens in Web evidence and a manual close surv
   const one = failure('c'.repeat(32)), two = failure('e'.repeat(32));
   const route = { tab: 'evidence' };
   const failed = { ...initial, status: 'failed', runs: [one, { ...two, verified: true }] };
-  const { state } = await mount(t, async () => ({ ...failed }), 'web', route);
+  const { state } = await mount(t, async () => ({ ...failed }), route);
   assert.deepEqual([...state.openRecords], [one.id]);
   state.toggleRecord(one.id, { currentTarget: { open: false } });
   await state.load();
   await setImmediate();
   assert.equal(state.openRecords.size, 0);
-  for (const [variant, params, detail] of [
-    ['web', {}, failed], ['desktop', route, failed], ['web', { ...route, anchor: 'run-' + two.id }, failed],
-    ['web', route, { ...failed, status: 'running' }], ['web', route, { ...failed, status: 'queued' }],
-    ['web', route, { ...failed, runs: [one, two] }],
-    ['web', route, { ...failed, runs: [{ ...one, diagnostic: two.diagnostic }] }],
+  for (const [params, detail] of [
+    [{}, failed], [{ ...route, anchor: 'run-' + two.id }, failed],
+    [route, { ...failed, status: 'running' }], [route, { ...failed, status: 'queued' }],
+    [route, { ...failed, runs: [one, two] }],
+    [route, { ...failed, runs: [{ ...one, diagnostic: two.diagnostic }] }],
   ]) {
-    const other = await mount(t, async () => detail, variant, params);
+    const other = await mount(t, async () => detail, params);
     assert.equal(other.state.openRecords.size, 0);
   }
 });
@@ -133,8 +133,6 @@ test('only the initial unused queued cycle can be labelled start and still uses 
 test('a paused Web ticket uses the current queued cycle even after another cycle ran', async t => {
   const { state } = await mount(t, async () => initial);
   assert.equal(state.primaryControl.label, '继续排队');
-  const oldView = await mount(t, async () => initial, 'desktop');
-  assert.equal(oldView.state.primaryControl.label, '继续当前草稿');
   const recovering = { ...initial, baseline_run_id: 'c'.repeat(32),
     cycles: [{ attempt_no: 2, status: 'paused' }] };
   assert.equal(ticket.webResumeLabel(recovering), '继续当前草稿');
@@ -154,9 +152,8 @@ test('the Web ticket preserves the full goal, leads with progress and prioritize
   assert.deepEqual(web.state.overviewSections, ['progress', 'delivery', 'approvals']);
   assert.equal(web.state.requirement, '查看完整目标');
 
-  const desktop = await mount(t, async () => full, 'desktop');
-  assert.equal(desktop.state.overviewSummary, goal);
-  assert.deepEqual(desktop.state.overviewSections, ['progress', 'assessment', 'delivery']);
+  const withApproval = await mount(t, async () => full, { approvals: [{ id: 'c'.repeat(32), status: 'pending' }] });
+  assert.deepEqual(withApproval.state.overviewSections, ['approvals', 'progress', 'delivery']);
 
   const short = await mount(t, async () => initial);
   assert.deepEqual(short.state.webGoal, { label: initial.goal, compact: false });
@@ -195,17 +192,17 @@ test('a replan conflict reloads but never auto-submits the new version', async t
     return current;
   });
   state.toggleReplan();
-  state.replanReason = 'check the comparison';
   state.control('replan');
   await setImmediate();
   assert.equal(state.showReplan, true);
   assert.match(state.replanQuestion, /已交付.*重新排队.*？/);
-  assert.equal(state.replanReason, 'check the comparison');
   state.control('replan');
   assert.equal(calls.filter(([p]) => p.endsWith('/replan')).length, 1);
   state.control('replan', 5);
   await setImmediate();
-  assert.deepEqual(calls.filter(([p]) => p.endsWith('/replan')).map(([, body]) => body.expected_version), [4, 5]);
+  assert.deepEqual(calls.filter(([p]) => p.endsWith('/replan')).map(([, body]) => body), [
+    { reason: '', expected_version: 4 }, { reason: '', expected_version: 5 },
+  ]);
 });
 
 test('a timed-out control stays unconfirmed across failed and stale reads without resending', async t => {
@@ -330,15 +327,11 @@ test('Web names the first qualified repair and keeps the original failed verific
     criteria: [{ id: 'cost', metric: 'cost', op: 'improve_percent', value: 5, actual: 10, baseline: 80,
       metric_unit: 'us', state: 'met', baseline_basis: 'first_qualified_repair' }],
   };
-  const html = await renderToString(createSSRApp(summary, { assessment, web: true }));
+  const html = await renderToString(createSSRApp(summary, { assessment }));
   assert.match(html, /首个合格修复 80 us/);
   assert.match(html, /原始版本未通过独立校验/);
   assert.match(html, /查看首个合格修复/);
   assert.match(html, /查看原始版本校验/);
-
-  const desktop = await renderToString(createSSRApp(summary, { assessment }));
-  assert.match(desktop, /起始基线 80 us/);
-  assert.doesNotMatch(desktop, /查看原始版本校验/);
 });
 
 test('Web intake leaves ordinary totals to the backend until the user enters a positive limit', async t => {
@@ -346,12 +339,12 @@ test('Web intake leaves ordinary totals to the backend until the user enters a p
   const settings = { max_cycles: null, max_evals: null, max_repairs_per_cycle: 1 };
   const authorization = {};
   const contract = { acceptance: { paired_pairs: 3 } };
-  const state = await mountForm(t, '../intake/IntakeControl.vue', { web: true, draft: '' }, async (path, _connection, body) => {
+  const state = await mountForm(t, '../intake/IntakeControl.vue', {}, async (path, _connection, body) => {
     if (path === '/settings/advanced') return { ...settings };
     if (path === '/settings/approval') return { budget_grant: { ...authorization } };
     if (path === '/tickets') { created.push(body.options.budget_grant); return { id }; }
     throw new Error('Unexpected request: ' + path);
-  }, { './intake': { loadContract: async () => ({ ...contract }) }, '../../platform/desktop': { desktop: {} } });
+  }, { './intake': { loadContract: async () => ({ ...contract }) } });
   const project = { id, name: '测试工程' };
   state.editWebProject(project);
   await setImmediate();

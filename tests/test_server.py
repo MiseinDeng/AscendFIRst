@@ -586,7 +586,7 @@ class ServerTests(WorkspaceCase):
                 content, headers = self.request("GET", ticket_path + suffix, raw=True, with_headers=True)
                 self.assertEqual(headers["Content-Type"], "application/zip")
                 self.assertEqual(headers["ETag"], f'"{sha256}"')
-                self.assertIn("ETag", headers["Access-Control-Expose-Headers"])
+                self.assertIn("attachment", headers["Content-Disposition"])
                 self.assertEqual(hashlib.sha256(content).hexdigest(), sha256)
         self.request("GET", ticket_path + f"/deliveries/{new_id()}", status=404)
         self.request("DELETE", f'/api/projects/{project["id"]}')
@@ -776,7 +776,9 @@ class ServerTests(WorkspaceCase):
         self.assertFalse(self.server.stopping.is_set())
 
     def test_shutdown(self):
-        self.assertEqual(self.request("GET", "/api/desktop/runtime"), {"active_count": 0, "active_tasks": []})
+        self.request("GET", "/api/desktop/runtime", status=404)
+        self.request("POST", "/api/desktop/shutdown", {"mode": "stop_all"}, status=400)
+        self.assertFalse(self.server.stopping.is_set())
         self.request("POST", "/api/desktop/shutdown", token=False, status=403)
         self.assertTrue(self.request("POST", "/api/desktop/shutdown")["shutting_down"])
         self.worker.join(2)

@@ -8,7 +8,8 @@ import { verifyReplyExperience } from './stage5_reply.mjs';
 import { verifyDecisions } from './stage5_decisions.mjs';
 
 export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen, requests, until, send, profile,
-  ticketId, deliveryId, digest, approvalId, approvalDigest, assessmentTicketId, inlineApprovalId, handoffProjectId }) {
+  ticketId, deliveryId, digest, approvalId, approvalDigest, assessmentTicketId, inlineApprovalId, handoffProjectId,
+  observedProtocol }) {
   const snapshot = fn => evaluate(`(${fn.toString()})()`);
   const read = (selector, expression) => evaluate(`(${expression.toString()})(document.querySelector(${JSON.stringify(selector)}))`);
   const click = (selector, label, count = 1) => evaluate(`(() => {
@@ -55,7 +56,7 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
   const approvalDetails = id => `#approval-${id} details[data-approval-disclosure]`;
 
   await until(() => snapshot(() => !!document.querySelector('.web-shell textarea[aria-label="消息"]')), 'Web composer failed to mount');
-  assert.equal(await snapshot(() => !!window.__TAURI_INTERNALS__ || !!document.querySelector('.workspace-button')), false);
+  assert.equal(await snapshot(() => location.pathname), '/');
 
   const approval = approvalDetails(approvalId);
   await until(() => read(approval, element => !!element && !element.open), 'The original Web approval did not start collapsed');
@@ -85,6 +86,22 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
 
   const rejected = approvalDetails(inlineApprovalId);
   await until(() => click(`${rejected} > summary`), 'Web inline request was unavailable');
+  await until(() => click(`${rejected} .proposal-execution > summary`), 'Could not inspect the execution contract');
+  const scriptPreview = `${rejected} .proposal-script`;
+  await until(() => read(scriptPreview, element => element && !element.open), 'Long approval script should start collapsed');
+  await until(() => click(`${scriptPreview} > summary`), 'Could not expand the script awaiting approval');
+  const scriptText = await until(() => read(`${scriptPreview}[open] pre`, element => element?.innerText),
+    'Expanded approval script was not visible');
+  assert.match(scriptText, /Review line 20/);
+  assert.match(scriptText, /<script>window\.approvalPreviewRan/);
+  assert.equal(await snapshot(() => window.approvalPreviewRan), undefined);
+  const review = await read(rejected, element => element.innerText);
+  assert.match(review, /可写范围\s+kernel\.asc/);
+  assert.match(review, /正确性读取 checks_passed（布尔值）/);
+  assert.match(review, /指标 latency 读取 elapsed_us/);
+  assert.match(review, /受保护文件 verify\.py、bench\.py/);
+  assert.match(review, /环境变量\s+FIXTURE_TOKEN/);
+  assert.doesNotMatch(review, /inline-secret-fixture/);
   await until(() => click(`${rejected} .panel-actions button`, '拒绝'), 'Could not reject the inline request');
   const rejectedPath = `/api/approvals/${inlineApprovalId}/reject`;
   assert.match((await until(() => seen('POST', rejectedPath)[0], 'Web rejection did not call the real endpoint')).body.expected_digest,
@@ -220,6 +237,29 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
   assert.equal(await read('.ticket-metric [role=slider]', slider => slider?.ariaValueMax), '3');
   await until(() => read('.delivery-current summary', row => row?.innerText.includes('89 us')),
     'The frozen version lost its own measurement');
+  await until(() => click('#task-assessment > summary'), 'Could not expand the current assessment');
+  const protocol = '#task-assessment .measurement-protocol';
+  await until(() => read(protocol, detail => detail && !detail.open), 'Measured protocol should start collapsed');
+  assert.match(await read(`${protocol} summary`, element => element?.innerText),
+    /实测计时口径\s+分别预热 32 次 · 31 个样本 · 已请求缓存驱逐，效果未证实/);
+  await until(() => click(`${protocol} > summary`), 'Could not inspect the recorded measurement protocol');
+  assert.deepEqual(JSON.parse(await read(`${protocol} pre`, element => element?.innerText)), observedProtocol);
+  const comparisons = await read('#task-assessment .criteria', element => element.innerText);
+  assert.match(comparisons, /配对改善中位数\s+2\.8%/);
+  assert.match(comparisons, /配对结果方向相反，稳定收益待确认。/);
+  await click('#task-assessment > summary');
+  const usagePanel = '#task-status .runtime-details';
+  await until(() => click(`${usagePanel} > summary`), 'Could not expand model usage');
+  const usage = await read(`${usagePanel} dl`, element => element.innerText);
+  assert.match(usage, /模型调用\s+4 次/);
+  assert.match(usage, /已记录 HTTP 尝试\s+4 次/);
+  assert.match(usage, /输入 1,000（2\/4 次上报） · 输出 17（1\/4 次上报）/);
+  assert.match(usage, /3 次 HTTP 尝试缺完整用量 · 1 次逻辑调用缺请求计量/);
+  await until(() => click(`${usagePanel} details > summary`, '分角色用量'), 'Could not expand per-role usage');
+  const roles = await read(`${usagePanel} details`, element => element.innerText);
+  assert.match(roles, /规划器 · 逻辑调用 1 次 · HTTP 2 次/);
+  assert.match(roles, /编排器 · 逻辑调用 2 次 · HTTP 2 次/);
+  await click(`${usagePanel} > summary`);
   await read('.delivery-current summary', row => row.dispatchEvent(new PointerEvent('pointerenter')));
   await until(() => read('.ticket-metric .point-hint', hint => /第 2 次 · 89 us.*交付版/.test(hint?.textContent)),
     'Hovering over a delivery highlighted the wrong measurement');
@@ -342,6 +382,28 @@ export async function verifyWebWorkbench({ evaluate, press, contains, fill, seen
   console.log('Web work and settings: search, real evidence, SHA-256 delivery and authorized manual intake passed');
 
   await selectProject('默认工作区');
+  await until(() => press('工作区设置'), 'Could not open the Web knowledge settings');
+  await until(() => press('资料与记忆'), 'Web knowledge settings were unavailable');
+  await until(() => press('外部资料来源'), 'External sources tab was unavailable');
+  await until(() => setValue('dialog[open] input[maxlength="96"]', 'GetBlockIdx'), 'Could not enter the official source query');
+  assert.ok(await evaluate(`(() => {
+    const input = [...document.querySelectorAll('dialog[open] label')]
+      .find(label => label.textContent.trim() === 'CANN 查询版本')?.querySelector('input');
+    if (!input) return false;
+    input.value = '7.9.1';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`));
+  await until(() => press('检索'), 'Could not submit the official source query');
+  await until(() => press('GetBlockIdx'), 'Could not open the found official source');
+  await until(() => contains('Original official fixture.'), 'Official source excerpt was unavailable');
+  await until(() => press('查看已保存的原文'), 'Could not list the saved official sources');
+  await until(() => contains('工作区已保存的原文'), 'Saved sources did not replace the search results');
+  await until(() => press('GetBlockIdx'), 'The saved official source was unavailable');
+  await until(() => contains('Original official fixture.'), 'Saved official source could not be read');
+  assert.equal(seen('POST', '/api/knowledge/official/search').length, 1);
+  await until(() => press('关闭设置'), 'Could not return to the Web conversation');
+
   await verifyReplyExperience({ evaluate, press, fill, seen, until, send });
   await verifyWorkspaceApprovalHistory({ evaluate, press, fill, seen, until, send, read, click, selectProject });
   await verifyDecisions({ evaluate, press, fill, seen, requests, until, send, read, click, selectProject, draft, setValue });

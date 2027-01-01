@@ -59,7 +59,7 @@ const label = computed(() => selected.value?.id === latest.value?.id ? '最近�
             <button type="button" class="web-action" @click="emit('changes', linked.id)">源码 {{ sourceLabel(linked) }}<WebIcon name="right" /></button>
           </div>
           <AssessmentSummary v-if="selected.manifest?.assessment" :assessment="selected.manifest.assessment"
-            web :metric-units="metricUnits" @run="emit('run', $event)" />
+            :metric-units="metricUnits" @run="emit('run', $event)" />
           <details class="digest"><summary><WebIcon name="right" />交付指纹</summary>
             <p>运行 <code>{{ selected.run_id }}</code></p>
             <p>SHA-256 <code>{{ selected.digest }}</code></p>

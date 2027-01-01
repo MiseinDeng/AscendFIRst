@@ -32,7 +32,7 @@ test('a command already running on a released scheduler slot is live, with no ap
   const { taskTone, webTaskListStatus, workState } = load(
     readFileSync(new URL('features/chat/activity.ts', root), 'utf8'), {
       '../../api/ids': { isWorkspaceId: () => false },
-      '../../api/workspace': {}, '../../platform/desktop': {}, './approval': {},
+      '../../api/workspace': {}, './approval': {},
     });
   const task = { status: 'queued', ticket_briefing: { wait_reason: 'work_command' } };
   assert.equal(webTaskListStatus(task), '命令执行中');
@@ -243,7 +243,7 @@ test('main chat keeps one disclosure and displays old and new operations with re
   assert.doesNotMatch(markup, /assign_work|read_work|request_plan|workspace:consult/);
 });
 
-test('main chat uses one closed native disclosure for live and completed thinking', async () => {
+test('main chat uses one closed HTML disclosure for live and completed thinking', async () => {
   const file = 'features/chat/TurnProcess.vue';
   const emptyComponent = { default: { render: () => null } };
   const imports = {

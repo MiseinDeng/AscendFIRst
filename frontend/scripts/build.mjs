@@ -7,7 +7,6 @@ import { build } from 'vite';
 const frontend = fileURLToPath(new URL('../', import.meta.url));
 const web = join(frontend, '..', 'web');
 const assets = ['app.js', 'style.css', 'index.html'];
-const eveAssets = [...assets, 'project-intake.js'];
 const retiredNames = new RegExp(['cann' + 'bot', 'auto' + 'research', 'jiu' + 'wen', 'lu' + 'na'].join('|'), 'i');
 const lockPath = join(frontend, '.publish.lock');
 const read = (directory, files) => Promise.all(files.map(name => readFile(join(directory, name))));
@@ -31,8 +30,6 @@ async function checkSource(directory) {
 const lock = await open(lockPath, 'wx');
 let output;
 try {
-  const eve = join(web, 'eve');
-  const originalEve = await read(eve, eveAssets);
   await checkSource(join(frontend, 'src'));
   output = await mkdtemp(join(frontend, '.build-'));
   await build({ root: frontend, configLoader: 'runner', build: { outDir: output } });
@@ -44,7 +41,6 @@ try {
   assert.equal((html.match(/<script\b/gi) ?? []).length, 1);
   assert.doesNotMatch(html, /<style\b|\s(?:style|on[a-z]+)\s*=|unsafe-inline/i);
   assert.doesNotMatch(`${html}\n${script}\n${css}`, retiredNames);
-  assert.deepEqual(await read(eve, eveAssets), originalEve);
 
   const existing = await Promise.all(assets.map(async name => {
     try { return await readFile(join(web, name)); }

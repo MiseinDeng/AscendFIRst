@@ -41,7 +41,7 @@ function loadReplyMarkdown() {
   });
 }
 
-function fixture(t, native = false, withThinking = false) {
+function fixture(t, { withThinking = false } = {}) {
   const attempts = [];
   const requests = [];
   const timers = new Map();
@@ -59,7 +59,6 @@ function fixture(t, native = false, withThinking = false) {
         return { turn_id: body.turn_id, stopping: true };
       },
     },
-    '../../platform/desktop': { desktop: { available: native } },
     './turnActivity': { turnActivities },
   }, {
     window: { setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay }); return id; } },
@@ -271,17 +270,8 @@ test('Web retries 503 with backoff and cancels on stream changes, connection cha
   assert.deepEqual(requests, [['/chat/stop', { turn_id: 2 }]]);
 });
 
-test('a dropped desktop preview keeps the existing no-retry behavior', async t => {
-  const { preview, attempts, timers } = fixture(t, true);
-  attempts[0].append('原始片段');
-  attempts[0].reject(new TypeError('Connection reset'));
-  await flush();
-  assert.equal(preview.value, '');
-  assert.equal(timers.size, 0);
-});
-
 test('Web thinking retries independently, replaces its replay prefix and retires when saved', async t => {
-  const { activeTurn, chat, preview, thinking, thinkingTurn, processes, attempts, fireTimer } = fixture(t, false, true);
+  const { activeTurn, chat, preview, thinking, thinkingTurn, processes, attempts, fireTimer } = fixture(t, { withThinking: true });
   const [answer, thought] = attempts;
   assert.deepEqual(attempts.map(attempt => attempt.id), [originalStream, thinkingStream]);
   assert.equal(thinkingTurn.value, 1);
@@ -311,8 +301,8 @@ test('Web thinking retries independently, replaces its replay prefix and retires
   assert.equal(processes.value.get(1).answered, true);
 });
 
-test('Web discards a replaced or stopped thought stream and desktop never reads it', async t => {
-  const { activeTurn, attempts, stopTurn, thinking, thinkingTurn } = fixture(t, false, true);
+test('Web discards a replaced or stopped thought stream', async t => {
+  const { activeTurn, attempts, stopTurn, thinking, thinkingTurn } = fixture(t, { withThinking: true });
   const first = attempts[1];
   first.append('旧片段');
   activeTurn.value = { ...activeTurn.value, thinking_stream_id: nextStream };
@@ -328,10 +318,6 @@ test('Web discards a replaced or stopped thought stream and desktop never reads 
   assert.equal(current.signal.aborted, true);
   assert.equal(thinkingTurn.value, undefined);
   assert.equal(thinking.value, '');
-
-  const desktop = fixture(t, true, true);
-  assert.deepEqual(desktop.attempts.map(attempt => attempt.id), [originalStream]);
-  assert.equal(desktop.thinkingTurn.value, undefined);
 });
 
 test('thinking snapshots replay in dispatch order even when a tool call had no commentary', () => {
@@ -373,27 +359,23 @@ test('only the main Web page requests and replays thinking, retaining newer over
   const latest = { turn_id: 1, items: [{ id: 2, text: '第一段' }, { id: 4, text: '最新一段' }] };
   const page = (id, thinking, has_more = false) => ({ epoch: 1, has_more, turn: null, thinking,
     messages: [{ id, turn_id: 1, role: 'assistant', content: '公开答复' }] });
-  const pages = [page(4, [latest], true), page(2, [{ ...latest, items: latest.items.slice(0, 1) }]), page(4, [latest])];
+  const pages = [page(4, [latest], true), page(2, [{ ...latest, items: latest.items.slice(0, 1) }])];
   const { useChat } = load('../src/features/chat/chat.ts', {
     '../../api/ids': ids, '../../api/workspace': { async request(path) { paths.push(path); return pages.shift(); } },
   });
   const connection = { id: 'fixture' };
-  const web = useChat(true, true, true);
+  const web = useChat();
   await web.load(connection);
   assert.deepEqual(web.thinking.value.get(1), latest);
   await web.older(connection);
   assert.deepEqual(web.thinking.value.get(1), latest);
-  assert.deepEqual(web.ordered.value.map(row => row.text), ['公开答复', '公开答复']);
+  assert.deepEqual(web.rows.value.map(row => row.content), ['公开答复', '公开答复']);
   web.clear();
   assert.equal(web.thinking.value.size, 0);
 
-  const desktop = useChat(true);
-  await desktop.load(connection);
-  assert.equal(desktop.thinking.value.size, 0);
   assert.deepEqual(paths, [
-    '/chat/messages?limit=50&activity=1&thinking=1',
-    '/chat/messages?before=4&limit=50&activity=1&thinking=1',
-    '/chat/messages?limit=50&activity=1',
+    '/chat/messages?limit=50&activity=1&thinking=1&trace=summary',
+    '/chat/messages?before=4&limit=50&activity=1&thinking=1&trace=summary',
   ]);
 });
 
@@ -417,7 +399,7 @@ test('sparse thinking snapshots keep known items and older pages fill gaps witho
     '../../api/ids': ids, '../../api/workspace': { async request(path) { paths.push(path); return pages.shift(); } },
   });
   const connection = { id: 'fixture' };
-  const web = useChat(true, true, true);
+  const web = useChat();
   await web.load(connection);
   await web.changes(connection);
   assert.deepEqual(web.thinking.value.get(1), snapshot([first], 1));
@@ -426,9 +408,9 @@ test('sparse thinking snapshots keep known items and older pages fill gaps witho
   await web.older(connection);
   assert.deepEqual(web.thinking.value.get(1), snapshot([earlier, redacted, newer], 0));
   assert.deepEqual(paths.slice(1), [
-    '/chat/messages?after=5&limit=100&activity=1&thinking=1',
-    '/chat/messages?after=5&limit=100&activity=1&thinking=1',
-    '/chat/messages?before=5&limit=50&activity=1&thinking=1',
+    '/chat/messages?after=5&limit=100&activity=1&thinking=1&trace=summary',
+    '/chat/messages?after=5&limit=100&activity=1&thinking=1&trace=summary',
+    '/chat/messages?before=5&limit=50&activity=1&thinking=1&trace=summary',
   ]);
 });
 
@@ -439,7 +421,7 @@ test('the preview reader marks 503 as retryable and leaves 404 and a normal end 
     new Response('完整回复', { headers: { 'Content-Type': 'text/plain' } }),
   ];
   const { readChatStream } = load('../src/api/workspace.ts', {
-    '../platform/desktop': { desktop: {} }, './ids': ids,
+    './ids': ids,
   }, { fetch: async () => responses.shift() });
   const connection = { origin: 'http://fixture', token: 'fixture' };
   const signal = new AbortController().signal;

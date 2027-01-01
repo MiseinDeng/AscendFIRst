@@ -42,7 +42,7 @@ const props = defineProps<{
   activityAt?: number; activityError: string;
   taskRevision: number; settingsRevision: number; materialRevision: number; workspaceRevision: number;
   decisionsRevision: number;
-  preferences: Preferences; preferenceError: string;
+  preferences: Preferences;
 }>();
 const emit = defineEmits<{
   approval: [item: Approval]; preference: [value: Partial<Preferences>];
@@ -568,8 +568,8 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div class="web-shell" :class="{ 'with-work': sideVisible, 'work-open': visible, 'ticket-open': !!target,
-    'with-navigation': pinned, 'with-temporary': temporaryVisible, 'drawer-open': drawer }">
+  <div class="web-shell" :class="{ 'with-work': sideVisible, 'work-open': visible,
+    'with-temporary': temporaryVisible, 'drawer-open': drawer }">
     <WebHint />
     <div v-if="drawer" class="rail-scrim" aria-hidden="true" @click="toggleNavigation"></div>
     <ProjectNavigation ref="navigation" v-show="navShown" :visible="navShown" :projects="projects"
@@ -652,15 +652,15 @@ onBeforeUnmount(() => {
               </article>
               <ChatEdits v-else-if="row.role === 'edits'" :edits="row.changes" :connection="connection" class="web-operation" />
               <div v-else-if="row.role === 'operation'" :id="'approval-' + row.id" class="web-operation">
-                <ProposalCard v-if="received.has(row.id)" web :approval="received.get(row.id)!" :connection="connection"
+                <ProposalCard v-if="received.has(row.id)" :approval="received.get(row.id)!" :connection="connection"
                   :disabled="disabled" @update="emit('approval', $event)" />
                 <WebHistoryAction v-else :record="row.content" :connection="connection" />
               </div>
               <p v-else-if="row.role === 'workspace-operations'" class="web-note" role="heading" aria-level="2">工作区操作</p>
               <TicketHandoff v-else-if="row.role === 'assistant' && isWorkspaceId(row.ticket_id) && typeof row.content === 'string'"
-                web :ticket-id="row.ticket_id" :message-id="row.id" :turn-id="row.turn_id" :text="row.content"
+                :ticket-id="row.ticket_id" :message-id="row.id" :turn-id="row.turn_id" :text="row.content"
                 :prompt="prompts.get(row.turn_id)" :project-name="projectNames[tasks.get(row.ticket_id)?.project_id ?? '']"
-                :task="tasks.get(row.ticket_id)" :connection="connection" @open="follow($event, row.ticket_id!)" />
+                :task="tasks.get(row.ticket_id)" @open="follow($event, row.ticket_id!)" />
               <article v-else-if="row.role === 'user' && typeof row.content === 'string'" class="web-me"
                 :data-message-id="row.id">
                 <button type="button" class="web-quiet" aria-label="复用文字" title="复用文字" @click="composer?.reuse(row)">
@@ -730,7 +730,7 @@ onBeforeUnmount(() => {
       @draft="receiveDraft" @collapse="hideTemporary" @close="closeTemporary" />
     <WebSettings ref="settings" :connection="connection" :preferences="preferences" :in-flight="inFlight" :can-use-project="canUseProject"
       :workspace-revision="workspaceRevision"
-      :project-id="projectId || undefined" :preference-error="preferenceError" :settings-revision="settingsRevision"
+      :project-id="projectId || undefined" :settings-revision="settingsRevision"
       :material-revision="materialRevision" @preference="emit('preference', $event)" @projects="refreshProjects" @use-project="useRegisteredProject"
       @settings="refreshSettings" @reset="reset" @refresh="emit('refresh')" @open="open($event)" />
   </div>

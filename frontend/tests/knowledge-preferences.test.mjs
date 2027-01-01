@@ -76,7 +76,7 @@ const card = (id, title, scope, extra) => ({
   source: 'user', anchors: [], confirmed: true, state: 'active', pinned: false, ...extra,
 });
 
-function pane(t, web = true, { ticketId, official } = {}) {
+function pane(t, { ticketId, official } = {}) {
   const saved = [
     card('1', '工作区习惯', 'workspace', { preference: { phase: 'task' }, provenance: { kind: 'user_quote', message_id: 42 } }),
     card('2', '甲的用机约定', 'project:' + projectA, {
@@ -116,14 +116,14 @@ function pane(t, web = true, { ticketId, official } = {}) {
   };
   const common = { './knowledge': knowledge, '../../api/workspace': connector };
   const panel = load(folder + 'KnowledgePanel.vue', {
-    ...common, '../../api/ids': ids, '../../platform/context-menu': {}, '../../platform/desktop': { desktop: {} },
+    ...common, '../../api/ids': ids,
     '../intake/intake': {}, '../settings/unsaved': { confirmDiscard: () => true, sameWorkspace: () => false },
     '../models/management.css': {},
     './AgreementList.vue': load(folder + 'AgreementList.vue', common),
     './MemoryReferences.vue': load(folder + 'MemoryReferences.vue', common),
   }).default;
   const root = new Element('root');
-  const app = render.createApp(panel, { web, connection: { id: 'test' }, projectId: projectA, ticketId });
+  const app = render.createApp(panel, { connection: { id: 'test' }, projectId: projectA, ticketId });
   app.mount(root);
   t.after(() => app.unmount());
   return { root, calls, saved };
@@ -192,14 +192,6 @@ test('editing and revoking an agreement use optimistic versions without changing
   assert.ok(button(root, '重新启用约定'));
 });
 
-test('the desktop memory pane keeps its existing operations and makes no new reads', async t => {
-  const { root, calls } = pane(t, false);
-  await settled();
-  assert.doesNotMatch(text(root), /查看范围|仓库规则（只读）|私有记忆索引（只读）/);
-  assert.ok(button(root, '新建'));
-  assert.deepEqual(calls.map(call => call.path), ['/memory?q=']);
-});
-
 test('document lookup shows the requested target, retains partial results and uses the same scope when paging', async t => {
   const ticketId = 'c'.repeat(32);
   const sourceUrl = 'https://example.com/actual-source';
@@ -208,7 +200,7 @@ test('document lookup shows the requested target, retains partial results and us
     version_relation: 'unconfirmed', source_revision: 'latest-ref', source_path: 'docs/DataCopy.md',
     source_sha256: 'a'.repeat(64), product_scope: [],
   };
-  const { root, calls } = pane(t, true, {
+  const { root, calls } = pane(t, {
     ticketId,
     official(url, body) {
       if (url.pathname.endsWith('/search')) {
@@ -289,22 +281,22 @@ test('built-in and registered skills share the list and the scoped toggle, while
     },
   }).default;
   const root = new Element('root');
-  const app = render.createApp(panel, { web: true, connection: { id: 'test' }, initialProject: projectA });
+  const app = render.createApp(panel, { connection: { id: 'test' }, initialProject: projectA });
   app.mount(root);
   t.after(() => app.unmount());
   await settled();
-  const nativeCard = find(root, node => node.tag === 'li' && text(node).includes('ascendc-design'));
-  assert.match(text(nativeCard), /内置.*已启用/);
-  assert.equal(button(nativeCard, '移除技能'), undefined);
+  const bundledCard = find(root, node => node.tag === 'li' && text(node).includes('ascendc-design'));
+  assert.match(text(bundledCard), /内置.*已启用/);
+  assert.equal(button(bundledCard, '移除技能'), undefined);
   assert.ok(button(root, '移除技能'));
-  button(nativeCard, '查看原文').props.onClick();
+  button(bundledCard, '查看原文').props.onClick();
   await settled();
-  assert.match(text(nativeCard), /内置技能原文/);
+  assert.match(text(bundledCard), /内置技能原文/);
   assert.equal(new URLSearchParams(calls.at(-1).path.split('?')[1]).get('path'), builtin.virtual_path);
-  button(nativeCard, '停用').props.onClick();
+  button(bundledCard, '停用').props.onClick();
   await settled();
   assert.deepEqual(calls.at(-2), { path: '/skills/builtin-design/toggle?project_id=' + projectA, body: { enabled: false } });
-  assert.match(text(nativeCard), /已停用/);
+  assert.match(text(bundledCard), /已停用/);
 });
 
 test('tool activity uses concise names for document and profile operations', () => {

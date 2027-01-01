@@ -111,7 +111,7 @@ async function flush() {
   await nextTick();
 }
 
-test('a fresh popup closes on the current choice and requires native confirmation to elevate', async t => {
+test('a fresh popup closes on the current choice and requires browser confirmation to elevate', async t => {
   let finish;
   const { click, requests, events, document, text, trigger, button, dialog } = fixture(t, body => body
     ? new Promise(resolve => { finish = resolve; }) : { mode: 'project_turbo', version: 4 });

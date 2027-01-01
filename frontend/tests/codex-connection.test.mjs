@@ -132,7 +132,7 @@ test('the settings flow waits for confirmed login, opens a safe link explicitly 
   assert.equal(app.status(), '未连接');
   assert.match(app.text(), /接入后，规划器和编排器可分别选用 Codex CLI/);
   assert.match(app.text(), /工单和临时协助内容将交给所选账号的 Codex 处理/);
-  assert.match(app.text(), /主聊和临时对话仍使用普通模型/);
+  assert.match(app.text(), /主对话和临时对话仍使用普通模型/);
   assert.match(app.text(), /Codex 自带的终端在隔离目录中运行，不能直接联网/);
   assert.match(app.text(), /正式评测沿用工作台授权/);
   assert.match(app.text(), /工单环境命令按工作台的审批设置和目标权限执行/);
@@ -164,7 +164,7 @@ test('the settings flow waits for confirmed login, opens a safe link explicitly 
   assert.equal(app.status(), '已连接 · 独立登录');
   assert.match(app.text(), /规划器和编排器可分别选用 Codex CLI（gpt-6\.2-sol）/);
   assert.match(app.text(), /工单和临时协助内容将交给所选账号的 Codex 处理/);
-  assert.match(app.text(), /主聊和临时对话仍使用普通模型/);
+  assert.match(app.text(), /主对话和临时对话仍使用普通模型/);
   assert.equal(app.link(), undefined);
   assert.equal(app.timers.size, 0);
   assert.equal(app.updates(), 1);

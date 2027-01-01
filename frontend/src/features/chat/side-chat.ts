@@ -70,14 +70,6 @@ export function useSideChats(connection: Ref<Connection | undefined>) {
     error.value = '临时对话已结束。';
   }
 
-  async function close(id: string) {
-    const current = connection.value;
-    discard(id);
-    if (current) {
-      await request(path(id), current, undefined, { method: 'DELETE', headers }).catch(() => {});
-    }
-  }
-
   function clear(current?: Connection) {
     const ids = tabs.value.map(item => item.id);
     generation += 1;
@@ -169,16 +161,6 @@ export function useSideChats(connection: Ref<Connection | undefined>) {
     }
   }
 
-  async function forward(id: string, message: string) {
-    const current = connection.value;
-    if (!current || !tab(id) || !message.trim()) throw new Error('临时对话或转交内容已失效。');
-    try { return await request(path(id, 'forward'), current, { message }, { headers }); }
-    catch (cause) {
-      if (cause instanceof WorkspaceError && cause.status === 404) expire(id);
-      throw cause;
-    }
-  }
-
   async function heartbeat() {
     const current = connection.value;
     if (!current) return;
@@ -190,5 +172,5 @@ export function useSideChats(connection: Ref<Connection | undefined>) {
     }));
   }
 
-  return { tabs, activeId, active, creating, error, create, close, clear, send, reconcile, forward, heartbeat };
+  return { active, creating, error, create, clear, send, reconcile, heartbeat };
 }

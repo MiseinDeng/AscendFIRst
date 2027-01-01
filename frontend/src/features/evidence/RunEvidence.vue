@@ -13,7 +13,7 @@ interface ArtifactPage extends RunIdentity {
   artifact: string; hash: string; content: string; offset: number; total_chars: number; next_offset: number | null;
 }
 
-const props = defineProps<{ connection: Connection; ticketId: string; run: TicketRun; mode?: 'changes' | 'artifacts' }>();
+const props = defineProps<{ connection: Connection; ticketId: string; run: TicketRun; mode: 'changes' | 'artifacts' }>();
 const panel = ref<HTMLDetailsElement>();
 const artifactText = ref<HTMLElement>();
 const index = shallowRef<RunIndex>();
@@ -118,7 +118,7 @@ onMounted(() => {
     </template>
   </RunDiagnostic>
   <details ref="panel" class="run-evidence" :open="mode === 'changes' || undefined" @toggle="onToggle">
-    <summary>{{ mode === 'changes' ? '相对授权快照的文件差异' : mode === 'artifacts' ? '本次运行的报告与工件' : '本次运行的源码差异与工件' }}</summary>
+    <summary>{{ mode === 'changes' ? '相对授权快照的文件差异' : '本次运行的报告与工件' }}</summary>
     <p v-if="loading" class="evidence-feedback" role="status">{{ selected ? '正在读取工件…' : '正在读取证据…' }}</p>
     <p v-if="error" role="alert">{{ error }}
       <button v-if="!index" class="secondary" type="button" @click="readIndex">重新读取</button>

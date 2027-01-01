@@ -9,10 +9,9 @@ import { confirmDiscard, sameWorkspace } from '../settings/unsaved';
 import EnvironmentRegistry from './EnvironmentRegistry.vue';
 import '../models/management.css';
 
-const props = defineProps<{ connection: Connection; environmentRevision: number; workspaceRevision?: number; web?: boolean;
+const props = defineProps<{ connection: Connection; environmentRevision: number; workspaceRevision?: number;
   registerAndUse?: boolean }>();
-const emit = defineEmits<{ bind: [project: RegisteredProject]; configureEnvironment: [];
-  projectsChanged: []; useProject: [project: RegisteredProject]; ticket: [id: string] }>();
+const emit = defineEmits<{ projectsChanged: []; useProject: [project: RegisteredProject]; ticket: [id: string] }>();
 interface Target extends ExecutionTarget {
   id?: string;
   name: string;
@@ -31,7 +30,7 @@ const intake = ref<InstanceType<typeof IntakeControl>>();
 const registry = ref<InstanceType<typeof EnvironmentRegistry>>();
 const targets = ref<Target[]>([]);
 const builtinTarget: Target = { id: 'local', type: 'local', name: '本机', active: true };
-const choices = computed(() => props.web ? [builtinTarget, ...targets.value.filter(item => item.active !== false)] : targets.value);
+const choices = computed(() => [builtinTarget, ...targets.value.filter(item => item.active !== false)]);
 const form = ref<TargetForm>({ name: '', type: 'local' });
 const environment = ref('');
 const replaceEnvironment = ref(false);
@@ -69,13 +68,13 @@ async function run(label: string, work: (signal: AbortSignal) => Promise<void>, 
 async function load(signal: AbortSignal) {
   const [registered, configuration] = await Promise.all([
     listProjects(props.connection, signal),
-    !props.web || targetFormOpen.value || bindingsOpen.value
+    targetFormOpen.value || bindingsOpen.value
       ? request<{ targets: Target[] }>('/targets', props.connection, undefined, { signal }) : undefined,
   ]);
   signal.throwIfAborted();
-  projects.value = registered.projects.filter(item => isWorkspaceId(item.id) && (!props.web || !item.archived));
+  projects.value = registered.projects.filter(item => isWorkspaceId(item.id) && !item.archived);
   if (configuration) targets.value = configuration.targets;
-  if (props.web && targetId.value && !choices.value.some(target => target.id === targetId.value)) {
+  if (targetId.value && !choices.value.some(target => target.id === targetId.value)) {
     targetId.value = '';
   }
 }
@@ -96,18 +95,16 @@ function requestRefresh() {
   refreshNeeded = true;
   refreshWhenIdle();
 }
-watch([() => props.connection, () => props.web ? undefined : props.environmentRevision], ([connection], previous) => {
-  if (props.web && sameWorkspace(connection, previous?.[0])) { requestRefresh(); return; }
-  if (props.web) {
-    targets.value = [];
-    targetFormOpen.value = false;
-    bindingsOpen.value = false;
-    edit();
-  }
+watch(() => props.connection, (connection, previous) => {
+  if (sameWorkspace(connection, previous)) { requestRefresh(); return; }
+  targets.value = [];
+  targetFormOpen.value = false;
+  bindingsOpen.value = false;
+  edit();
   refreshNeeded = false;
   void run('正在读取工程与目标…', load);
 }, { immediate: true });
-watch([() => props.workspaceRevision, () => props.web ? props.environmentRevision : undefined], requestRefresh);
+watch([() => props.workspaceRevision, () => props.environmentRevision], requestRefresh);
 watch(editingBusy, refreshWhenIdle);
 onBeforeUnmount(() => active?.abort());
 
@@ -117,18 +114,13 @@ function targetSnapshot() {
     type === 'ssh' ? python || '' : '', resource_id || '', environment.value, replaceEnvironment.value]);
 }
 
-function chooseTarget(target?: Target) {
-  if (!props.web || confirmDiscard(targetSnapshot() !== savedTarget)) edit(target);
-}
-
 function edit(target?: Target) {
   editing = target;
   form.value = target ? { id: target.id, name: target.name, type: target.type, host: target.host,
-    python: target.python, resource_id: target.resource_id,
-    command: props.web ? undefined : Array.isArray(target.command) ? JSON.stringify(target.command) : target.command }
+    python: target.python, resource_id: target.resource_id }
     : { name: '', type: 'local' };
   editingLocation = locationKey();
-  environment.value = props.web ? '' : Object.entries(target?.env ?? {}).map(([key, value]) => `${key}=${value}`).join('\n');
+  environment.value = '';
   replaceEnvironment.value = false;
   savedTarget = targetSnapshot();
 }
@@ -200,12 +192,12 @@ function save() {
     error.value = '请填写名称及对应的连接参数。';
     return;
   }
-  const entered = props.web && !replaceEnvironment.value ? '' : environment.value;
+  const entered = !replaceEnvironment.value ? '' : environment.value;
   const pairs = entered.split(/\r?\n/).filter(line => line.trim()).map(line => /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line));
   if (pairs.some(pair => !pair)) { error.value = '环境变量每行使用 NAME=value。'; return; }
   const env = Object.fromEntries(pairs.map(pair => [pair![1], pair![2]]));
   let command: string | string[] | undefined = value.command?.trim()
-    || (props.web && editing?.type === 'custom' ? editing.command : undefined);
+    || (editing?.type === 'custom' ? editing.command : undefined);
   if (value.type === 'custom' && typeof command === 'string' && command.startsWith('[')) {
     try {
       const parsed = JSON.parse(command);
@@ -229,54 +221,40 @@ function save() {
   if (value.python?.trim()) record.python = value.python.trim();
   else delete record.python;
   if (pairs.length) record.env = env;
-  else if (!props.web || replaceEnvironment.value || !same) delete record.env;
+  else if (replaceEnvironment.value || !same) delete record.env;
   void run('正在保存执行目标…', async signal => {
-    if (props.web && editing?.id) {
+    if (editing?.id) {
       const { targets: latest } = await request<{ targets: Target[] }>('/targets', props.connection, undefined, { signal });
       if (JSON.stringify(latest.find(item => item.id === editing?.id)) !== JSON.stringify(editing)) {
         throw new Error('执行目标已更新。草稿仍在，请核对最新配置后再保存。');
       }
     }
     await request('/targets', props.connection, record, { signal });
-    if (props.web) targetFormOpen.value = false;
+    targetFormOpen.value = false;
     edit();
     await load(signal);
-    if (props.web && !bindingsOpen.value) targets.value = [];
+    if (!bindingsOpen.value) targets.value = [];
     void registry.value?.reload();
     notice.value = '执行目标已保存。';
   }, true);
 }
 
-function remove(target: Target) {
-  if (!target.id) return;
-  if (props.web && form.value.id === target.id && !confirmDiscard(targetSnapshot() !== savedTarget)) return;
-  void run('正在删除执行目标…', async signal => {
-    await request('/targets/' + encodeURIComponent(target.id!), props.connection, undefined, { method: 'DELETE', signal });
-    if (targetId.value === target.id) targetId.value = '';
-    if (props.web && form.value.id === target.id) edit();
-    await load(signal);
-  }, true);
-}
 
 function archive(project: RegisteredProject) {
   if (!isWorkspaceId(project.id)) return;
-  if (props.web && intake.value?.hasUnsavedWebProject(project.id)) {
+  if (intake.value?.hasUnsavedWebProject(project.id)) {
     error.value = '请完成当前编辑，或放弃修改后再归档工程。';
     return;
   }
-  if (props.web && !window.confirm(`归档工程“${project.name}”？工程文件和已有工单会保留。`)) return;
+  if (!window.confirm(`归档工程“${project.name}”？工程文件和已有工单会保留。`)) return;
   void run('正在归档工程…', async signal => {
     await request('/projects/' + project.id, props.connection, undefined, { method: 'DELETE', signal });
     signal.throwIfAborted();
     if (projectId.value === project.id) projectId.value = '';
-    if (props.web) {
-      projects.value = projects.value.filter(item => item.id !== project.id);
-      intake.value?.discardWebProject(project.id);
-      emit('projectsChanged');
-      notice.value = '工程已归档。';
-      return;
-    }
-    await load(signal);
+    projects.value = projects.value.filter(item => item.id !== project.id);
+    intake.value?.discardWebProject(project.id);
+    emit('projectsChanged');
+    notice.value = '工程已归档。';
   }, true);
 }
 
@@ -290,20 +268,20 @@ function registered(project: RegisteredProject, useInChat: boolean) {
 function assign() {
   const target = choices.value.find(item => item.id === targetId.value);
   const project = projectId.value;
-  if (!target || props.web && target.active === false || !isWorkspaceId(project)) return;
-  if (props.web && intake.value?.hasUnsavedWebContract(project)) {
+  if (!target || target.active === false || !isWorkspaceId(project)) return;
+  if (intake.value?.hasUnsavedWebContract(project)) {
     error.value = '此工程有未保存的运行契约，请先保存或关闭规则编辑。';
     return;
   }
   void run('正在保存工程执行目标…', async signal => {
     const [contract, listed] = await Promise.all([
       loadContract(props.connection, project, signal).catch(cause => {
-        if (props.web && cause instanceof WorkspaceError && cause.status === 404) {
+        if (cause instanceof WorkspaceError && cause.status === 404) {
           throw new Error('此工程尚未保存运行契约。请先为该工程保存「验证规则」。');
         }
         throw cause;
       }),
-      props.web && target !== builtinTarget ? request<{ targets: Target[] }>('/targets', props.connection, undefined, { signal }) : undefined,
+      target !== builtinTarget ? request<{ targets: Target[] }>('/targets', props.connection, undefined, { signal }) : undefined,
     ]);
     signal.throwIfAborted();
     if (listed && JSON.stringify(listed.targets.find(item => item.id === target.id)) !== JSON.stringify(target)) {
@@ -312,9 +290,9 @@ function assign() {
     }
     const same = sameExecutionTarget(contract.target, target);
     const saved = await saveContract(props.connection, project,
-      { ...contract, target: bindExecutionTarget(contract.target, target, props.web) }, signal);
+      { ...contract, target: bindExecutionTarget(contract.target, target) }, signal);
     signal.throwIfAborted();
-    if (props.web) intake.value?.updateWebContract(project, saved);
+    intake.value?.updateWebContract(project, saved);
     notice.value = same ? '已写入运行契约，并保留同一执行位置的工程环境设置。'
       : '已切换执行位置。新工单使用所选目标的环境设置。';
   }, true);
@@ -330,61 +308,48 @@ defineExpose({ hasUnsavedChanges: () => targetSnapshot() !== savedTarget || !!in
       <h3>已登记工程</h3>
       <p v-if="!projects.length" class="management-muted">{{ busy ? '正在读取工程…' : '暂无已登记工程。' }}</p>
       <ul v-else class="management-list">
-        <li v-for="project in projects" :key="project.id" class="management-card" :class="{ 'settings-project-row': web }"
-          :data-context-path="project.root" tabindex="0">
+        <li v-for="project in projects" :key="project.id" class="management-card settings-project-row">
           <span class="settings-project-identity"><strong>{{ project.name }}</strong><code>{{ project.root }}</code></span>
           <div class="management-actions">
-            <button v-if="web" class="secondary" type="button" :disabled="editingBusy" @click="intake?.editWebProject(project)">验证规则</button>
-            <button v-else class="secondary" type="button" :disabled="!!busy" @click="emit('bind', { ...project, title: project.name })">绑定到对话</button>
+            <button class="secondary" type="button" :disabled="editingBusy" @click="intake?.editWebProject(project)">验证规则</button>
             <button class="text-button management-danger" type="button" :disabled="editingBusy" @click="archive(project)">归档工程</button>
           </div>
         </li>
       </ul>
     </section>
-    <IntakeControl v-if="web" ref="intake" web :key="connection.id" :connection="connection" draft=""
+    <IntakeControl ref="intake" :key="connection.id" :connection="connection"
       :project-busy="!!busy" :register-and-use="registerAndUse" @registered="registered" @ticket="emit('ticket', $event)" />
     <section class="management-card">
       <h3>执行目标</h3>
-      <EnvironmentRegistry v-if="web" ref="registry" :connection="connection" :revision="environmentRevision"
+      <EnvironmentRegistry ref="registry" :connection="connection" :revision="environmentRevision"
         :disabled="editingBusy" :confirm-forget="confirmForget" @configure="configureWebTarget" @forgotten="forgotten" />
-      <ul v-if="!web && targets.length" class="management-list">
-        <li v-for="target in targets" :key="target.id" class="management-card">
-          <p><strong>{{ target.name }}</strong> · {{ target.type }} <code v-if="target.host">{{ target.host }}</code></p>
-          <div class="management-actions">
-            <button class="secondary" type="button" :disabled="editingBusy" @click="chooseTarget(target)">编辑</button>
-            <button class="text-button" type="button" :disabled="editingBusy" @click="remove(target)">删除</button>
-          </div>
-        </li>
-      </ul>
-      <form v-if="!web || targetFormOpen" class="management-stack" :class="{ 'web-target-form': web }" @submit.prevent="save">
-        <h4 v-if="web">{{ form.id ? '执行目标详细配置' : '添加执行目标' }}</h4>
+      <form v-if="targetFormOpen" class="management-stack web-target-form" @submit.prevent="save">
+        <h4>{{ form.id ? '执行目标详细配置' : '添加执行目标' }}</h4>
         <fieldset class="management-fields" :disabled="editingBusy">
           <label>目标名称<input v-model="form.name" required></label>
           <label>目标类型<select v-model="form.type" @change="changedLocation"><option value="local">本地设备</option><option value="ssh">SSH</option><option value="custom">自定义</option></select></label>
-          <label v-if="form.type === 'ssh'">{{ web ? 'SSH 主机或别名' : 'SSH 目标' }}<input v-model="form.host" @change="changedLocation" required></label>
+          <label v-if="form.type === 'ssh'">SSH 主机或别名<input v-model="form.host" @change="changedLocation" required></label>
           <label v-if="form.type === 'custom'">命令<input v-model="form.command" @change="changedLocation"
-            :placeholder="web && hasStoredCommand ? '留空保留现有命令' : '[&quot;runner&quot;, &quot;{argv}&quot;]'" :required="!web || !hasStoredCommand"></label>
+            :placeholder="hasStoredCommand ? '留空保留现有命令' : '[&quot;runner&quot;, &quot;{argv}&quot;]'" :required="!hasStoredCommand"></label>
           <label>资源标识<input v-model="form.resource_id" placeholder="可选，用于同设备互斥"></label>
         </fieldset>
-        <p v-if="web && form.type === 'ssh'">保存只登记目标。主对话可以按名称检查连接，使用工作台所在机器的 OpenSSH 配置，无需在这里填写密码或私钥。</p>
+        <p v-if="form.type === 'ssh'">保存只登记目标。主对话可以按名称检查连接，使用工作台所在机器的 OpenSSH 配置，无需在这里填写密码或私钥。</p>
         <details class="management-stack">
           <summary>工具链与环境变量</summary>
-          <fieldset class="management-stack" :disabled="web && saving">
+          <fieldset class="management-stack" :disabled="saving">
             <label v-if="form.type === 'ssh'">远端 Python<input v-model="form.python" placeholder="python3"></label>
-            <label v-if="web" class="management-check"><input v-model="replaceEnvironment" type="checkbox">
+            <label class="management-check"><input v-model="replaceEnvironment" type="checkbox">
               {{ form.id ? '替换已保存的环境变量' : '添加非密环境变量' }}</label>
-            <label v-if="!web || replaceEnvironment" class="management-stack">非密环境变量，每行 NAME=value<textarea v-model="environment" rows="4"></textarea></label>
+            <label v-if="replaceEnvironment" class="management-stack">非密环境变量，每行 NAME=value<textarea v-model="environment" rows="4"></textarea></label>
           </fieldset>
         </details>
         <div class="management-actions"><button class="secondary" :disabled="editingBusy">保存目标</button>
-          <button v-if="web" class="text-button" type="button" :disabled="editingBusy" @click="closeWebTarget">取消</button>
-          <button v-else-if="form.id" class="text-button" type="button" @click="chooseTarget()">添加其他目标</button>
+          <button class="text-button" type="button" :disabled="editingBusy" @click="closeWebTarget">取消</button>
         </div>
       </form>
-      <component :is="web ? 'details' : 'div'" v-if="projects.length" :class="web ? 'web-project-binding' : undefined"
-        @toggle="web && openBindings($event)">
-        <summary v-if="web">配置工程默认目标</summary>
-        <form v-if="(!web || bindingsOpen) && choices.length" class="management-stack" @submit.prevent="assign">
+      <details v-if="projects.length" class="web-project-binding" @toggle="openBindings">
+        <summary>配置工程默认目标</summary>
+        <form v-if="bindingsOpen && choices.length" class="management-stack" @submit.prevent="assign">
         <div class="management-fields">
           <label>工程<select v-model="projectId" :disabled="editingBusy" required><option value="">选择工程</option>
             <option v-for="project in projects" :key="project.id" :value="project.id">{{ project.name }}</option></select></label>
@@ -393,7 +358,7 @@ defineExpose({ hasUnsavedChanges: () => targetSnapshot() !== savedTarget || !!in
         </div>
         <button class="secondary" :disabled="editingBusy || !projectId || !targetId">保存到工程契约</button>
         </form>
-      </component>
+      </details>
     </section>
     <p v-if="busy || notice" role="status">{{ busy || notice }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
