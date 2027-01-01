@@ -17,7 +17,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("AscendFIRst")]
 [assembly: AssemblyProduct("AscendFIRst")]
 [assembly: AssemblyDescription("AscendFIRst 本机 Web 工作台")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 internal static class Launcher
 {

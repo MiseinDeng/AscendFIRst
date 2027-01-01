@@ -26,7 +26,7 @@ python workspace.py
 2. 启动脚本所在目录已有的 `.state/`。
 3. macOS 使用 `~/Library/Application Support/AscendFIRst`。Linux 使用 `$XDG_STATE_HOME/ascendfirst`，未配置绝对路径时使用 `~/.local/state/ascendfirst`。
 
-直接调用 `python3 workspace.py` 仍沿用原来的默认目录。升级时请沿用原启动方式或显式指定已有状态目录。构建前端并准备 Windows 启动器后，执行 `python3 tools/package_web.py --output dist --label 1.1.0` 生成 Windows、macOS、Linux 三份解压包。每份都包含本机 Python 服务、Web 文件和 CPU 示例。参阅 [Windows 启动说明](tools/windows/README.md)和 [macOS、Linux 启动说明](tools/posix/README.md)。
+直接调用 `python3 workspace.py` 仍沿用原来的默认目录。升级时请沿用原启动方式或显式指定已有状态目录。构建前端并准备 Windows 启动器后，执行 `python3 tools/package_web.py --output dist --label 1.2.0` 生成 Windows、macOS、Linux 三份解压包。每份都包含本机 Python 服务、Web 文件和 CPU 示例。参阅 [Windows 启动说明](tools/windows/README.md)和 [macOS、Linux 启动说明](tools/posix/README.md)。
 
 ### Windows
 
