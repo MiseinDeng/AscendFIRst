@@ -47,7 +47,7 @@ watch([opened, () => props.connection, () => props.known, () => props.record.id,
 });
 </script>
 <template>
-  <ProposalCard web historical :approval="known ?? detail ?? snapshot" @reveal="opened = true">
+  <ProposalCard historical :approval="known ?? detail ?? snapshot" @reveal="opened = true">
     <template v-if="!known && !detail" #default>
       <p v-if="error" role="alert" class="web-note error">
         {{ error }} <button type="button" class="text-button" @click="attempt++">重试</button>

@@ -193,7 +193,7 @@ class ActionTests(unittest.TestCase):
         for role, kwargs in (("side_chat", {}), ("general_coder", {"caller_role": "side_chat"})):
             with self.assertRaises(PermissionError):
                 self.actions.propose("run_command", self.command, origin="side:tab", role=role, **kwargs)
-        text = "  由主聊处理。\nOriginal scope retained as text only.  "
+        text = "  由主对话处理。\nOriginal scope retained as text only.  "
         self.assertEqual(self.actions.transfer_side("tab", text), {"origin": "forwarded", "role": "user", "content": text})
         messages = self.store.messages("router")
         self.assertEqual([(row["role"], row["content"]) for row in messages], [("user", text)])

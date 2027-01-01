@@ -105,7 +105,7 @@ defineExpose({ focusHeader, backWithinTicket });
         <WebIcon name="close" />
       </button>
     </header>
-    <EvidenceView v-if="target && connection" variant="web" :key="target.id" :task-id="target.id" :connection="connection"
+    <EvidenceView v-if="target && connection" :key="target.id" :task-id="target.id" :connection="connection"
       :revision="revision" :tab="target.tab" :anchor="target.anchor" :project-names="projectNames"
       :attention-count="selected?.attention_count" :approvals="taskApprovals" @approval="emit('approval', $event)"
       :actions-host="actions" :task-title="selected?.title" @updated="emit('updated')" @navigate="navigate" />

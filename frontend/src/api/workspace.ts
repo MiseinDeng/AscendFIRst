@@ -1,5 +1,4 @@
 import { createParser } from 'eventsource-parser';
-import { desktop } from '../platform/desktop';
 import { isWorkspaceId } from './ids';
 
 export interface WorkspaceModelSelection {
@@ -25,14 +24,6 @@ export interface SessionResponse {
   advanced_settings?: Record<string, unknown>;
 }
 
-export interface Bootstrap {
-  ready: boolean;
-  url?: string;
-  token?: string;
-  workspace_id?: string;
-  error?: string;
-}
-
 export interface Connection {
   id: string;
   name: string;
@@ -41,16 +32,6 @@ export interface Connection {
   eventEpoch?: string;
   eventCursor?: number;
   session?: SessionResponse;
-}
-
-export interface DesktopDiagnostics {
-  connected: boolean;
-  pid?: number;
-  log_path?: string;
-  state_dir?: string;
-  log_tail?: string;
-  last_error?: string;
-  active_count?: number;
 }
 
 export class WorkspaceError extends Error {
@@ -207,24 +188,15 @@ export async function readEventStream(connection: Connection, cursor: number, ep
   }
 }
 
-export async function connect(boot?: Bootstrap): Promise<Connection> {
-  let provisional: Connection | undefined;
-  if (desktop.available) {
-    const result = boot ?? await desktop.invoke<Bootstrap>('desktop_bootstrap');
-    if (!result.ready) throw new Error(result.error ?? '本地引擎尚未就绪。');
-    if (!result.url || !/^http:\/\/127\.0\.0\.1:\d{1,5}\/?$/.test(result.url) || !result.token || !isWorkspaceId(result.workspace_id)) {
-      throw new Error('本地引擎返回了无效的连接信息。');
-    }
-    provisional = { origin: new URL(result.url).origin, token: result.token, id: result.workspace_id, name: '' };
-  }
-  const session = await request<SessionResponse>('/session', provisional);
+export async function connect(): Promise<Connection> {
+  const session = await request<SessionResponse>('/session');
   const token = session.csrf_token || session.token;
-  if (!token || !isWorkspaceId(session.workspace_id) || (provisional && provisional.id !== session.workspace_id)
+  if (!token || !isWorkspaceId(session.workspace_id)
       || typeof session.event_epoch !== 'string' || !Number.isSafeInteger(session.event_cursor) || session.event_cursor < 0) {
     throw new Error('工作台会话无效，请重连。');
   }
   return {
-    origin: provisional?.origin ?? '', token, id: session.workspace_id,
+    origin: '', token, id: session.workspace_id,
     name: session.workspace_name || session.state_dir?.split(/[\\/]/).filter(Boolean).at(-1) || '工作区',
     eventEpoch: session.event_epoch, eventCursor: session.event_cursor, session,
   };

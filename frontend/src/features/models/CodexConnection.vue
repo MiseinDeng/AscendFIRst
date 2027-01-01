@@ -147,7 +147,7 @@ watch(() => props.connection, (_connection, _previous, cleanup) => {
     <p v-if="connected || canChooseMode" class="management-muted">
       {{ connected ? '规划器和编排器' : '接入后，规划器和编排器' }}可分别选用 Codex CLI<template
         v-if="connected && info?.model">（{{ info.model }}）</template>，相应的工单和临时协助内容将交给所选账号的 Codex 处理。
-      主聊和临时对话仍使用普通模型。Codex 自带的终端在隔离目录中运行，不能直接联网。保存改动和正式评测沿用工作台授权。
+      主对话和临时对话仍使用普通模型。Codex 自带的终端在隔离目录中运行，不能直接联网。保存改动和正式评测沿用工作台授权。
       工单环境命令按工作台的审批设置和目标权限执行。SSH 会临时传输委托草稿。本地和自定义启动器可能直接在运行工作台的电脑上执行，需单独批准。
     </p>
     <p v-if="status === 'pending'" class="management-muted">

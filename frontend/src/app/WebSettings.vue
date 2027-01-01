@@ -13,7 +13,7 @@ import type { RegisteredProject } from '../features/intake/intake';
 import WebIcon from './WebIcon.vue';
 
 const props = defineProps<{
-  connection?: Connection; preferences: Preferences; preferenceError: string; inFlight: boolean;
+  connection?: Connection; preferences: Preferences; inFlight: boolean;
   settingsRevision: number; materialRevision: number; workspaceRevision: number; projectId?: string;
   canUseProject?: boolean;
 }>();
@@ -233,20 +233,20 @@ defineExpose({ open });
           </div>
           <p v-else-if="!connection" class="management-empty" role="status">连接工作台后可使用此设置。</p>
           <WebProviders v-else-if="page === 'models'" ref="editor" :connection="connection" @updated="changed" />
-          <WorkspaceOverview v-else-if="page === 'projects'" ref="editor" web :connection="connection" :environment-revision="settingsRevision"
+          <WorkspaceOverview v-else-if="page === 'projects'" ref="editor" :connection="connection" :environment-revision="settingsRevision"
             :workspace-revision="workspaceRevision" :register-and-use="registerAndUse"
             @projects-changed="emit('projects')" @use-project="useProject" @ticket="id => { emit('refresh'); openWork(id); }" />
-          <KnowledgePanel v-else-if="page === 'knowledge'" ref="editor" web :connection="connection"
+          <KnowledgePanel v-else-if="page === 'knowledge'" ref="editor" :connection="connection"
             :revision="workspaceRevision + materialRevision" :project-id="projectId" @open-task="openWork" />
-          <SkillsPanel v-else-if="page === 'skills'" ref="editor" web :connection="connection" :revision="workspaceRevision" :initial-project="projectId" />
+          <SkillsPanel v-else-if="page === 'skills'" ref="editor" :connection="connection" :revision="workspaceRevision" :initial-project="projectId" />
           <template v-else>
             <section v-if="page === 'advanced'" class="management web-settings-connection">
               <dl class="management-facts"><dt>工作区</dt><dd>{{ connection.name }}</dd>
                 <dt>工作台</dt><dd><span class="web-settings-dot"></span>已连接</dd></dl>
             </section>
-            <SettingsPanel ref="editor" :key="page" :web-page="page" :connection="connection" :revision="settingsRevision" error="" @updated="changed" />
+            <SettingsPanel ref="editor" :key="page" :web-page="page" :connection="connection" :revision="settingsRevision" @updated="changed" />
           </template>
-          <p v-if="error || (page === 'general' && preferenceError)" class="error" role="alert">{{ error || preferenceError }}</p>
+          <p v-if="error" class="error" role="alert">{{ error }}</p>
         </section>
       </div>
     </div>

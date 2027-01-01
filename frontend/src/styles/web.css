@@ -1,4 +1,3 @@
-/* The Web shell owns the PC palette. Native window material and layout stay separate. */
 :root[data-shell="web"] {
   --brand-red: var(--ascendfirst-red);
   --accent: var(--brand-red);
@@ -167,7 +166,6 @@
 .web-feedback[role=alert], .web-entry > .web-note[role=alert] { color: var(--error); }
 .web-note.error { color: var(--error); }
 .web-turn, .web-turn p { display: flex; align-items: center; gap: .55rem; }
-.dock > .web-turn { flex: none; justify-content: space-between; min-height: 2.5rem; padding: 0 .4rem .28rem; }
 .web-tail { flex: none; height: 2.1rem; display: flex; align-items: center; }
 .web-tail .web-turn { min-width: 0; padding-inline: .4rem; }
 .web-turn p { flex-wrap: wrap; row-gap: 0; margin: 0; }
@@ -222,7 +220,6 @@
   background: var(--accent); opacity: .78;
 }
 .messages > .web-process { padding-inline: 9px; }
-.messages > .web-process + .message.assistant { margin-top: calc(.6rem - var(--reading-gap)); }
 .web-latest { margin-inline: auto; }
 .web-latest button { display: flex; align-items: center; gap: .32rem; color: var(--muted); padding: .3rem .7rem; }
 .web-entry { position: relative; flex: none; }

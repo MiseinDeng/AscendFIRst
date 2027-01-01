@@ -6,7 +6,7 @@ import { isAbsolutePath, listProjects, type RegisteredProject } from '../intake/
 import { skillsPath, type SkillPackage } from './skills';
 import '../models/management.css';
 
-const props = defineProps<{ connection: Connection; web?: boolean; revision?: number; initialProject?: string }>();
+const props = defineProps<{ connection: Connection; revision?: number; initialProject?: string }>();
 const projects = ref<RegisteredProject[]>([]);
 const projectId = ref('');
 const skills = ref<SkillPackage[]>([]);
@@ -54,7 +54,7 @@ async function load(signal: AbortSignal) {
 async function loadProjects(signal: AbortSignal) {
   const registered = await listProjects(props.connection, signal);
   signal.throwIfAborted();
-  projects.value = registered.projects.filter(item => !props.web || !item.archived && isWorkspaceId(item.id));
+  projects.value = registered.projects.filter(item => !item.archived && isWorkspaceId(item.id));
   if (projectId.value && !projects.value.some(item => item.id === projectId.value && !item.archived)) {
     projectId.value = '';
     preview.value = undefined;
@@ -78,7 +78,7 @@ watch(() => props.connection, () => {
   loaded.value = false;
   skills.value = [];
   projects.value = [];
-  projectId.value = props.web && isWorkspaceId(props.initialProject) ? props.initialProject : '';
+  projectId.value = isWorkspaceId(props.initialProject) ? props.initialProject : '';
   preview.value = undefined;
   reload();
 }, { immediate: true });
@@ -93,10 +93,8 @@ function reload() {
 
 function changeProject() {
   preview.value = undefined;
-  if (props.web) {
-    loaded.value = false;
-    skills.value = [];
-  }
+  loaded.value = false;
+  skills.value = [];
   void update('正在读取技能…', load);
 }
 
@@ -111,7 +109,7 @@ function add() {
 }
 
 function change(skill: SkillPackage, operation: 'toggle' | 'delete') {
-  if (props.web && operation === 'delete' && !window.confirm(`从工作区移除“${skill.name || 'SKILL.md'}”？原始文件会保留。`)) return;
+  if (operation === 'delete' && !window.confirm(`从工作区移除“${skill.name || 'SKILL.md'}”？原始文件会保留。`)) return;
   void update(operation === 'toggle' ? '正在调整启用状态…' : '正在移除 Skill…', async signal => {
     const itemPath = skillsPath + '/' + encodeURIComponent(skill.id);
     if (operation === 'toggle') await request(itemPath + '/toggle' + projectQuery(), props.connection, { enabled: !skill.enabled }, { signal });
@@ -140,11 +138,6 @@ defineExpose({ hasUnsavedChanges: () => !!path.value, isSaving: () => saving.val
 
 <template>
   <div class="management">
-    <form v-if="!web" class="management-card" @submit.prevent="add">
-      <h3>登记 Skill</h3>
-      <label class="management-stack">SKILL.md 或技能目录绝对路径<input v-model="path" :disabled="web && saving" required></label>
-      <div class="management-actions"><button class="secondary" :disabled="!!status">登记</button></div>
-    </form>
     <div class="management-section-head">
       <label class="management-stack">可用范围
         <select v-model="projectId" :disabled="!!status" @change="changeProject">
@@ -154,7 +147,7 @@ defineExpose({ hasUnsavedChanges: () => !!path.value, isSaving: () => saving.val
     </div>
     <p v-if="status || notice" role="status">{{ status || notice }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <div v-if="web && !loaded && error" class="management-actions">
+    <div v-if="!loaded && error" class="management-actions">
       <button type="button" class="secondary" :disabled="!!status" @click="reload">重新读取技能</button>
     </div>
     <p v-if="!skills.length && loaded && !status" class="management-empty">当前范围没有可用的技能。</p>
@@ -178,7 +171,7 @@ defineExpose({ hasUnsavedChanges: () => !!path.value, isSaving: () => saving.val
         <pre v-if="preview?.id === skill.id">{{ preview.content }}</pre>
       </li>
     </ul>
-    <form v-if="web" class="management-card" @submit.prevent="add">
+    <form class="management-card" @submit.prevent="add">
       <h3>登记技能</h3>
       <label class="management-stack">工作台上的 SKILL.md 或技能目录<input v-model="path" :disabled="saving"
         spellcheck="false" autocomplete="off" placeholder="输入绝对路径" required></label>

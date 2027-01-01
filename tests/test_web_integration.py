@@ -1,4 +1,4 @@
-"""Stage 5 acceptance on the published Vue assets and a real loopback workspace."""
+"""Web workbench integration against published assets and a real loopback workspace."""
 
 import hashlib
 import http.client
@@ -23,18 +23,10 @@ from ascendfirst.store import encode, new_id, now
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WEB = ROOT / "web"
 SOURCE = ROOT / "frontend" / "src"
-TAURI = ROOT / "desktop" / "src-tauri"
-EVE_SHA256 = {
-    "app.js": "e50ce00bb7854300d59339244f644341c45b026d8c8248dd002770d71e24ccc2",
-    "index.html": "f03d2a5d8ba01795246d70911255f5962db11fc9766c10c613d38b5c45383b7e",
-    "project-intake.js": "99384e5fe78803fdda04bb20b4b864968905b8768ce8747df2a3514811212e3c",
-    "style.css": "6d67ec5441a83ebbf6983583ee78cd6163d07a60f710caf5a404645dd14eb022",
-}
 
 
-class FrontendDesktopIntegration(unittest.TestCase):
+class WebWorkbenchIntegration(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -137,7 +129,7 @@ class FrontendDesktopIntegration(unittest.TestCase):
                     (run_ids[0], run_ids[2], task["id"]))
         return task["id"]
 
-    def seed_workbench_assessment(self, *, web=False):
+    def seed_workbench_assessment(self):
         contract = {"writable": ["example.py"], "stages": {"verify": ["fixture"]},
                     "metrics": [{"name": "latency", "unit": "us", "direction": "min"}],
                     "target": {"type": "ssh", "host": "fixture-a", "python": "/opt/original/bin/python",
@@ -145,34 +137,11 @@ class FrontendDesktopIntegration(unittest.TestCase):
                                "env": {"AF_NPU_ARCH": "fixture", "AF_CANN_SET_ENV": "/opt/original/env.sh"}}}
         ProjectContract.from_dict(contract, root=self.project).save()
         project = self.runtime.store.save_project({"root": str(self.project)})
-        same_target, _ = self.http("POST", "/api/targets", {"name": "Same test host", "type": "ssh", "host": "fixture-a"})
-        new_target, _ = self.http("POST", "/api/targets", {"name": "Other test host", "type": "ssh", "host": "fixture-b",
-                                                           "python": "/opt/other/bin/python", "env": {"AF_CANN_HOME": "/opt/other"}})
-        obj = self.runtime.store.put_object(b"print(7)\n")
-        manifest = {"source": {"example.py": {"hash": obj["hash"], "mode": 0o644}}, "artifacts": [], "contract_digest": "a" * 64}
-        evidence = {"verified": True, "metrics": {"latency": 94}}
-
-        def completed_work(name, status, criteria, *, project_contract=contract, budget=None):
-            ticket = self.runtime.store.create_ticket(project["id"], name, {
-                "contract": project_contract, "criteria": criteria, "continue_research": status == "completed",
-                **({"execution_grant": {"budget_grant": budget}} if budget else {}),
-            }, status=status)
-            ticket_id = ticket["id"]
-            with self.runtime.store.transaction() as db:
-                run_id = new_id()
-                db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
-                    run_id, ticket_id, ticket["attempt_no"], None, None, source_identity(manifest["source"]), "b" * 64,
-                    VERIFIED, 1, encode(manifest), encode(evidence), now(),
-                ))
-                db.execute("UPDATE tickets SET baseline_run_id=?,champion_run_id=? WHERE id=?", (run_id, run_id, ticket_id))
-            return ticket_id
-
         objectives = {
             "latency": {"metric": "latency", "op": "improve_percent", "value": 10, "unit": "%"},
             "review": {"requirement": "保持既有接口"}, "verified": {"op": "verified"},
         }
-        ticket_id = (self.seed_web_versions(project["id"], "Frontend assessment ticket", objectives, contract)
-                     if web else completed_work("Frontend assessment ticket", "completed", objectives))
+        ticket_id = self.seed_web_versions(project["id"], "Frontend assessment ticket", objectives, contract)
         planner_usage = usage_totals([{"input_tokens": 100, "output_tokens": 17, "cache_read_input_tokens": 10}, {}])
         coder_usage = usage_totals([{}, {"input_tokens": 900, "cache_read_input_tokens": 450}])
         progress = {"model_calls": 4, "model_usage": {
@@ -180,59 +149,6 @@ class FrontendDesktopIntegration(unittest.TestCase):
             "ticket_coder": {**coder_usage, "logical_calls": 2, "http_attempts": 2},
         }}
         self.runtime.store.write("UPDATE cycles SET progress=? WHERE ticket_id=?", (encode(progress), ticket_id))
-        sample_metric = "同向配对时延"
-        blocked_contract = {**contract, "metrics": [*contract["metrics"], {"name": sample_metric, "unit": "us", "direction": "min"}]}
-        cases = {"blocked": completed_work("Frontend blocked freeze fixture", "blocked", {
-            "verified": {"op": "verified"}, "fixture-small-sample": {"metric": sample_metric, "op": "improve_percent", "value": 10},
-        }, project_contract=blocked_contract)}
-        cases.update({status: completed_work(f"Frontend {status} freeze fixture", status, {"verified": {"op": "verified"}})
-                      for status in ("failed", "paused", "stopped")})
-        cases["stopped-with-champion"] = completed_work("Frontend stopped-with-champion freeze fixture", "stopped",
-            {"verified": {"op": "verified"}}, budget={"max_seconds": 36 * 3600, "max_model_calls": 240})
-        draft = self.runtime.store.state_dir / "tickets" / cases["blocked"] / "attempts" / "1" / "draft"
-        draft.mkdir(parents=True)
-        (draft / "example.py").write_text("# retained local draft\n", encoding="utf-8")
-        self.runtime.store.write("UPDATE cycles SET plan=? WHERE ticket_id=?", (encode({"steps": ["Inspect failure"]}), cases["blocked"]))
-        self.runtime.store.write("UPDATE tickets SET champion_run_id=NULL WHERE id=?", (cases["stopped"],))
-        failures = {
-            "blocked": {"status": "environment_unavailable", "verified": False, "preparation": {
-                "status": "failed", "step": "install", "category": "network_unavailable", "packages": ["fixture==1"],
-                "attempts": [{"source": "pypi", "step": "install", "category": "network_unavailable", "status": "failed"}],
-                "error": "Package download timed out.",
-            }},
-            "failed": {"status": "cleanup_unknown", "verified": False, "failed_side": "reference",
-                       "stages": [{"name": "verify", "exit_code": 9}],
-                       "error": "Cleanup receipt missing. " + "Pending process state. " * 14 + "Cleanup tail marker."},
-        }
-        log = self.runtime.store.put_object(b"Begin stage log\n" + b"." * 2600 + b"End stage log")
-        changed = self.runtime.store.put_object(b"print(8)\n")
-        source = {"example.py": {"hash": changed["hash"], "mode": 0}}
-        blocked = self.runtime.store.ticket(cases["blocked"])
-        baseline_id, winner_id = blocked["baseline_run_id"], new_id()
-        observed = {"verified": True, "comparison_context": {"measurement": "matching fixture conditions"}}
-        baseline = {**observed, "metrics": {**evidence["metrics"], sample_metric: 1000}}
-        paired = {"reference_run_id": baseline_id, "samples": [
-            {"order": order, "a": baseline, "b": {**observed, "metrics": {sample_metric: value}}}
-            for order, value in (("AB", 888), ("BA", 866))
-        ]}
-        winner = {**observed, "metrics": {**evidence["metrics"], sample_metric: 877}, "paired": paired}
-        with self.runtime.store.transaction() as db:
-            db.execute("UPDATE runs SET result=? WHERE id=?", (encode(baseline), baseline_id))
-            db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
-                winner_id, blocked["id"], blocked["attempt_no"], baseline_id, baseline_id, source_identity(source), "e" * 64,
-                VERIFIED, 4, encode({**manifest, "source": source}), encode(winner), now(),
-            ))
-            db.execute("UPDATE tickets SET champion_run_id=? WHERE id=?", (winner_id, blocked["id"]))
-            for status, failure in failures.items():
-                snapshot = {}
-                if status == "failed":
-                    snapshot = {"source": source, "diff": "-print(7)\n+print(8)\n",
-                                "artifacts": [{"sample": 1, "stage": "verify", "name": "stderr.log", **log}]}
-                db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
-                    new_id(), cases[status], 1, None, None, source_identity(source), "d" * 64,
-                    failure["status"], 1, encode(snapshot), encode(failure), now(),
-                ))
-        self.runtime.steer_ticket(cases["paused"], "只核对独立校验结果。", {"criteria": {"verified": {"op": "verified"}}})
         inline_root = self.scratch / "inline fixture"
         inline_root.mkdir()
         (inline_root / "kernel.asc").write_text("fixture source\n", encoding="utf-8")
@@ -249,13 +165,6 @@ class FrontendDesktopIntegration(unittest.TestCase):
 
         def complete(messages, *args, **kwargs):
             latest = messages[-1] if messages else {}
-            if latest.get("role") == "user" and latest.get("content") == "Fixture refine assessment":
-                return {"role": "assistant", "content": "", "tool_calls": [{"id": "fixture-revision", "name": "steer_ticket",
-                    "arguments": {"ticket_id": ticket_id, "approval_reason": "请确认更新验收目标并在达标后收尾。",
-                                  "changes": {"continue_research": False, "criteria": {
-                        "latency": {"metric": "latency", "op": "improve_percent", "value": 15, "unit": "%"}, "review": None,
-                        "verified": {"op": "verified"},
-                    }}}}]}
             purpose = kwargs.get("purpose")
             if purpose == "main_chat" and latest.get("role") == "user" and latest.get("content") == "Fixture inspect inline approval":
                 inline_purposes.append(purpose)
@@ -294,7 +203,7 @@ class FrontendDesktopIntegration(unittest.TestCase):
                  base + "/API/ascendcopapi/index.html": b'<a href="GetBlockIdx.html">GetBlockIdx</a>',
                  base + "/API/ascendcopapi/GetBlockIdx.html": b'<h1>GetBlockIdx</h1><p>Original official fixture.</p>'}
         self.runtime.knowledge.official.fetch = pages.__getitem__
-        return [ticket_id, project["id"], same_target["id"], new_target["id"], encode(cases), approval["id"]]
+        return ticket_id, approval["id"]
 
     def seed_workbench_handoff(self):
         root = self.scratch / "handoff fixture"
@@ -644,13 +553,17 @@ class FrontendDesktopIntegration(unittest.TestCase):
         self.enterContext(patch.object(self.runtime.providers, "complete", new=complete))
 
     def test_e01_published_assets_and_session_are_served(self):
-        html, _ = self.http("GET", "/", raw=True)
-        bundle, _ = self.http("GET", "/app.js", raw=True)
-        self.assertEqual(html, (self.server.web_dir / "index.html").read_bytes())
-        self.assertEqual(bundle, (self.server.web_dir / "app.js").read_bytes())
+        assets = {}
+        for path, filename in (("/", "index.html"), ("/app.js", "app.js"), ("/style.css", "style.css")):
+            assets[filename], _ = self.http("GET", path, raw=True)
+            self.assertTrue(assets[filename], path)
+            self.assertEqual(assets[filename], (self.server.web_dir / filename).read_bytes())
+        html, bundle = assets["index.html"], assets["app.js"]
         self.assertIn(b'src="./app.js"', html)
         self.assertIn(b'href="./style.css"', html)
         self.assertNotIn(b"/eve/", html)
+        self.assertNotIn(b"__TAURI", bundle)
+        self.assertNotIn(b"desktop_bootstrap", bundle)
         for route in (b"/session", b"/chat/messages", b"/approvals", b"/tickets", b"/projects", b"/events"):
             self.assertIn(route, bundle, route)
         forbidden = ("/api/chat", "/chat/changes", "/chat/turns", "/chat/proposals", "/chat/attention",
@@ -661,6 +574,11 @@ class FrontendDesktopIntegration(unittest.TestCase):
         self.assertNotRegex((SOURCE / "app" / "App.vue").read_text(encoding="utf-8"), r"features/episodes|/eve/")
         self.assertTrue(self.session["workspace_id"])
         self.assertEqual(self.session["event_epoch"], self.runtime.events.epoch)
+
+    def test_classic_eve_assets_are_unavailable(self):
+        for path in ("/eve/", "/eve/app.js"):
+            with self.subTest(path=path):
+                self.http("GET", path, status=404)
 
     def test_e02_uuid_can_be_listed_read_and_used_as_delivery_path(self):
         ticket_id, delivery_id, digest = self.seed_delivery()
@@ -674,8 +592,6 @@ class FrontendDesktopIntegration(unittest.TestCase):
                      "features/knowledge/knowledge.ts", "app/App.vue"):
             self.assertNotRegex((SOURCE / path).read_text(encoding="utf-8"), r"[TJ]-\[0-9a-f\]\{16\}")
         self.assertIn("^[0-9a-f]{32}$", (SOURCE / "api/ids.ts").read_text(encoding="utf-8"))
-        toast = (TAURI / "src/windows_native.rs").read_text(encoding="utf-8")
-        self.assertNotRegex(toast, r"""(?:strip_prefix|starts_with)\("T-"\)""")
 
     def test_e03_ring_overflow_and_epoch_drift_signal_authoritative_reload(self):
         self.runtime.events = EventHub(capacity=2)
@@ -752,85 +668,62 @@ class FrontendDesktopIntegration(unittest.TestCase):
         self.assertFalse(self.runtime.store.query("SELECT 1 FROM messages"))
         self.assertFalse(self.runtime.store.query("SELECT 1 FROM fragments"))
 
-    def test_e07_download_bytes_match_record_etag_and_cross_origin_headers(self):
+    def test_e07_same_origin_download_bytes_match_record_and_etag(self):
         ticket_id, delivery_id, expected = self.seed_delivery()
         detail, _ = self.http("GET", f"/api/tickets/{ticket_id}")
         for path in (f"/deliveries/{delivery_id}", "/delivery"):
             data, headers = self.http("GET", f"/api/tickets/{ticket_id}{path}", raw=True,
-                                      headers={"Origin": "http://tauri.localhost"})
+                                      headers={"Origin": self.server.url})
             self.assertEqual(headers["Content-Type"], "application/zip")
             self.assertEqual(headers["ETag"], f'"{expected}"')
-            self.assertEqual(headers["Access-Control-Allow-Origin"], "http://tauri.localhost")
-            self.assertTrue({"ETag", "Content-Disposition", "Content-Range"}
-                            <= set(map(str.strip, headers["Access-Control-Expose-Headers"].split(","))))
+            self.assertEqual(headers["Content-Disposition"], 'attachment; filename="delivery.zip"')
+            self.assertIsNone(headers["Access-Control-Allow-Origin"])
             self.assertEqual(hashlib.sha256(data).hexdigest(), detail["last_delivery"]["digest"])
 
-    def test_e08_shell_evidence_paths_use_tickets_and_check_confinement(self):
-        lib = (TAURI / "src/lib.rs").read_text(encoding="utf-8")
-        evidence_path = lib.partition("fn task_data_path(")[2].partition("\nfn ")[0]
-        self.assertIn('.join("tickets")', evidence_path)
-        self.assertNotIn('.join("tasks")', evidence_path)
-        self.assertIn("fs::canonicalize(", lib)
-        self.assertIn("canonical_local_path(&task.join(relative))", evidence_path)
-        self.assertIn(".starts_with(", evidence_path)
+    def test_retired_tauri_origins_are_rejected(self):
+        for origin in ("http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"):
+            with self.subTest(origin=origin):
+                _, headers = self.http("GET", "/api/session", status=403, headers={"Origin": origin})
+                self.assertIsNone(headers["Access-Control-Allow-Origin"])
 
-    def test_e09_explicit_python_then_314_is_prioritized(self):
-        rust = (TAURI / "src/lib.rs").read_text(encoding="utf-8")
+    def test_windows_web_launcher_prioritizes_explicit_python_then_314(self):
         launcher = (ROOT / "tools/windows/Launcher.cs").read_text(encoding="utf-8-sig")
-        for source in (rust, launcher):
-            explicit = source.index("ASCENDFIRST_PYTHON")
-            version_314 = re.search(r"Python314|3\.14", source[explicit:], re.I)
-            earlier = re.search(r"Python31[123]|3\.1[123]", source[explicit:], re.I)
-            self.assertIsNotNone(version_314)
-            self.assertIsNotNone(earlier)
-            self.assertLess(version_314.start(), earlier.start())
-
-    def test_e10_shell_embeds_the_build_and_eve_bytes_stay_identical(self):
-        spec = json.loads((TAURI / "tauri.conf.json").read_text(encoding="utf-8"))
-        assets = (TAURI / spec["build"]["frontendDist"]).resolve()
-        self.assertEqual(assets, WEB)
-        for asset in ("index.html", "app.js", "style.css"):
-            self.assertGreater((assets / asset).stat().st_size, 0)
-        eve = assets / "eve"
-        hashes = {path.relative_to(eve).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-                  for path in eve.rglob("*") if path.is_file()}
-        self.assertEqual(hashes, EVE_SHA256)
+        candidates = launcher[launcher.index("ASCENDFIRST_PYTHON"):]
+        version_314 = re.search(r"Python314|3\.14", candidates, re.I)
+        earlier = re.search(r"Python31[123]|3\.1[123]", candidates, re.I)
+        self.assertIsNotNone(version_314)
+        self.assertIsNotNone(earlier)
+        self.assertLess(version_314.start(), earlier.start())
 
 
-def run_browser(shell):
-    case = FrontendDesktopIntegration("test_e01_published_assets_and_session_are_served")
+def run_browser():
+    case = WebWorkbenchIntegration("test_e01_published_assets_and_session_are_served")
     case.setUp()
     try:
         # The policy revision is part of a pending approval's frozen authorization.
-        if shell == "web":
-            policy = case.runtime.actions.policy()
-            case.runtime.actions.set_policy(policy["mode"], policy["roots"], policy["mounts"],
-                                            {**policy["budget_grant"], "max_seconds": 36 * 3600},
-                                            expected_version=policy["revision"])
+        policy = case.runtime.actions.policy()
+        case.runtime.actions.set_policy(policy["mode"], policy["roots"], policy["mounts"],
+                                        {**policy["budget_grant"], "max_seconds": 36 * 3600},
+                                        expected_version=policy["revision"])
         ticket_id, delivery_id, digest = case.seed_delivery()
         args = [case.server.url, ticket_id, delivery_id, digest]
-        root = {"root": str(case.project)}
-        objective_fixture = case.seed_workbench_assessment(web=shell == "web")
-        approval = case.runtime.request_approval("run_command", {**root, "command": "echo fixture"})
+        assessment_ticket, inline_approval = case.seed_workbench_assessment()
+        approval = case.runtime.request_approval("run_command", {"root": str(case.project), "command": "echo fixture"})
         handoff_project = case.seed_workbench_handoff()
-        browser_args = [*args, approval["id"], approval["digest"], *objective_fixture, handoff_project]
-        if shell == "desktop":
-            case.seed_browser_operations()
-            subprocess.run(["node", str(ROOT / "tests/stage5_client.mjs"), *args, case.session["csrf_token"]],
-                           check=True, cwd=ROOT, timeout=20)
-            browser_args.append(encode({"ready": True, "url": case.server.url, "token": case.session["csrf_token"],
-                                        "workspace_id": case.session["workspace_id"]}))
-        else:
-            # The browser requires a default model. Provider completions above are fixtures.
-            case.runtime.save_model({"id": "browser-fixture", "model": "fixture", "name": "Browser fixture",
-                                     "base_url": case.server.url, "default": True})
-            case.runtime.save_model({"id": "browser-worker", "model": "worker", "name": "Background model",
-                                     "base_url": case.server.url})
-            case.seed_browser_reply(handoff_project, ticket_id, delivery_id)
-            case.seed_browser_streaming_reply()
-            case.seed_workspace_approval_history()
-            case.seed_browser_operations()
-            case.seed_web_decisions()
+        browser_args = [*args, approval["id"], approval["digest"], assessment_ticket, inline_approval, handoff_project]
+
+        # The browser requires a default model. Provider completions above are fixtures.
+        case.runtime.save_model({"id": "browser-fixture", "model": "fixture", "name": "Browser fixture",
+                                 "base_url": case.server.url, "default": True})
+        case.runtime.save_model({"id": "browser-worker", "model": "worker", "name": "Background model",
+                                 "base_url": case.server.url})
+        case.seed_browser_reply(handoff_project, ticket_id, delivery_id)
+        case.seed_browser_streaming_reply()
+        case.seed_workspace_approval_history()
+        case.seed_browser_operations()
+        case.seed_web_decisions()
+        subprocess.run(["node", str(ROOT / "tests/stage5_client.mjs"), *args, case.session["csrf_token"]],
+                       check=True, cwd=ROOT, timeout=20)
         subprocess.run(["node", str(ROOT / "tests/stage5_browser.mjs"), *browser_args],
                        check=True, cwd=ROOT, timeout=125)
     finally:
@@ -839,10 +732,8 @@ def run_browser(shell):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--browser"]:
-        shells = sys.argv[2:] or ("desktop", "web")
-        if len(shells) > 2 or any(shell not in ("desktop", "web") for shell in shells):
-            sys.exit("Usage: python -m tests.test_frontend_desktop_integration --browser [desktop|web]")
-        for shell in shells:
-            run_browser(shell)
+        if sys.argv[2:] not in ([], ["web"]):
+            sys.exit(f"Usage: python -m tests.{Path(__file__).stem} --browser [web]")
+        run_browser()
     else:
         unittest.main()

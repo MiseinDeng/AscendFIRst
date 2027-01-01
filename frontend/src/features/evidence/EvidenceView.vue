@@ -3,7 +3,7 @@ import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { applyWorkActivity, workUpdates, type AssignmentUpdate } from './workActivity';
 import { isWorkspaceId } from '../../api/ids';
 import WebIcon from '../../app/WebIcon.vue';
-import { copy } from '../../platform/context-menu';
+import { copy } from '../../platform/clipboard';
 import { messageFor, request, WorkspaceError, type Connection } from '../../api/workspace';
 import { downloadDelivery, downloadRunSource, fetchVerifiedChampion, saveDownload, ticketDeliveryReference } from './download';
 import AssessmentSummary from './AssessmentSummary.vue';
@@ -26,19 +26,15 @@ import { assessmentLabels, budgetLabels, continuousResearchLabel, criterionText,
   type TicketBudget, type TicketDetail, type TicketRun } from './ticket';
 
 const props = defineProps<{ connection: Connection; taskId: string; tab?: string; anchor?: string; revision?: number;
-  variant?: 'desktop' | 'web'; projectNames?: Record<string, string>; attentionCount?: number; approvals?: Approval[];
+  projectNames?: Record<string, string>; attentionCount?: number; approvals?: Approval[];
   actionsHost?: HTMLElement; taskTitle?: string }>();
-const emit = defineEmits<{ navigate: [target: { id: string; tab?: string; anchor?: string }]; updated: []; revise: [];
+const emit = defineEmits<{ navigate: [target: { id: string; tab?: string; anchor?: string }]; updated: [];
   approval: [item: Approval] }>();
-const desktopTabs = [{ id: 'overview', label: '概览' }, { id: 'evidence', label: '证据' },
-  { id: 'lineage', label: '谱系' }, { id: 'audit', label: '审计' }] as const;
-const webTabs = [{ id: 'overview', label: '工单详情' }, { id: 'changes', label: '文件改动' },
+const tabs = [{ id: 'overview', label: '工单详情' }, { id: 'changes', label: '文件改动' },
   { id: 'evidence', label: '评测详情' }, { id: 'history', label: '研发记录' }] as const;
-const isWeb = computed(() => props.variant === 'web');
-const tabs = computed(() => isWeb.value ? webTabs : desktopTabs);
 const selected = computed(() => {
-  const requested = props.tab === 'lineage' && isWeb.value ? 'changes' : props.tab === 'audit' && isWeb.value ? 'history' : props.tab;
-  return tabs.value.find(tab => tab.id === requested)?.id ?? 'overview';
+  const requested = props.tab === 'lineage' ? 'changes' : props.tab === 'audit' ? 'history' : props.tab;
+  return tabs.find(tab => tab.id === requested)?.id ?? 'overview';
 });
 const view = ref<HTMLElement>();
 const ticketIdText = ref<HTMLElement>();
@@ -63,8 +59,6 @@ const readError = ref('');
 const writeError = ref('');
 const error = computed(() => writeError.value || readError.value);
 const notice = ref('');
-const message = ref('');
-const replanReason = ref('');
 const showReplan = ref(false);
 const replanSnapshot = ref<{ version: number; status: string }>();
 const replanChanged = computed(() => !!task.value && !!replanSnapshot.value &&
@@ -88,7 +82,7 @@ const deadlineExtensionHours = ref<number | string>('');
 const confirmStop = ref(false);
 const confirmRestart = ref(false);
 const projectName = computed(() => task.value ? props.projectNames?.[task.value.project_id] : undefined);
-const operationsDisabled = computed(() => !!busy.value || (isWeb.value && (loading.value || !!writeReadback.value)));
+const operationsDisabled = computed(() => !!busy.value || loading.value || !!writeReadback.value);
 const statusNotice = computed(() => {
   if (writeReadback.value === 'conflict') return loading.value ? '工单状态已变化，正在重新读取。' : '工单状态已变化，重新读取后可以继续操作。';
   if (writeReadback.value === 'unconfirmed') return loading.value ? '操作结果待确认，正在重新读取工单。' : '操作结果待确认，重新读取工单后核对结果。';
@@ -97,13 +91,7 @@ const statusNotice = computed(() => {
 let pending: AbortController | undefined;
 let stopped = false;
 
-const canResumeDraft = computed(() => {
-  const current = task.value;
-  return current?.can_resume_draft === true || (current?.status === 'paused' && current.can_resume_draft === undefined);
-});
-const canQueueBeforeStart = computed(() => task.value?.status === 'paused' && task.value.consumed.cycles === 0);
-const resumeLabel = computed(() => isWeb.value ? webResumeLabel(task.value)
-  : canResumeDraft.value ? (canQueueBeforeStart.value ? '继续排队' : '继续当前草稿') : undefined);
+const resumeLabel = computed(() => webResumeLabel(task.value));
 const retrySource = computed(() => task.value?.champion_run_id ? '冠军' : task.value?.baseline_run_id ? '基线' : '原始版本');
 const controls = computed(() => {
   const status = task.value?.status;
@@ -127,7 +115,7 @@ const overviewSummary = computed(() => {
   const summary = task.value?.summary;
   if (task.value?.wait_reason === 'work_approval' && summary === '等待命令授权，其他已委托的工作已完成。') return undefined;
   if (summary && summary === task.value?.stop_reason) return undefined;
-  if (isWeb.value && summary?.trim() === task.value?.goal?.trim()) return undefined;
+  if (summary?.trim() === task.value?.goal?.trim()) return undefined;
   return summary && failedRun.value ? shortEvidence(summary) : summary;
 });
 const overviewReason = computed(() => {
@@ -137,7 +125,7 @@ const overviewReason = computed(() => {
 });
 const summaryPreview = computed(() => {
   const summary = overviewSummary.value;
-  if (!isWeb.value || !summary) return '';
+  if (!summary) return '';
   const excerpt = summary.trim().split(/\r\n|\n|\r/, 4).slice(0, 3).join('\n').trimEnd();
   const characters = Array.from(excerpt);
   if (characters.length <= 220 && excerpt === summary.trim()) return '';
@@ -157,7 +145,7 @@ const previousMet = computed(() => deliveries.value.find(item => item.manifest?.
 const primaryDelivery = computed(() => lastMet.value ?? deliveries.value[0]);
 const secondaryDeliveries = computed(() => deliveries.value.filter(item => item.id !== primaryDelivery.value?.id));
 const changeRuns = computed(() => [...(task.value?.runs ?? [])].reverse());
-const selectedRun = computed(() => isWeb.value && selected.value === 'evidence' && props.anchor?.startsWith('run-')
+const selectedRun = computed(() => selected.value === 'evidence' && props.anchor?.startsWith('run-')
   ? changeRuns.value.find(item => 'run-' + item.id === props.anchor) : undefined);
 const deliveryHistory = computed(() => selected.value === 'history' && props.anchor === 'deliveries');
 const historyKey = computed(() => deliveryHistory.value ? 'deliveries' : 'history');
@@ -171,7 +159,7 @@ let inspectedRecords = false;
 // Open one actionable failure on first inspection. An explicit run link, an
 // ongoing assessment or a user's own choice of record always takes precedence.
 watch([selected, () => props.anchor, task], ([tab, anchor, current]) => {
-  if (!isWeb.value || tab !== 'evidence' || anchor || inspectedRecords || !current ||
+  if (tab !== 'evidence' || anchor || inspectedRecords || !current ||
       ['queued', 'running'].includes(current.status)) return;
   const failures = changeRuns.value.filter(run => !run.verified && run.status !== 'running' &&
     run.diagnostic?.run_id === run.id);
@@ -181,24 +169,23 @@ watch([selected, () => props.anchor, task], ([tab, anchor, current]) => {
   }
 });
 function toggleRecord(id: string, event: Event) {
-  if (!isWeb.value || selectedRun.value) return;
+  if (selectedRun.value) return;
   inspectedRecords = true;
   if ((event.currentTarget as HTMLDetailsElement).open) openRecords.value.add(id);
   else openRecords.value.delete(id);
 }
 const screenTitle = computed(() => deliveryHistory.value ? '交付记录' : selectedRun.value ? (selectedRun.value.probe ? '临时试验' : '评测记录')
-  : webTabs.find(item => item.id === selected.value)?.label);
+  : tabs.find(item => item.id === selected.value)?.label);
 const recordCount = computed(() => {
   const trials = task.value?.runs?.filter(run => run.probe).length ?? 0;
   const measured = (task.value?.runs?.length ?? 0) - trials;
   return [measured && measured + ' 次评测', trials && trials + ' 次试验'].filter(Boolean).join(' · ');
 });
 const groups = computed(() => {
-  const entries = isWeb.value ? evidenceGroups(selectedRun.value ? [selectedRun.value] : changeRuns.value)
-    : [{ label: '运行证据', runs: task.value?.runs ?? [], trials: false }];
+  const entries = evidenceGroups(selectedRun.value ? [selectedRun.value] : changeRuns.value);
   return entries.map(group => {
     const key = group.trials ? 'trials' as const : 'runs' as const;
-    const limit = isWeb.value ? limits.value[key] : group.runs.length;
+    const limit = limits.value[key];
     return { ...group, key, runs: group.runs.slice(0, limit), more: group.runs.length > limit };
   });
 });
@@ -208,7 +195,7 @@ const verifiedAssessment = computed(() => changeRuns.value.find(run => run.id ==
   && !run.probe && run.verified && run.status === 'independent_reference_verified'));
 const showAssessment = computed(() => {
   const assessment = task.value?.assessment;
-  if (!isWeb.value) return !!assessment;
+
   return !!task.value?.comparison_budget || !!assessment && (
     assessment.status !== 'unspecified' || !!assessment.evidence_run_id || !!assessment.baseline_run_id
     || !!assessment.champion_run_id || !!assessment.initial_run_id);
@@ -254,12 +241,12 @@ const ticking = computed(() => !!task.value?.timing && !task.value.timing.ended_
 const sinceReceipt = computed(() => ticking.value ? Math.max(0, (timingNow.value - timingReceived.value) / 1000) : 0);
 const elapsedTime = computed(() => {
   const timing = task.value?.timing;
-  if (!isWeb.value || typeof timing?.elapsed_seconds !== 'number') return '';
+  if (typeof timing?.elapsed_seconds !== 'number') return '';
   return (timing.ended_at ? '历时 ' : '已过 ') + durationText(timing.elapsed_seconds + sinceReceipt.value);
 });
 const runtimeTime = computed(() => {
   const remaining = task.value?.timing?.remaining_seconds;
-  return isWeb.value && typeof remaining === 'number' && ticking.value
+  return typeof remaining === 'number' && ticking.value
     ? '授权剩余 ' + durationText(remaining - sinceReceipt.value) : '';
 });
 const waitMessages = {
@@ -273,7 +260,7 @@ const waitMessages = {
 };
 const webNoNewEvidence = '暂时没有新材料可推进。定时检查只核对变化，无变化时不调用模型。';
 const waitReason = computed(() => task.value?.status === 'queued'
-  ? task.value.wait_reason ?? (!isWeb.value && task.value.wait_reason === undefined && task.value.retry_at ? 'model_unavailable' : undefined) : undefined);
+  ? task.value.wait_reason : undefined);
 const ordinaryDraftWaiting = computed(() => waitReason.value === 'no_new_evidence' && task.value?.assessment?.continue_research === false
   && task.value.cycles?.find(item => item.attempt_no === task.value?.attempt_no)?.progress?.resume_draft === true);
 const webPhase = computed(() => ticketLabel(task.value?.current_phase));
@@ -290,7 +277,7 @@ const authorizationExpired = computed(() => Date.parse(task.value?.timing?.deadl
 const waitingExpired = computed(() => !!waitReason.value && authorizationExpired.value);
 const runtimeHeading = computed(() => {
   const current = task.value;
-  if (!isWeb.value || !current) return '工单状态';
+  if (!current) return '工单状态';
   if (current.work_counts?.running || current.work_counts?.waiting || current.work_counts?.queued
     || (current.status === 'running' && current.current_phase && !['work', 'running'].includes(current.current_phase))
     || overviewSummary.value || overviewReason.value || stopReason.value
@@ -310,7 +297,7 @@ const workApprovals = computed(() => {
 const pendingWorkApprovals = computed(() => workApprovals.value.filter(item => item.status === 'pending').length);
 const otherPending = computed(() => Math.max(0, (props.attentionCount ?? 0) - pendingWorkApprovals.value));
 const overviewSections = computed(() => {
-  if (!isWeb.value) return ['progress', 'assessment', 'delivery'];
+
   return pendingWorkApprovals.value ? ['approvals', 'progress', 'delivery'] : ['progress', 'delivery', 'approvals'];
 });
 const unsetLimits = computed(() => task.value
@@ -319,7 +306,7 @@ const budgetFields = computed(() => (Object.keys(budgetLabels) as (keyof typeof 
   .filter(key => isBudgetValue(key, task.value?.budget[key])));
 const absoluteDeadline = computed(() => {
   const value = task.value?.budget.deadline_at;
-  return isWeb.value && isBudgetValue('deadline_at', value) ? value : undefined;
+  return isBudgetValue('deadline_at', value) ? value : undefined;
 });
 const canAddBudget = computed(() => !!task.value && !['queued', 'running'].includes(task.value.status)
   && (!!budgetFields.value.length || absoluteDeadline.value !== undefined));
@@ -339,12 +326,6 @@ function localTime(value?: string | null) {
 function usageWithLimit(value: number, limit?: number, unit = '', showUnset = false) {
   if (isBudgetCount(limit)) return `${counts.format(value)} / ${counts.format(limit)}${unit}`;
   return `${counts.format(value)}${unit}${showUnset ? '（未设上限）' : ''}`;
-}
-
-function runTitle(run: TicketRun) {
-  const role = run.probe ? '临时试验' : run.id === task.value?.champion_run_id ? '当前冠军'
-    : run.id === task.value?.baseline_run_id ? '基线' : run.id === task.value?.assessment?.evidence_run_id ? '验收证据' : '';
-  return [`第 ${run.attempt_no} 轮`, role, ticketLabel(run.status)].filter(Boolean).join(' · ');
 }
 
 function reportedTokens(usage: ModelUsageCounts, direction: 'input' | 'output') {
@@ -384,8 +365,8 @@ const projectedDeadline = computed(() => {
   const seconds = secondsFromHours(expandedHours.value);
   const approved = Date.parse(task.value?.timing?.approved_at ?? '');
   const durationDeadline = seconds !== undefined && Number.isFinite(approved) ? approved + seconds * 1000 : Infinity;
-  if (!isWeb.value && !Number.isFinite(durationDeadline)) return undefined;
-  const contractDeadline = isWeb.value ? expandedDeadline.value : task.value?.budget.deadline_at;
+
+  const contractDeadline = expandedDeadline.value;
   const deadline = new Date(Math.min(durationDeadline, (contractDeadline ?? Infinity) * 1000));
   return Number.isFinite(deadline.getTime()) ? deadline : undefined;
 });
@@ -398,7 +379,7 @@ const path = () => {
 
 function revealAnchor() {
   const anchor = props.anchor;
-  if (!anchor || (isWeb.value && shownAnchor === anchor)) return;
+  if (!anchor || shownAnchor === anchor) return;
   const element = anchor ? document.getElementById(anchor) : undefined;
   if (!element || !view.value?.contains(element)) return;
   shownAnchor = anchor;
@@ -423,7 +404,7 @@ function syncAssignments() {
 }
 const subscribeWork = inject(workUpdates, undefined);
 const leaveWork = subscribeWork?.(update => {
-  if (!isWeb.value || update.ticket !== props.taskId) return;
+  if (update.ticket !== props.taskId) return;
   if (loading.value) duringRead.set(update.id, update);
   const known = applyWorkActivity(task.value, update);
   // A new assignment or an exit can change counts. Coalesce the burst of
@@ -444,7 +425,7 @@ async function load() {
     const item = await request<TicketDetail>(path(), connection, undefined, { signal: current.signal });
     if (pending !== current || current.signal.aborted) return;
     if (item.id !== taskId) throw new Error('返回的工单与当前工单不符。');
-    if (isWeb.value && task.value && item.version < task.value.version) {
+    if (task.value && item.version < task.value.version) {
       if (writeReadback.value) throw new Error('读到旧版本，请重新读取工单。');
       return;
     }
@@ -487,24 +468,13 @@ function chooseCommand(operation: string) {
   });
 }
 function dismissReview(event: KeyboardEvent) {
-  if (!isWeb.value || event.isComposing || event.defaultPrevented || event.repeat) return;
+  if (event.isComposing || event.defaultPrevented || event.repeat) return;
   if (!confirmStop.value && !confirmRestart.value && !showBudget.value && !showReplan.value) return;
   event.preventDefault();
   confirmStop.value = confirmRestart.value = showReplan.value = showBudget.value = false;
   props.actionsHost?.querySelector<HTMLButtonElement>('.disclosure > button')?.focus({ preventScroll: true });
 }
 
-function tabKeyboard(event: KeyboardEvent) {
-  const visibleTabs = tabs.value;
-  const index = visibleTabs.findIndex(tab => tab.id === selected.value);
-  const next = event.key === 'ArrowRight' ? (index + 1) % visibleTabs.length
-    : event.key === 'ArrowLeft' ? (index + visibleTabs.length - 1) % visibleTabs.length
-      : event.key === 'Home' ? 0 : event.key === 'End' ? visibleTabs.length - 1 : -1;
-  if (next < 0) return;
-  event.preventDefault();
-  go(visibleTabs[next].id);
-  document.getElementById('task-tab-' + visibleTabs[next].id)?.focus();
-}
 
 async function act(label: string, job: () => Promise<void>, write = true) {
   if (busy.value || (write && operationsDisabled.value)) return;
@@ -517,7 +487,7 @@ async function act(label: string, job: () => Promise<void>, write = true) {
     if (stopped || props.taskId !== id || props.connection !== connection) return;
     const conflict = cause instanceof WorkspaceError && cause.status === 409;
     const uncertain = cause instanceof Error && (cause.name === 'TimeoutError' || cause instanceof TypeError || cause instanceof SyntaxError);
-    if (isWeb.value && write && (conflict || uncertain)) {
+    if (write && (conflict || uncertain)) {
       writeReadback.value = conflict ? 'conflict' : 'unconfirmed';
       if (label === 'budget') showBudget.value = false;
       if (label === 'replan' && uncertain) showReplan.value = false;
@@ -539,17 +509,17 @@ function toggleReplan() {
 
 function control(operation: string, reviewedVersion = replanSnapshot.value?.version) {
   if (operationsDisabled.value) return;
-  if (operation === 'replan' && isWeb.value && (!showReplan.value || !replanSnapshot.value ||
+  if (operation === 'replan' && (!showReplan.value || !replanSnapshot.value ||
       !Number.isSafeInteger(reviewedVersion) || task.value?.version !== reviewedVersion)) return;
-  if (isWeb.value && operation !== 'replan') showReplan.value = false;
-  if (isWeb.value && ['pause', 'resume', 'stop', 'restart'].includes(operation)
+  if (operation !== 'replan') showReplan.value = false;
+  if (['pause', 'resume', 'stop', 'restart'].includes(operation)
     && !controls.value.some(item => item.key === operation)) return;
   if (operation === 'stop' && !confirmStop.value) {
     confirmRestart.value = false;
     confirmStop.value = true;
     return;
   }
-  if (isWeb.value && operation === 'restart' && !confirmRestart.value) {
+  if (operation === 'restart' && !confirmRestart.value) {
     confirmStop.value = false;
     confirmRestart.value = true;
     return;
@@ -557,15 +527,13 @@ function control(operation: string, reviewedVersion = replanSnapshot.value?.vers
   confirmStop.value = confirmRestart.value = false;
   const { taskId, connection } = props;
   void act(operation, async () => {
-    const body = operation === 'steer' ? { message: message.value } : operation === 'replan'
-      ? { reason: replanReason.value, ...(isWeb.value ? { expected_version: reviewedVersion } : {}) } : {};
+    const body = operation === 'replan' ? { reason: '', expected_version: reviewedVersion } : {};
     await request(`${path()}/${operation}`, connection, body);
     if (stopped || props.taskId !== taskId || props.connection !== connection) return;
-    if (operation === 'steer') message.value = '';
-    if (operation === 'replan') { replanReason.value = ''; showReplan.value = false; }
+    if (operation === 'replan') showReplan.value = false;
     if (operation === 'distill') notice.value = '经验提炼已结束，可在长期记忆中查看。';
     await load();
-    if (isWeb.value && (stopped || props.taskId !== taskId || props.connection !== connection)) return;
+    if (stopped || props.taskId !== taskId || props.connection !== connection) return;
     emit('updated');
   });
 }
@@ -581,8 +549,8 @@ function editBudget() {
 
 function saveBudget() {
   const values = budgetChanged.value;
-  if (!task.value || (isWeb.value && !canAddBudget.value) || !Object.keys(values).length) return;
-  if (isWeb.value && task.value.version !== budgetVersion.value) {
+  if (!task.value || (!canAddBudget.value) || !Object.keys(values).length) return;
+  if (task.value.version !== budgetVersion.value) {
     showBudget.value = false;
     notice.value = '工单版本已更新，请按当前额度重新打开预算。';
     return;
@@ -592,8 +560,7 @@ function saveBudget() {
     return;
   }
   if (changingTimeBudget.value && projectedDeadline.value && projectedDeadline.value.getTime() <= Date.now()) {
-    writeError.value = isWeb.value ? '调整后的授权截止仍已过期，请核对时长上限和已有截止。'
-      : '新授权截止仍已过期，请将时长延至当前时间之后。';
+    writeError.value = '调整后的授权截止仍已过期，请核对时长上限和已有截止。';
     return;
   }
   if (!Object.entries(values).every(([key, value]) => isBudgetCount(value, key === 'max_repairs_per_cycle' ? 0 : 1)
@@ -610,7 +577,7 @@ function saveBudget() {
     if (updated.id !== taskId) throw new Error('返回的工单与当前工单不符。');
     if (!task.value || updated.version >= task.value.version) {
       // Budget receipts omit the GET-only history projection.
-      const refresh = isWeb.value && !!task.value?.metric_track && updated.metric_track === undefined;
+      const refresh = !!task.value?.metric_track && updated.metric_track === undefined;
       task.value = updated;
       if (refresh) await load();
     }
@@ -672,8 +639,8 @@ function freeze() {
     await request<FrozenDelivery>(`${path()}/deliveries`, connection, { expected_version: version });
     if (stopped || props.taskId !== id || props.connection !== connection) return;
     const refreshed = await load();
-    if (isWeb.value && (stopped || props.taskId !== id || props.connection !== connection)) return;
-    notice.value = isWeb.value && !refreshed ? '冻结已确认，重新读取工单后可查看交付。' : '已冻结，可下载并校验 ZIP。';
+    if ((stopped || props.taskId !== id || props.connection !== connection)) return;
+    notice.value = !refreshed ? '冻结已确认，重新读取工单后可查看交付。' : '已冻结，可下载并校验 ZIP。';
     emit('updated');
   });
 }
@@ -690,7 +657,7 @@ const approvedInputs = computed(() => task.value?.inputs?.map(item => ({ ...item
 
 watch([() => props.connection.id, () => props.connection.origin, () => props.connection.token, () => props.taskId], () => {
   task.value = undefined;
-  busy.value = readError.value = writeError.value = notice.value = message.value = replanReason.value = '';
+  busy.value = readError.value = writeError.value = notice.value = '';
   showReplan.value = showBudget.value = confirmStop.value = confirmRestart.value = false;
   replanSnapshot.value = undefined;
   writeReadback.value = undefined;
@@ -705,10 +672,10 @@ watch([() => props.connection.id, () => props.connection.origin, () => props.con
 watch(() => props.revision, () => { void load(); });
 watch(selected, () => {
   highlightedDelivery.value = undefined;
-  if (isWeb.value) confirmStop.value = confirmRestart.value = showReplan.value = showBudget.value = false;
+  confirmStop.value = confirmRestart.value = showReplan.value = showBudget.value = false;
 });
 watch(() => task.value?.version, () => {
-  if (!isWeb.value) return;
+
   confirmStop.value = confirmRestart.value = false;
   if (!canAddBudget.value) showBudget.value = false;
 });
@@ -728,8 +695,7 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
 </script>
 
 <template>
-  <section ref="view" class="evidence-view" :class="{ 'web-evidence': isWeb }" aria-label="工单与证据"
-    :data-context-selection="isWeb ? undefined : ''">
+  <section ref="view" class="evidence-view web-evidence" aria-label="工单与证据">
     <p v-if="loading && !task" class="notice" role="status">正在读取工单…</p>
     <div v-if="error" class="notice notice-error" role="alert">
       <p class="error">{{ error }}</p>
@@ -737,9 +703,8 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
     </div>
     <p v-if="statusNotice" class="notice" role="status">{{ statusNotice }}</p>
     <template v-if="task">
-      <header id="task-detail-heading" tabindex="-1" :data-context-task="isWeb ? undefined : task.id"
-        :data-context-tab="isWeb ? undefined : selected">
-        <template v-if="isWeb && selected === 'overview'">
+      <header id="task-detail-heading" tabindex="-1">
+        <template v-if="selected === 'overview'">
           <Teleport v-if="actionsHost" :to="actionsHost">
             <TicketTools :primary="primaryControl" :secondary="secondaryControls" :can-add-budget="canAddBudget"
               :disabled="operationsDisabled" @command="chooseCommand" @copy="copyTicketId" />
@@ -769,7 +734,7 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
               <template v-if="showAssessment">
                 <h3>当前验收</h3>
                 <AssessmentSummary v-if="task.assessment" :assessment="task.assessment" :metric-units="metricUnits"
-                  web :verified-run="verifiedAssessment" @run="openRun" />
+                  :verified-run="verifiedAssessment" @run="openRun" />
                 <p v-if="task.comparison_budget" class="muted">
                   还需 {{ task.comparison_budget.pairs }} 组配对复测，共 {{ task.comparison_budget.evals }} 次逻辑评测、
                   {{ task.comparison_budget.physical_runs }} 次物理运行。
@@ -779,31 +744,15 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
             </div>
           </details>
         </template>
-        <template v-else-if="isWeb">
+        <template v-else>
           <h2 :id="'task-tab-' + selected">{{ screenTitle }}</h2>
           <p class="metadata subpage-title">{{ webGoal.label }}</p>
         </template>
-        <div v-else class="title-line"><div>
-          <p class="metadata"><span>{{ ticketLabel(task.status) }}</span><code>{{ task.id }}</code></p>
-          <h2>{{ task.goal }}</h2>
-        </div></div>
-        <p v-if="!isWeb && overviewSummary" class="objective">{{ overviewSummary }}</p>
-        <dl v-if="!isWeb" class="result-summary">
-          <div><dt>基线</dt><dd>{{ ticketLabel(task.baseline_status) }}</dd></div>
-          <div><dt>当前冠军</dt><dd><code>{{ task.champion_run_id ?? '尚未确定' }}</code></dd></div>
-          <div><dt>研究周期</dt><dd>第 {{ task.attempt_no }} 轮 · {{ ticketLabel(task.current_phase) }}</dd></div>
-          <div><dt>冻结交付</dt><dd><button class="plain" type="button" @click="go('overview', 'task-delivery')">{{ deliveries.length }} 份</button></dd></div>
-        </dl>
       </header>
 
-      <div v-if="!isWeb" class="tabs" role="tablist" aria-label="工单详情" @keydown="tabKeyboard">
-        <button v-for="tab in tabs" :id="'task-tab-' + tab.id" :key="tab.id" role="tab" type="button"
-          aria-controls="task-result-panel" :aria-selected="selected === tab.id" :tabindex="selected === tab.id ? 0 : -1"
-          @click="go(tab.id)">{{ tab.label }}</button>
-      </div>
 
-      <div id="task-result-panel" class="content" :class="{ 'overview-page': isWeb && selected === 'overview' }"
-        :role="isWeb ? 'region' : 'tabpanel'" :aria-labelledby="'task-tab-' + selected" :tabindex="isWeb ? undefined : 0">
+      <div id="task-result-panel" class="content" :class="{ 'overview-page': selected === 'overview' }"
+        :role="'region'" :aria-labelledby="'task-tab-' + selected">
         <template v-if="selected === 'overview'">
           <template v-for="part in overviewSections" :key="part">
           <section v-if="part === 'approvals' && workApprovals.length" class="card approval-section"
@@ -813,7 +762,7 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
               <p v-if="pendingWorkApprovals" class="approval-pending-count">{{ pendingWorkApprovals }} 项待审批</p>
             </div>
             <div v-for="item in workApprovals" :id="'approval-' + item.id" :key="item.id" class="ticket-approval">
-              <ProposalCard web :approval="item" :connection="connection" :expanded="anchor === 'approval-' + item.id"
+              <ProposalCard :approval="item" :connection="connection" :expanded="anchor === 'approval-' + item.id"
                 :approval-blocked="workApprovalBlocked(item, task, authorizationExpired)"
                 @update="emit('approval', $event)" />
             </div>
@@ -823,7 +772,7 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
             <div v-if="confirmStop" class="confirmation">
               <p>停止当前工单？已冻结的交付仍可下载。</p>
               <div class="buttons"><button class="secondary" type="button" :disabled="operationsDisabled" @click="control('stop')">确认停止</button>
-                <button class="text-button" type="button" @click="confirmStop = false">{{ isWeb ? '取消' : '返回' }}</button></div>
+                <button class="text-button" type="button" @click="confirmStop = false">取消</button></div>
             </div>
             <div v-if="confirmRestart" class="confirmation">
               <p>从{{ retrySource }}重试会另起工作副本，保留已有本地草稿。</p>
@@ -834,13 +783,12 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
               </div>
             </div>
             <form v-if="showReplan" class="ticket-form" @submit.prevent="control('replan')">
-              <p v-if="isWeb" role="status">{{ replanQuestion }}</p>
-              <label v-if="!isWeb">重新规划原因<textarea v-model="replanReason" rows="2" maxlength="8000"></textarea></label>
+              <p role="status">{{ replanQuestion }}</p>
               <div class="buttons">
-                <button v-if="isWeb && replanChanged" type="button" class="secondary" :key="task.version"
+                <button v-if="replanChanged" type="button" class="secondary" :key="task.version"
                   :disabled="operationsDisabled" @click="control('replan', task.version)">按最新进展重新规划</button>
-                <button v-else class="secondary" :disabled="operationsDisabled">{{ isWeb ? '确认重新规划' : '提交重新规划' }}</button>
-                <button v-if="isWeb" class="text-button" type="button" @click="showReplan = false">取消</button>
+                <button v-else class="secondary" :disabled="operationsDisabled">确认重新规划</button>
+                <button class="text-button" type="button" @click="showReplan = false">取消</button>
               </div>
             </form>
             <form v-if="showBudget" class="ticket-form" @submit.prevent="saveBudget">
@@ -853,23 +801,19 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                 <small class="muted">原定截止 {{ deadlineDates.format(absoluteDeadline * 1000) }}</small>
                 <input v-model.number="deadlineExtensionHours" type="number" min="0" step="any" placeholder="留空保持原截止">
               </label>
-              <p v-if="projectedDeadline && (!isWeb || changingTimeBudget)" class="muted">
-                <template v-if="isWeb">
+              <p v-if="projectedDeadline && (changingTimeBudget)" class="muted">
                   调整后授权截止 {{ deadlineDates.format(projectedDeadline) }}。
                   <template v-if="budgetChanged.max_seconds !== undefined">研发时长从原授权时刻累计。</template>
-                </template>
-                <template v-else>时长从原授权时刻累计。新截止 {{ dates.format(projectedDeadline) }}。</template>
                 {{ expiryInPreview ? '此截止已过，请将授权延至当前时间之后。' : `从现在起剩余约 ${durationText((projectedDeadline.getTime() - wallTime) / 1000)}。` }}
               </p>
               <p v-if="expandedPhysicalCeiling !== undefined" class="muted">调整后契约推算上界 {{ expandedPhysicalCeiling }} 次物理运行。</p>
-              <p v-if="isWeb" class="muted">保存后仍需手动继续工单。</p>
+              <p class="muted">保存后仍需手动继续工单。</p>
               <div class="buttons">
                 <button class="secondary" :disabled="operationsDisabled || !Object.keys(budgetChanged).length || (changingTimeBudget && expiryInPreview)">授权追加额度</button>
-                <button v-if="isWeb" class="text-button" type="button" @click="showBudget = false">取消</button>
+                <button class="text-button" type="button" @click="showBudget = false">取消</button>
               </div>
             </form>
-            <h3 v-if="!isWeb">{{ runtimeHeading }}</h3>
-            <div v-if="isWeb && (waitReason || waitingExpired)" class="wait-note" role="status">
+            <div v-if="(waitReason || waitingExpired)" class="wait-note" role="status">
               <WebIcon :name="waitReason === 'work_command' ? 'terminal' : 'clock'" />
               <div>
                 <p v-if="waitingExpired">授权时长已到，等待工作台结算。</p>
@@ -882,11 +826,10 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                 </template>
               </div>
             </div>
-            <TicketMetric v-if="isWeb" :task="task" :highlight="highlightedDelivery" @run="openRun" @details="go('evidence')" />
-            <div :class="isWeb ? 'runtime-flow' : 'desktop-flow'">
-            <h3 v-if="isWeb && (task.work_counts?.running || task.work_items?.some(item => item.status === 'running'))">进行中</h3>
-            <TicketWork v-if="isWeb" live :items="task.work_items" :counts="task.work_counts" />
-            <template v-if="isWeb">
+            <TicketMetric :task="task" :highlight="highlightedDelivery" @run="openRun" @details="go('evidence')" />
+            <div :class="'runtime-flow'">
+            <h3 v-if="(task.work_counts?.running || task.work_items?.some(item => item.status === 'running'))">进行中</h3>
+            <TicketWork live :items="task.work_items" :counts="task.work_counts" />
               <p v-if="task.status === 'running' && task.current_phase && task.current_phase !== 'work' && task.current_phase !== task.status" class="runtime-phase">{{ webPhase }}</p>
               <p v-if="otherPending" class="needs-attention">有 {{ otherPending }} 项待处理</p>
               <details v-if="summaryPreview" :key="task.id" class="runtime-summary">
@@ -898,14 +841,8 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                 <p class="summary-text">{{ overviewSummary }}</p>
               </details>
               <p v-else-if="overviewSummary" class="summary-text">{{ overviewSummary }}</p>
-            </template>
             <p v-if="overviewReason">{{ overviewReason }}</p>
             <p v-if="stopReason">{{ stopReason }}<template v-if="deliveries.length">已冻结的交付仍可下载。</template></p>
-            <p v-if="!isWeb && waitingExpired" class="muted" role="status">授权时长已到，等待工作台结算。</p>
-            <p v-else-if="!isWeb && waitReason && waitMessages[waitReason]" class="muted" role="status">
-              {{ waitMessages[waitReason] }}
-              <template v-if="!['work_approval', 'work_command', 'work_dependency'].includes(waitReason) && retryTime && Date.parse(task.retry_at ?? '') > wallTime">{{ ['model_unavailable', 'environment_unavailable'].includes(waitReason) ? '预计重试' : '下次检查' }} {{ retryTime }}。</template>
-            </p>
             <template v-if="failedRun">
               <p><button type="button" class="plain" @click="openRun(failedRun.id)">查看最新评测诊断</button></p>
               <p v-if="failedRun.diagnostic?.code === 'cleanup_unknown'" class="muted">
@@ -913,16 +850,16 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
               </p>
             </template>
             </div>
-            <component :is="isWeb ? 'details' : 'div'" class="runtime-details">
-              <summary v-if="isWeb">用量与环境<span v-if="runtimeTime" class="runtime-time">{{ runtimeTime }}</span></summary>
+            <details class="runtime-details">
+              <summary>用量与环境<span v-if="runtimeTime" class="runtime-time">{{ runtimeTime }}</span></summary>
               <dl class="fields">
-              <template v-if="!isWeb || task.current_phase && task.current_phase !== task.status">
-                <dt>{{ isWeb ? '当前阶段' : '本轮阶段' }}</dt><dd>{{ isWeb ? webPhase : ticketLabel(task.current_phase) }}</dd>
+              <template v-if="task.current_phase && task.current_phase !== task.status">
+                <dt>当前阶段</dt><dd>{{ webPhase }}</dd>
               </template>
-              <template v-if="task.assessment && (isWeb || task.assessment.continue_research)">
+              <template v-if="task.assessment">
                 <dt>委托方式</dt><dd>{{ task.assessment.continue_research ? continuousResearchLabel : '普通研发' }}<template v-if="unsetLimits"> · {{ unsetLimits }}</template></dd>
               </template>
-              <template v-if="isWeb && task.environment">
+              <template v-if="task.environment">
                 <dt>本单环境</dt><dd>{{ task.environment.name }}
                   <template v-if="task.environment.type !== 'local'"> · {{ executionTarget(task.environment.type) }}</template>
                   <template v-if="task.environment.method_version"> · 方法 v{{ task.environment.method_version }}</template>
@@ -950,17 +887,17 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                 </template>
                 <template v-if="localTime(task.timing.ended_at)"><dt>结束时间</dt><dd>{{ localTime(task.timing.ended_at) }}</dd></template>
               </template>
-              <dt>{{ isWeb ? '已启动的研究周期' : '研究周期' }}</dt><dd>{{ usageWithLimit(task.consumed.cycles, task.budget.max_cycles, '', true) }}</dd>
-              <dt>{{ isWeb ? '内置评测记录' : '逻辑评测' }}</dt>
-              <dd>{{ usageWithLimit(task.consumed.evals, task.budget.max_evals, isWeb ? ' 次' : '', !isWeb) }}</dd>
-              <dt>{{ isWeb ? '测试启动次数' : '物理运行' }}</dt>
-              <dd>{{ usageWithLimit(task.consumed.physical_runs, task.budget.max_physical_runs, isWeb ? ' 次' : '') }}
-                <small v-if="isWeb" class="usage-note">仅统计内置评测器。每次启动一份快照计一次，含准备失败，不含自行运行的命令。</small>
+              <dt>已启动的研究周期</dt><dd>{{ usageWithLimit(task.consumed.cycles, task.budget.max_cycles, '', true) }}</dd>
+              <dt>内置评测记录</dt>
+              <dd>{{ usageWithLimit(task.consumed.evals, task.budget.max_evals, ' 次', false) }}</dd>
+              <dt>测试启动次数</dt>
+              <dd>{{ usageWithLimit(task.consumed.physical_runs, task.budget.max_physical_runs, ' 次') }}
+                <small class="usage-note">仅统计内置评测器。每次启动一份快照计一次，含准备失败，不含自行运行的命令。</small>
               </dd>
               <template v-if="isBudgetCount(task.budget.max_evals) && isBudgetCount(task.physical_eval_ceiling)">
                 <dt>契约推算上界</dt><dd>{{ task.physical_eval_ceiling }}{{ pairs ? ` 次（每次候选 ${pairs} 组配对）` : ' 次' }}</dd>
               </template>
-              <dt>{{ isWeb ? '模型调用' : '逻辑模型调用' }}</dt><dd>{{ usageWithLimit(task.consumed.model_calls, task.budget.max_model_calls, ' 次') }}</dd>
+              <dt>模型调用</dt><dd>{{ usageWithLimit(task.consumed.model_calls, task.budget.max_model_calls, ' 次') }}</dd>
               <template v-if="modelUsage">
                 <dt>已记录 HTTP 尝试</dt><dd>{{ counts.format(modelUsage.total.http_attempts) }} 次</dd>
                 <template v-if="modelUsage.total.http_attempts">
@@ -987,37 +924,13 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                 </div>
               </li></ul>
               </details>
-            </component>
-            <div v-if="!isWeb" class="buttons">
-              <button v-for="item in controls" :key="item.key" class="secondary" type="button" :disabled="!!busy" @click="control(item.key)">{{ item.label }}</button>
-              <button class="secondary" type="button" :disabled="!!busy" @click="showReplan = !showReplan">重新规划</button>
-              <button v-if="!['queued', 'running'].includes(task.status) && budgetFields.length" class="secondary" type="button" :disabled="!!busy" @click="editBudget">追加预算</button>
-            </div>
-            <template v-else>
+            </details>
               <p v-if="task.status === 'paused' && task.can_resume_draft === false" class="muted">
                 {{ authorizationExpired ? '研发授权时长已用完。' : '当前无法继续原草稿。' }}
               </p>
               <p v-else-if="resumeLabel === '继续当前草稿'" class="muted">继续会沿用保留的本地草稿。</p>
-            </template>
-            <p v-if="!isWeb && controls.some(item => item.key === 'restart')" class="muted">
-              <template v-if="canResumeDraft && !canQueueBeforeStart && task.can_resume_draft === true">继续会沿用已保留的本地草稿。</template>
-              <template v-else-if="task.status === 'paused' && task.can_resume_draft === false">当前无法继续原草稿。</template>
-              从{{ retrySource }}重试会另起工作副本，保留已有本地草稿。
-            </p>
-            <form v-if="!isWeb" class="ticket-form" @submit.prevent="control('steer')">
-              <label>追加目标或约束<textarea v-model="message" rows="2" maxlength="8000" required></textarea></label>
-              <button class="secondary" :disabled="!!busy || !message.trim()">提交追加目标</button>
-            </form>
           </section>
-          <section v-else-if="part === 'assessment' && showAssessment" id="task-assessment" class="card assessment-card">
-            <div class="title-line"><h3>目标验收</h3>
-              <button class="text-button" type="button" @click="emit('revise')">在主对话修订条款</button></div>
-            <AssessmentSummary v-if="task.assessment" :assessment="task.assessment" :metric-units="metricUnits"
-              :verified-run="verifiedAssessment" @run="openRun" />
-            <p v-else class="muted">暂无当前验收记录。</p>
-          </section>
-
-          <TicketDelivery v-else-if="isWeb && part === 'delivery' && (champions.visible || deliveries.length || canFreeze || anchor === 'task-delivery' || anchor?.startsWith('delivery-'))"
+          <TicketDelivery v-else-if="part === 'delivery' && (champions.visible || deliveries.length || canFreeze || anchor === 'task-delivery' || anchor?.startsWith('delivery-'))"
             :task="task" :primary="primaryDelivery" :others="secondaryDeliveries" :previous-met="previousMet" :metric-units="metricUnits"
             :anchor="anchor" :can-freeze="canFreeze" :disabled="operationsDisabled" :busy="busy"
             @freeze="freeze" @download="download" @run="openRun" @highlight="highlightedDelivery = $event"
@@ -1029,33 +942,8 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                 @highlight="highlightedDelivery = $event" />
             </template>
           </TicketDelivery>
-          <section v-else-if="!isWeb && part === 'delivery'" id="task-delivery" class="card delivery-card" tabindex="-1">
-            <h3>交付归档</h3>
-            <TicketChampions v-if="champions.visible" :key="task.id" :task="task" :versions="champions" :metric-units="metricUnits"
-              :busy="busy" @run="openRun" @changes="go('lineage', 'lineage-' + $event)" @download="downloadChampion" />
-            <p v-if="lastMet && lastMet.id !== deliveries[0]?.id">
-              最新交付尚未证明达到当前目标。第 {{ lastMet.attempt_no }} 轮的交付已有达标证据。
-              <button class="secondary" type="button" :disabled="!!busy" @click="download(lastMet)">下载最近达标版</button>
-            </p>
-            <div v-if="canFreeze" class="buttons">
-              <button class="secondary" type="button" :disabled="operationsDisabled" @click="freeze">{{ busy === 'freeze' ? '正在冻结…' : '冻结已验证版本' }}</button>
-            </div>
-            <p v-if="!deliveries.length && !champions.visible" class="muted">暂无冻结交付。</p>
-            <ul v-if="deliveries.length" class="records">
-              <li v-for="item in deliveries" :key="item.id">
-                <strong>第 {{ item.attempt_no }} 轮交付</strong> · <code>{{ item.run_id }}</code>
-                <details v-if="item.manifest?.assessment">
-                  <summary>{{ assessmentLabels[item.manifest.assessment.status] }} · 验收修订 {{ item.manifest.assessment.revision }}</summary>
-                  <AssessmentSummary :assessment="item.manifest.assessment" :metric-units="metricUnits" @run="openRun" />
-                </details>
-                <p><code>SHA-256 {{ item.digest }}</code></p>
-                <div class="buttons"><button class="secondary" type="button" :disabled="!!busy" @click="download(item)">
-                  {{ busy === item.id ? '正在验证交付…' : '下载并校验 ZIP' }}</button></div>
-              </li>
-            </ul>
-          </section>
           </template>
-          <nav v-if="isWeb" class="ticket-links" aria-label="查看工单记录">
+          <nav class="ticket-links" aria-label="查看工单记录">
             <button type="button" id="task-tab-changes" @click="go('changes')">
               <WebIcon name="edit" />文件改动<span></span><WebIcon name="right" />
             </button>
@@ -1066,27 +954,27 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
         </template>
 
         <section v-else-if="selected === 'changes'" id="task-lineage" class="card" tabindex="-1">
-          <ChatEdits v-if="isWeb && !anchor?.startsWith('lineage-')" :key="task.id" :ticket-id="task.id" :connection="connection" />
+          <ChatEdits v-if="!anchor?.startsWith('lineage-')" :key="task.id" :ticket-id="task.id" :connection="connection" />
           <TicketChanges :key="task.id + ':' + (anchor ?? '')" :ticket="task" :connection="connection"
             :anchor="anchor" :metric-units="metricUnits" :busy="busy" @run="openRun" @download="downloadCandidate" />
         </section>
 
         <template v-else-if="selected === 'evidence'">
-          <TicketMetric v-if="isWeb && !selectedRun" v-model:mode="seriesMode" :task="task" expanded @run="openRun" />
+          <TicketMetric v-if="!selectedRun" v-model:mode="seriesMode" :task="task" expanded @run="openRun" />
           <section id="task-dual-timing" class="card" tabindex="-1">
-            <h3 v-if="!isWeb || !groups.length">运行证据</h3>
-            <p v-if="!task.runs?.length" class="muted">{{ isWeb ? '尚无内置评测或试验记录。' : '暂无运行记录。' }}</p>
+            <h3 v-if="!groups.length">运行证据</h3>
+            <p v-if="!task.runs?.length" class="muted">尚无内置评测或试验记录。</p>
             <template v-for="group in groups" :key="group.label">
-            <div v-if="isWeb && !selectedRun" class="evidence-heading">
+            <div v-if="!selectedRun" class="evidence-heading">
               <h3>{{ group.label }}</h3>
               <span v-if="group.trials">不参与选优</span>
               <span v-if="metricName && !group.trials">{{ metricName }}</span>
             </div>
             <ul class="records run-records">
               <li v-for="run in group.runs" :id="'run-' + run.id" :key="run.id">
-                <details :open="anchor === 'run-' + run.id || (isWeb && openRecords.has(run.id)) || undefined"
+                <details :open="anchor === 'run-' + run.id || (openRecords.has(run.id)) || undefined"
                   @toggle="toggleRecord(run.id, $event)">
-                  <summary v-if="isWeb" class="run-summary" :class="{ 'current-run': run.id === task.champion_run_id }">
+                  <summary class="run-summary" :class="{ 'current-run': run.id === task.champion_run_id }">
                     <span class="run-subject">
                       <strong>{{ run.probe?.through_stage || runRole(task, run) }}</strong>
                       <code v-if="run.source_hash" :title="'源码 SHA-256 ' + run.source_hash">{{ sourceLabel(run) }}</code>
@@ -1097,13 +985,8 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                     <span class="run-value">{{ runMeasurement(run, metricName, metricUnits) }}</span>
                     <WebIcon name="right" />
                   </summary>
-                  <summary v-else class="run-summary">
-                    <strong>{{ runTitle(run) }}</strong>
-                    <span class="run-meta"><time v-if="localTime(run.created_at)" :datetime="run.created_at">{{ localTime(run.created_at) }}</time>
-                      <code v-else>{{ run.id.slice(0, 8) }}</code><span> · {{ run.units }} 次物理运行</span></span>
-                  </summary>
-                  <div v-if="!isWeb || selectedRun || openRecords.has(run.id)" class="run-body">
-                    <p v-if="isWeb" class="run-origin">
+                  <div v-if="selectedRun || openRecords.has(run.id)" class="run-body">
+                    <p class="run-origin">
                       <span v-if="localTime(run.created_at)">开始于 {{ localTime(run.created_at) }}</span>
                       <span v-if="run.units">启动 {{ run.units }} 次</span>
                       <button v-if="run.parent_run_id && runIds.has(run.parent_run_id)" class="plain" type="button"
@@ -1117,26 +1000,19 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                     </p>
                     <RunResult :run="run" :metric-units="metricUnits" :reference-available="!!run.ref_run_id && runIds.has(run.ref_run_id)"
                       @reference="openRun" />
-                    <button v-if="isWeb" :id="'changes-' + run.id" class="plain run-link" type="button"
+                    <button :id="'changes-' + run.id" class="plain run-link" type="button"
                       @click="go('changes', 'lineage-' + run.id)">查看本次源码改动</button>
-                    <div v-else-if="run.source_available === true" class="candidate-source">
-                      <button class="secondary" type="button" :disabled="!!busy" :aria-describedby="'candidate-source-' + run.id"
-                        @click="downloadCandidate(run)">{{ busy === 'source-' + run.id ? '正在下载候选源码…' : '下载候选源码' }}</button>
-                      <p :id="'candidate-source-' + run.id" class="muted">
-                        本次实际运行的源码快照，供查看与排查。<template v-if="!run.verified">本次运行尚未通过独立校验。</template>正式交付请在交付归档查看。
-                      </p>
-                    </div>
                     <RunEvidence v-if="run.status !== 'running'" :connection="connection" :ticket-id="task.id" :run="run"
-                      :mode="isWeb ? 'artifacts' : undefined" />
+                      mode="artifacts" />
                     <details class="run-identities">
                       <summary>源码 SHA-256 与运行阶段</summary>
                       <dl class="fields">
                         <dt>运行编号</dt><dd><code>{{ run.id }}</code></dd>
-                        <template v-if="isWeb && run.version_id"><dt>源码版本</dt><dd><code>{{ run.version_id }}</code></dd></template>
+                        <template v-if="run.version_id"><dt>源码版本</dt><dd><code>{{ run.version_id }}</code></dd></template>
                         <dt>源码 SHA-256</dt><dd><code>{{ run.source_hash }}</code></dd>
-                        <template v-if="isWeb && run.ref_run_id"><dt>本次评测对照</dt><dd><code>{{ run.ref_run_id }}</code></dd></template>
+                        <template v-if="run.ref_run_id"><dt>本次评测对照</dt><dd><code>{{ run.ref_run_id }}</code></dd></template>
                         <dt>评测身份</dt><dd><code>{{ run.eval_key }}</code></dd>
-                        <template v-if="run.comparison_context_digest"><dt>{{ isWeb ? '测量环境指纹' : '配对环境指纹' }}</dt><dd><code>{{ run.comparison_context_digest }}</code></dd></template>
+                        <template v-if="run.comparison_context_digest"><dt>测量环境指纹</dt><dd><code>{{ run.comparison_context_digest }}</code></dd></template>
                         <template v-for="stage in run.stages" :key="stage.name"><dt>{{ stage.name }}</dt>
                           <dd>{{ stage.cancelled ? '已取消' : stage.timed_out ? '已超时' : stage.exit_code == null ? '未记录退出码' : '退出码 ' + stage.exit_code }}</dd></template>
                       </dl>
@@ -1164,42 +1040,29 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
           </section>
         </template>
 
-        <section v-else-if="selected === 'lineage'" id="task-lineage" class="card" tabindex="-1">
-          <h3>评测谱系</h3>
-          <p v-if="!task.runs?.length" class="muted">暂无已记录谱系。</p>
-          <ul v-else class="records">
-            <li v-for="run in task.runs" :id="'lineage-' + run.id" :key="run.id">
-              <button class="plain" type="button" @click="go('evidence', 'run-' + run.id)">{{ run.id }}</button>
-              <span>{{ ticketLabel(run.status) }} · 第 {{ run.attempt_no }} 轮</span>
-              <dl class="fields"><dt>父运行</dt><dd><code>{{ run.parent_run_id || '无' }}</code></dd>
-                <dt>配对参考</dt><dd><code>{{ run.ref_run_id || '无' }}</code></dd></dl>
-            </li>
-          </ul>
-        </section>
-
         <template v-else>
-          <TicketTimeline v-if="isWeb" :task="task" :deliveries="deliveries" :units="metricUnits" :only-deliveries="deliveryHistory"
+          <TicketTimeline :task="task" :deliveries="deliveries" :units="metricUnits" :only-deliveries="deliveryHistory"
             :limit="limits[historyKey]" @older="limits[historyKey] += pageSize"
             @run="openRun" @delivery="go('overview', 'delivery-' + $event)" />
           <template v-if="!deliveryHistory">
-          <TicketWork v-if="isWeb" history :items="task.work_items" :counts="task.work_counts" />
+          <TicketWork history :items="task.work_items" :counts="task.work_counts" />
           <section class="card">
-            <h3>{{ isWeb ? '执行记录' : '周期记录' }}</h3>
+            <h3>执行记录</h3>
             <p v-if="!task.cycles?.length" class="muted">暂无周期记录。</p>
-            <ul v-else class="records" :class="{ 'cycle-list': isWeb }">
+            <ul v-else class="records cycle-list">
               <li v-for="cycle in task.cycles" :key="cycle.attempt_no">
-              <p v-if="isWeb && cycle.progress?.handoff?.note" class="handoff-note">
+              <p v-if="cycle.progress?.handoff?.note" class="handoff-note">
                 <span>编排器交接</span>{{ cycle.progress.handoff.note }}
               </p>
               <details>
                 <summary>第 {{ cycle.attempt_no }} 轮 · {{ ticketLabel(cycle.status) }}
-                  <span v-if="isWeb && cycle.progress?.model_calls">模型调用 {{ cycle.progress.model_calls }} 次</span>
+                  <span v-if="cycle.progress?.model_calls">模型调用 {{ cycle.progress.model_calls }} 次</span>
                 </summary>
                 <dl class="fields"><dt>输入截点</dt><dd>{{ cycle.cut }}</dd>
-                  <template v-if="!isWeb || typeof cycle.progress?.model_calls === 'number'">
+                  <template v-if="typeof cycle.progress?.model_calls === 'number'">
                     <dt>模型调用</dt><dd>{{ cycle.progress?.model_calls ?? 0 }}</dd>
                   </template>
-                  <template v-if="!isWeb || typeof cycle.progress?.repairs === 'number'">
+                  <template v-if="typeof cycle.progress?.repairs === 'number'">
                     <dt>修复次数</dt><dd>{{ cycle.progress?.repairs ?? 0 }}</dd>
                   </template>
                   <template v-if="cycle.plan?.status && cycle.plan.status !== 'not_requested'">
@@ -1208,10 +1071,7 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                       {{ ticketLabel(cycle.plan.status) }}
                     </dd>
                   </template>
-                  <template v-if="!isWeb && cycle.progress?.handoff?.note">
-                    <dt>编排器交接</dt><dd>{{ cycle.progress.handoff.note }}</dd>
-                  </template>
-                  <template v-if="isWeb && cycle.base_run_id">
+                  <template v-if="cycle.base_run_id">
                     <dt>起点运行</dt><dd><button class="plain" type="button" @click="openRun(cycle.base_run_id)">{{ cycle.base_run_id }}</button></dd>
                   </template>
                 </dl>
@@ -1231,7 +1091,7 @@ onBeforeUnmount(() => { stopped = true; pending?.abort(); leaveWork?.(); window.
                 </ul>
                 <p v-if="typeof item.detail.continueResearch === 'boolean'">{{ item.detail.continueResearch ? continuousResearchLabel : '达标后收尾' }}</p>
               </template>
-              <pre v-else-if="isWeb && item.body && Object.keys(item.body).length" class="raw">{{ valueString(item.body) }}</pre>
+              <pre v-else-if="item.body && Object.keys(item.body).length" class="raw">{{ valueString(item.body) }}</pre>
             </li></ul>
           </section>
           <div v-if="task.runs?.length && !['queued', 'running'].includes(task.status)" class="buttons">

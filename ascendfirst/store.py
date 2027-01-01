@@ -1022,7 +1022,7 @@ class Store:
                 intent.append(question_id)
             if selections:
                 if origin != "user":
-                    raise QuoteError("invalid_quotes", "只有主聊用户消息可以携带引用。")
+                    raise QuoteError("invalid_quotes", "只有主对话中的用户消息可以携带引用。")
                 intent.append({"quotes": selections})
             digest = hashlib.sha256(encode(intent).encode()).hexdigest()
             if old:
@@ -1063,7 +1063,7 @@ class Store:
             if directed and selections:
                 # Ticket-only answers bypass the chat model. Roll back the answer
                 # instead of silently dropping or forwarding private context.
-                raise QuoteError("invalid_quotes", "直接回复工单问题时无法附带主聊引用，请在主聊单独发送。")
+                raise QuoteError("invalid_quotes", "直接回复工单问题时无法附带引用，请在主对话中单独发送。")
             status = "completed" if directed else "pending"
             db.execute("""INSERT INTO turns(id,client_key,digest,status,epoch,model_rev,context,created_at)
                        VALUES (?,?,?,?,?,?,?,?)""",

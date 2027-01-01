@@ -22,7 +22,7 @@ HTTP 支持 HTTPS 和本机回环 HTTP，无自动登录或凭据注入。示例
 
 `ascend_repo` 共用文档 MCP。用项目名或主题搜索公开仓库，返回的 `entries` 可供选择。再次传入条目中的 `path` 即可列目录或读文件。目录路径以 `/` 结尾。只有打开文件后才会生成可交接的正文引用。仓库索引记录的提交号描述索引快照，在线读取分支文件时只保留来源链接和保存文本的摘要值，版本标为未确认。
 
-主聊和后台共用 `search_official_docs`。只有显式选用 MCP 来源，才会向对应服务发送公开查询词、平台或资料路径。`list_official_docs` 的 `optional_sources` 只反映本机配置，连通性以查询回执为准。版本不一致时核对 `query_target`、`target_evidence`、`document_version` 和 `version_relation`。上游只返回摘录时，`excerpt_only` 为真。
+主对话和后台工单共用 `search_official_docs`。只有显式选用 MCP 来源，才会向对应服务发送公开查询词、平台或资料路径。`list_official_docs` 的 `optional_sources` 只反映本机配置，连通性以查询回执为准。版本不一致时核对 `query_target`、`target_evidence`、`document_version` 和 `version_relation`。上游只返回摘录时，`excerpt_only` 为真。
 
 以下示例共用 `POST /api/knowledge/official/search`。查找开源项目和查看其中的文件可以分两次请求。
 

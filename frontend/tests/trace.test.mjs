@@ -150,7 +150,7 @@ function chatFixture(responses) {
       return { epoch: 3, messages: [], has_more: false, turn: null, active_turn: null, ...responses.shift() };
     } },
   });
-  return { chat: useChat(true, false, false, true), calls };
+  return { chat: useChat(), calls };
 }
 
 test('compact chat uses trace=summary, keeps prior rows and prefers a current active_step', async () => {
@@ -174,9 +174,9 @@ test('compact chat uses trace=summary, keeps prior rows and prefers a current ac
   assert.deepEqual(chat.traces.value.get(6), trace(6, 5));
   assert.deepEqual(chat.traces.value.get(7), trace(7, 15));
   assert.equal(chat.activeTool.value, null);
-  assert.deepEqual(calls, ['/chat/messages?limit=50&activity=1&trace=summary',
-    '/chat/messages?before=12&limit=50&activity=1&trace=summary',
-    '/chat/messages?after=13&limit=100&activity=1&trace=summary']);
+  assert.deepEqual(calls, ['/chat/messages?limit=50&activity=1&thinking=1&trace=summary',
+    '/chat/messages?before=12&limit=50&activity=1&thinking=1&trace=summary',
+    '/chat/messages?after=13&limit=100&activity=1&thinking=1&trace=summary']);
 });
 
 test('a new epoch reloads instead of merging the prior trace, edits, and active action', async () => {
@@ -198,8 +198,8 @@ test('a new epoch reloads instead of merging the prior trace, edits, and active 
   assert.equal(chat.approvalTurns.value.size, 0);
   assert.equal(chat.activeTool.value, null);
   assert.equal(chat.activeTurn.value, null);
-  assert.deepEqual(calls.slice(-2), ['/chat/messages?after=12&limit=100&activity=1&trace=summary',
-    '/chat/messages?limit=50&activity=1&trace=summary']);
+  assert.deepEqual(calls.slice(-2), ['/chat/messages?after=12&limit=100&activity=1&thinking=1&trace=summary',
+    '/chat/messages?limit=50&activity=1&thinking=1&trace=summary']);
 });
 
 test('a combined file edit replaces receipts for its component saves only', () => {

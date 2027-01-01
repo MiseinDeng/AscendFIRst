@@ -5,10 +5,9 @@ import { messageFor, request, WorkspaceError, type Connection } from '../../api/
 import { secondsFromHours } from '../evidence/ticket';
 import '../models/management.css';
 
-const props = defineProps<{ error: string; connection?: Connection; webPage?: 'policy' | 'advanced'; revision?: number }>();
+const props = defineProps<{ connection?: Connection; webPage: 'policy' | 'advanced'; revision?: number }>();
 const emit = defineEmits<{
   updated: [];
-  models: []; project: []; skills: []; knowledge: [];
 }>();
 
 type Mode = 'confirm' | 'project_turbo' | 'unrestricted_turbo';
@@ -29,13 +28,11 @@ interface Advanced {
   auto_distill: boolean;
   protocol_compatibility: 'auto' | 'modern' | 'legacy';
 }
-const modes: { id: Mode; label: string; description: string; webDescription?: string }[] = [
+const modes: { id: Mode; label: string; description: string }[] = [
   { id: 'confirm', label: '逐项确认', description: '模型修改文件、运行命令或创建工单前，需要逐项批准。' },
   { id: 'project_turbo', label: '工程内自动',
-    description: '默认模式。当前工程可在预算内自动建单、运行副本命令。程序使用本机账户权限，可访问副本外文件和网络。',
-    webDescription: '可在已授权工程内写新文件、在副本里运行命令并按额度建单。命令可访问本机账户可用的文件和网络。覆盖原件或超出范围时，助手可申请单次授权。' },
-  { id: 'unrestricted_turbo', label: '全范围自动', description: '允许模型在工作台权限范围内修改文件和执行命令。新工单仍受授权预算约束。',
-    webDescription: '允许按本机账户权限修改文件和执行命令，包括后台研发。已有预算和执行环境授权仍有效。超出范围时，助手可申请单次授权。' },
+    description: '可在已授权工程内写新文件、在副本里运行命令并按额度建单。命令可访问本机账户可用的文件和网络。覆盖原件或超出范围时，助手可申请单次授权。' },
+  { id: 'unrestricted_turbo', label: '全范围自动', description: '允许按本机账户权限修改文件和执行命令，包括后台研发。已有预算和执行环境授权仍有效。超出范围时，助手可申请单次授权。' },
 ];
 const approval = ref<Approval>();
 const advanced = ref<Advanced>();
@@ -98,8 +95,8 @@ async function load(clear = false) {
   localError.value = '';
   try {
     const [policy, options] = await Promise.all([
-      props.webPage !== 'advanced' ? request<Approval>('/settings/approval', connection, undefined, { signal: cancel.signal }) : undefined,
-      props.webPage !== 'policy' ? request<Advanced>('/settings/advanced', connection, undefined, { signal: cancel.signal }) : undefined,
+      props.webPage === 'policy' ? request<Approval>('/settings/approval', connection, undefined, { signal: cancel.signal }) : undefined,
+      props.webPage === 'advanced' ? request<Advanced>('/settings/advanced', connection, undefined, { signal: cancel.signal }) : undefined,
     ]);
     if (cancel.signal.aborted) return;
     if (policy) applyPolicy(policy);
@@ -109,7 +106,7 @@ async function load(clear = false) {
 }
 
 watch(() => props.connection, (connection, previous) => {
-  if (props.webPage && sameWorkspace(connection, previous) && dirty.value) return;
+  if (sameWorkspace(connection, previous) && dirty.value) return;
   void load(true);
 }, { immediate: true });
 watch(() => props.revision, () => {
@@ -167,7 +164,7 @@ async function save(which: 'approval' | 'advanced') {
           const draftHours = researchHours.value;
           const previous = savedPolicy;
           applyPolicy(current);
-          if (props.webPage && previous) {
+          if (previous) {
             if (mode && mode !== previous.mode && approval.value) approval.value.mode = mode;
             if (draftRoots !== previous.roots) roots.value = draftRoots;
             if (draftHours !== previous.researchHours) researchHours.value = draftHours;
@@ -175,12 +172,11 @@ async function save(which: 'approval' | 'advanced') {
         } else {
           const current = await request<Advanced>('/settings/advanced', connection);
           if (connection !== props.connection) return;
-          const changes = props.webPage ? advancedChanges() : {};
+          const changes = advancedChanges();
           applyAdvanced(current);
           Object.assign(advanced.value!, changes);
         }
-        localError.value = props.webPage ? '设置已在其他窗口更新。请核对当前内容后再保存。'
-          : '设置已在其他窗口更新，已载入最新版本。请核对后再保存。';
+        localError.value = '设置已在其他窗口更新。请核对当前内容后再保存。';
       } catch (cause) { localError.value = messageFor(cause); }
     } else localError.value = messageFor(error);
   } finally { saving.value = ''; }
@@ -198,56 +194,35 @@ defineExpose({ hasUnsavedChanges, isSaving: () => !!saving.value });
 </script>
 
 <template>
-  <form v-if="!webPage" method="dialog" class="panel-head">
-    <h2 id="settings-title">工作区设置</h2>
-    <button class="icon-button" aria-label="关闭设置">×</button>
-  </form>
-  <div class="management" :class="{ 'settings-editor': webPage }">
-    <section v-if="!webPage" class="management-card">
-      <h3>模型服务</h3>
-      <div class="management-actions"><button type="button" class="secondary" :disabled="!connection" @click="emit('models')">模型、凭据和默认选择</button></div>
-    </section>
-    <section v-if="!webPage" class="management-card">
-      <h3>当前工程与执行目标</h3>
-      <div class="management-actions"><button type="button" class="secondary" :disabled="!connection" @click="emit('project')">管理工程与执行目标</button></div>
-    </section>
-    <section v-if="webPage !== 'advanced'" class="management-card">
+  <div class="management settings-editor">
+    <section v-if="webPage === 'policy'" class="management-card">
       <h3>审批模式</h3>
       <form v-if="approval" class="management-stack" @submit.prevent="save('approval')">
         <fieldset class="management-stack" :disabled="!!saving || loading">
-          <label v-for="mode in modes" :key="mode.id" class="management-check" :class="{ 'settings-policy-choice': webPage }">
+          <label v-for="mode in modes" :key="mode.id" class="management-check settings-policy-choice">
             <input v-model="approval.mode" type="radio" name="approval-mode" :value="mode.id">
-            <span><strong>{{ mode.label }}</strong><span v-if="!webPage"> · </span><span :class="{ 'management-muted': webPage }">{{ (webPage && mode.webDescription) || mode.description }}</span></span>
+            <span><strong>{{ mode.label }}</strong><span class="management-muted">{{ mode.description }}</span></span>
           </label>
           <label v-if="approval.mode === 'project_turbo'" class="management-stack">
-            {{ webPage ? '额外允许的工程根目录，每行一个' : '允许工程根目录，每行一个' }}
+            额外允许的工程根目录，每行一个
             <textarea v-model="roots" rows="2"></textarea>
           </label>
           <label v-if="approval.mode !== 'confirm'" class="management-stack">单轮长时研发预授权（小时，可选）
             <input v-model.number="researchHours" type="number" min="0" step="any" placeholder="留空时按委托执行">
           </label>
-          <p v-if="approval.mode !== 'confirm'" class="management-muted">{{ webPage
-            ? '新工单会沿用此额度。工程规则也设有时长上限时采用较小值，超过上限需单次明确授权。'
-            : '此值是主对话自动授权上限。持续委托没有另设时长时会沿用，超过上限可单次明确授权。' }}</p>
+          <p v-if="approval.mode !== 'confirm'" class="management-muted">
+            新工单会沿用此额度。工程规则也设有时长上限时采用较小值，超过上限需单次明确授权。
+          </p>
           <p v-if="approval.mode === 'unrestricted_turbo'" class="error" role="alert">
             模型可以当前账号的权限修改宿主机文件和执行命令，可能影响工作区外的数据。
           </p>
         </fieldset>
-        <div class="management-actions"><button :class="webPage ? 'send' : 'secondary'" :disabled="!!saving || loading || (webPage === 'policy' && !dirty)">{{ saving ? '保存中…' : webPage ? '保存审批设置' : '保存审批模式' }}</button></div>
+        <div class="management-actions"><button class="send" :disabled="!!saving || loading || !dirty">{{ saving ? '保存中…' : '保存审批设置' }}</button></div>
       </form>
       <p v-else-if="!localError" class="management-muted" role="status">{{ connection ? '正在读取审批模式…' : '连接工作台后可配置。' }}</p>
     </section>
-    <section v-if="!webPage" class="management-card">
-      <h3>技能与资料来源</h3>
-      <div class="management-actions">
-        <button type="button" class="secondary" :disabled="!connection" @click="emit('skills')">管理 Skills</button>
-        <button type="button" class="secondary" :disabled="!connection" @click="emit('knowledge')">资料来源与长期记忆</button>
-      </div>
-    </section>
-    <component :is="webPage === 'advanced' ? 'section' : 'details'" v-if="webPage !== 'policy'"
-      :class="webPage === 'advanced' ? 'management-card' : 'management-details'">
-      <summary v-if="!webPage">高级设置</summary>
-      <h3 v-else>调用与研发</h3>
+    <section v-if="webPage === 'advanced'" class="management-card">
+      <h3>调用与研发</h3>
       <form v-if="advanced" class="management-stack" @submit.prevent="save('advanced')">
         <fieldset class="management-fields" :disabled="!!saving || loading">
           <label v-for="[key, title, min] in numericBefore" :key="key">{{ title }}
@@ -270,13 +245,13 @@ defineExpose({ hasUnsavedChanges, isSaving: () => !!saving.value });
         </fieldset>
         <p class="management-muted">主对话默认不限调用次数。设置上限后，同一条消息的主对话、临时编排器、建单准备和审批续接共用该上限。后台工单沿用各自的预算。</p>
         <p class="management-muted">热窗控制每个会话何时翻页。设得过小会频繁重读历史，降低缓存复用率。工单切换研究周期时可以继续当前会话。</p>
-        <div class="management-actions"><button :class="webPage ? 'send' : 'secondary'" :disabled="!!saving || loading || (webPage === 'advanced' && !dirty)">{{ saving ? '保存中…' : '保存高级设置' }}</button></div>
+        <div class="management-actions"><button class="send" :disabled="!!saving || loading || !dirty">{{ saving ? '保存中…' : '保存高级设置' }}</button></div>
       </form>
       <p v-else-if="!localError" class="management-muted" role="status">{{ loading ? '正在读取高级设置…' : '高级设置暂不可用。' }}</p>
-    </component>
+    </section>
     <p v-if="notice" role="status">{{ notice }}</p>
-    <p v-if="error || localError" class="error" role="alert">{{ error || localError }}</p>
-    <div v-if="webPage && localError && !approval && !advanced" class="management-actions">
+    <p v-if="localError" class="error" role="alert">{{ localError }}</p>
+    <div v-if="localError && !approval && !advanced" class="management-actions">
       <button type="button" class="secondary" :disabled="loading" @click="load()">重新读取设置</button>
     </div>
   </div>

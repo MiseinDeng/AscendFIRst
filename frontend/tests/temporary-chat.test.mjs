@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 const require = createRequire(import.meta.url);
 const { compileScript, parse } = require('@vue/compiler-sfc');
-const { createRenderer, h, markRaw, nextTick, reactive, ref } = require('vue');
+const { createRenderer, h, markRaw, nextTick, reactive } = require('vue');
 const ts = require('typescript');
 const source = new URL('../src/features/chat/', import.meta.url);
 const sideId = 'a'.repeat(32);
@@ -94,15 +94,6 @@ async function flush() {
   await new Promise(resolve => setImmediate(resolve));
   await nextTick();
 }
-
-test('the native create call still sends only its project and uses the same owner on close', async () => {
-  const { side, calls } = transport(async url => url === '/side-chats' ? { id: sideId } : { closed: true });
-  const native = side.useSideChats(ref(connection));
-  await native.create('native-project');
-  assert.deepEqual(calls[0].body, { project_id: 'native-project' });
-  await native.close(sideId);
-  assert.deepEqual(calls.map(call => [call.url, call.method]), [['/side-chats', 'POST'], [path, 'DELETE']]);
-});
 
 test('a legacy side session keeps its starting model and project and preserves its own draft', async t => {
   const reply = { role: 'assistant', content: 'Temporary reply.' };

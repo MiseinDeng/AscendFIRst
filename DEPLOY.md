@@ -42,7 +42,7 @@ python -B tools/windows/build_launcher.py
 
 ### 前端构建与离线部署
 
-浏览器和桌面壳均使用仓库中的 `web/` 静态产物。修改 Vue 源码后，在仓库根目录用 Node.js 20.19 或更新版本重新构建。桌面壳的编译见[原生桌面端](desktop/README.md#本地编译与运行)。
+源码、Python 安装包和三平台便携包共用 `web/` 下的静态文件。修改 Vue 源码后，在仓库根目录用 Node.js 20.19 或更新版本重新构建。
 
 ```sh
 npm ci --prefix frontend
@@ -56,7 +56,7 @@ npm run --prefix frontend build
 
 在 Web 输入框左下角，分别为主对话、规划器和编排器选择模型与推理强度。未单独选择的角色使用工作区默认模型和该模型的默认档位。切换主对话模型不会改变规划器或编排器。主对话请规划器复核、临时委托编排器、准备工程契约和后台角色互相唤起时，都按执行角色选模型。
 
-选择保存在当前工作台的数据目录中。默认工作区、全部工程和已有工单共享一套选择，刷新页面或重启后仍然生效。排队中的主聊消息在开始处理时取当前选择。正在执行的请求沿用原模型，后台下一次唤起角色时使用新选择。不同 `--state-dir` 的模型配置、选择和凭据互相隔离。
+选择保存在当前工作台的数据目录中。默认工作区、全部工程和已有工单共享一套选择，刷新页面或重启后仍然生效。排队中的主对话消息在开始处理时取当前选择。正在执行的请求沿用原模型，后台下一次唤起角色时使用新选择。不同 `--state-dir` 的模型配置、选择和凭据互相隔离。
 
 点模型名旁的档位，或按 Ctrl+Shift+M（macOS 上为 ⌘+Shift+M），可以直接切换主对话的推理强度。勾选标记表示当前档位。选择标有「默认」的档位后，主对话会跟随该模型的默认设置。
 
@@ -190,7 +190,7 @@ API 供同一台机器上的工作台前端和脚本使用。通过 `GET /api/se
 | 资料 | `/api/knowledge/mounts` 管理本地资料，`/api/knowledge/sync` 同步自选 Git 来源。`POST /api/knowledge/official/search` 接收 `query`，可选 `cann_version`、`product`、`source`、`path`、`revision`、`limit`。`GET /api/knowledge/official/history` 只列已保存资料，`GET /api/knowledge/official/read?reference=…` 分页回读。三个接口操作同一工单时均传相同 `ticket_id`，省略时使用工作区记录。[查询来源和配置](docs/knowledge-mcp.md) |
 | 技能 | `GET /api/skills` 分开返回登记技能 `skills` 和内置方法 `operator_skills`。两者都可通过 `POST /api/skills/{id}/toggle` 设置 `enabled`。 |
 
-`GET /api/models` 和 `GET /api/session` 的 `model_selection` 只列出显式选择。`POST /api/models/selection` 每次更新一个角色，需要 `role`（`main`、`planner` 或 `coder`）和 `model_id`，可选 `reasoning_effort`。用 `model_id: null` 恢复该角色的默认选择。Web 发送主聊和临时消息时都由服务端解析角色设置。旧客户端在建临时对话时提供的模型与强度必须匹配主对话。重试主聊消息时保留原来的 `client_turn_id` 和请求内容。
+`GET /api/models` 和 `GET /api/session` 的 `model_selection` 只列出显式选择。`POST /api/models/selection` 每次更新一个角色，需要 `role`（`main`、`planner` 或 `coder`）和 `model_id`，可选 `reasoning_effort`。用 `model_id: null` 恢复该角色的默认选择。主对话和临时对话发送消息时，由服务端解析角色设置。旧客户端在建临时对话时提供的模型与强度必须匹配主对话。重试主对话消息时保留原来的 `client_turn_id` 和请求内容。
 
 `options.criteria` 和 `changes.criteria` 均按条款 ID 提交。`{"op":"verified"}` 表示通过独立校验并完成契约测量。修订时可用 `null` 删除对应条款。主对话自动建单时，额外的数值门槛需绑定选中原话里的比较关系和数值。试跑成绩或推测可作为研究备注。用户直接提交或明确批准的条款以该次授权为准。
 

@@ -36,7 +36,6 @@ ROOT = Path(__file__).resolve().parent.parent
 TOKEN_HEADER = "X-Workspace-Token"
 CSRF_HEADER = "X-CSRF-Token"
 CLIENT_HEADER = "X-Client-ID"
-DESKTOP_ORIGINS = {"http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"}
 ACTIVE_STATUSES = {"queued", "running"}
 _CREDENTIAL_ARGUMENT = re.compile(r"(?:--?)?(?:[\w-]+[-_])?(?:authorization|api[-_]?key|token|password|secret)", re.I)
 STATIC_SUFFIXES = {
@@ -164,10 +163,6 @@ class WorkspaceServer(ThreadingHTTPServer):
                 "advanced_settings": self.runtime.advanced_settings(), "models": models,
                 "model_selection": self.runtime.model_selection(models)}
 
-    def desktop_runtime(self):
-        active = [ticket for ticket in self.runtime.store.tickets() if ticket["status"] in ACTIVE_STATUSES]
-        return {"active_count": len(active), "active_tasks": active}
-
     def tray_activity(self):
         # Only counts leave the workspace. One snapshot also guards graceful exit.
         statuses = tuple(ACTIVE_STATUSES)
@@ -179,16 +174,14 @@ class WorkspaceServer(ThreadingHTTPServer):
               FROM turns WHERE status IN ('pending','running')
                AND json_extract(context,'$.scope')='router'""", statuses))
 
-    def begin_shutdown(self, *, request=False, stop_all=False):
+    def begin_shutdown(self, *, request=False):
         """Reserve shutdown under the same lock as new writes and tray exit."""
         with self.lifecycle:
             if self.stopping.is_set() or self.active_writes > int(request):
                 raise RequestError(409, "Workspace requests are still running")
-            if not stop_all and any(self.tray_activity().values()):
+            if any(self.tray_activity().values()):
                 raise RequestError(409, "Workspace tasks are still running")
-            active = self.desktop_runtime()["active_tasks"] if stop_all else []
             self.stopping.set()
-            return active
 
     def server_close(self):
         self.stopping.set()
@@ -206,9 +199,6 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        if self.headers.get("Origin") in DESKTOP_ORIGINS:
-            self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
-            self.send_header("Vary", "Origin")
         if size is not None:
             self.send_header("Content-Length", str(size))
         for name, value in (extra or {}).items():
@@ -228,9 +218,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         if len(hosts) != 1 or hosts[0].lower() not in local_hosts:
             raise RequestError(403, "Unrecognized workspace host")
         origins = self.headers.get_all("Origin", [])
-        if origins and (len(origins) != 1 or origins[0] not in {
-            *DESKTOP_ORIGINS, *(f"http://{host}" for host in local_hosts),
-        }):
+        if origins and (len(origins) != 1 or origins[0] not in {f"http://{host}" for host in local_hosts}):
             raise RequestError(403, "Unrecognized workspace origin")
 
     def _require_token(self):
@@ -422,25 +410,12 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
         return self._send(payload, "application/zip", extra={
             "ETag": f'"{digest}"',
             "Content-Disposition": f'attachment; filename="{name}"',
-            "Access-Control-Expose-Headers": "ETag, Content-Disposition, Content-Range",
         })
 
     def _shutdown(self, body):
-        mode = body.get("mode", "graceful")
-        if mode not in ("graceful", "stop_all"):
+        if body.get("mode", "graceful") != "graceful":
             raise RequestError(400, "Unknown shutdown mode")
-        active = self.server.begin_shutdown(request=True, stop_all=mode == "stop_all")
-        try:
-            if mode == "stop_all":
-                for ticket in active:
-                    try:
-                        self.server.runtime.stop_ticket(ticket["id"])
-                    except ValueError:
-                        if self.server.runtime.store.ticket(ticket["id"])["status"] in ACTIVE_STATUSES:
-                            raise
-        except BaseException:
-            self.server.stopping.clear()
-            raise
+        self.server.begin_shutdown(request=True)
         try:
             self._json({"shutting_down": True})
         finally:
@@ -457,8 +432,6 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             case "GET", ["session"]:
                 if self.server.stopping.is_set():
                     raise RequestError(503, "Workspace is shutting down")
-                if self.headers.get("Origin") in DESKTOP_ORIGINS:
-                    self._require_token()
                 return self.server.session()
             case "GET", ["events"]:
                 return self._events(query)
@@ -670,7 +643,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 return runtime.register_project(body)
             case "DELETE", ["projects", project_id]:
                 with store.transaction() as db:
-                    if any(t["project_id"] == project_id for t in self.server.desktop_runtime()["active_tasks"]):
+                    if any(t["project_id"] == project_id and t["status"] in ACTIVE_STATUSES for t in store.tickets()):
                         raise RequestError(409, "Project tasks are still running")
                     deleted = store.archive_project(project_id, db=db)
                 return {"deleted": found(deleted)}
@@ -825,8 +798,6 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 return self._target_change(target_id, body)
             case "DELETE", ["targets", target_id]:
                 return self._target_change(target_id)
-            case "GET", ["desktop", "runtime"]:
-                return self.server.desktop_runtime()
             case "GET", ["tray", "activity"]:
                 self._require_token()
                 return self.server.tray_activity()
@@ -853,10 +824,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             if "\x00" in path:
                 raise RequestError(400, "Invalid path")
             if self.command == "OPTIONS" and path.startswith("/api/"):
-                return self._send(b"", "text/plain", 204, {
-                    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-                    "Access-Control-Allow-Headers": f"Content-Type, {TOKEN_HEADER}, {CSRF_HEADER}, {CLIENT_HEADER}",
-                })
+                return self._send(b"", "text/plain", 204, {"Allow": "GET, POST, PUT, DELETE, OPTIONS"})
             if self.command == "GET" and not path.startswith("/api/"):
                 return self._static(path)
             body = {}

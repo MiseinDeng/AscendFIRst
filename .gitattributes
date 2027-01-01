@@ -1,4 +1,3 @@
-start.sh text eol=lf
 tools/posix/start.sh text eol=lf
 *.exe binary
 *.ico binary

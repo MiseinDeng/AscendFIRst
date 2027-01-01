@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ascendfirst"
 dynamic = ["version"]
-description = "AscendFIRst local Web workspace for operator development"
+description = "Local AI workbench for Ascend C operator development, verification, and iterative tuning"
 readme = "INSTALL.md"
 requires-python = ">=3.10"
 # The distribution includes the prebuilt Web client and attributed Python adaptations.

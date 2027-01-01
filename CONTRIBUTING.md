@@ -5,7 +5,7 @@
 ## 1. 双平台同步约定（GitHub 主仓 + GitCode 自动镜像）
 
 - **唯一主开发仓**：GitHub（`MiseinDeng/AscendFIRst`）。所有 Issue、Pull Request、Code Review 与 CI 均在 GitHub 上进行。
-- **GitCode 自动同步**：每当 PR 合并到 GitHub `main` 分支或推送 `v*` 版本标签时，GitHub Actions（`.github/workflows/sync-gitcode.yml`）会自动将 `main` 分支和所有标签单向同步到 GitCode 镜像仓（`misein/AscendFIRst`）。
+- **GitCode 自动同步**：配置好同步密钥和镜像地址后，每当 PR 合并到 GitHub `main` 分支或推送 `v*` 版本标签时，GitHub Actions（`.github/workflows/sync-gitcode.yml`）会自动将 `main` 分支和所有标签单向同步到 GitCode 镜像仓（`misein/AscendFIRst`）。缺少配置时工作流跳过推送。
 - **重要红线**：协作者**不要直接向 GitCode 推送新提交或合并 PR**，否则会导致自动镜像出现非快进（non-fast-forward）分叉。所有改动请统一提交到 GitHub。
 
 请确认自己有权按 MIT 提交新增的自研代码。引入第三方代码、示例、图标或文档时，请在来源清单中记录来源、固定版本、适用许可和修改范围，并保留所需的版权声明和许可全文。再分发权限尚待确认时，请提供上游链接。[MIT 许可](LICENSE) · [来源清单](UPSTREAM.md)
@@ -31,8 +31,6 @@ npm ci --prefix frontend
 npm run --prefix frontend typecheck
 npm run --prefix frontend build
 node --check web/app.js
-node --check web/eve/app.js
-node --check web/eve/project-intake.js
 ```
 
 后端改动请说明本机验证环境。涉及模型接口、远端评测或硬件的改动请说明实际覆盖范围。

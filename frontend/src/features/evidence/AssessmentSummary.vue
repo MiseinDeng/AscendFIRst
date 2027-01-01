@@ -2,19 +2,19 @@
 import { computed } from 'vue';
 import { assessmentLabels, assessmentReason, criterionText, measurement, recordedUnit, type Assessment, type TicketRun } from './ticket';
 
-const props = defineProps<{ assessment: Assessment; metricUnits?: Record<string, string>; web?: boolean; verifiedRun?: TicketRun }>();
+const props = defineProps<{ assessment: Assessment; metricUnits?: Record<string, string>; verifiedRun?: TicketRun }>();
 const emit = defineEmits<{ run: [id: string] }>();
 
 const cacheDescriptions = new Map([
   ['no', '未做缓存驱逐'],
   ['requested_unconfirmed', '已请求缓存驱逐，效果未证实'],
 ]);
-const repairedBaseline = computed(() => props.web && props.assessment.performance_baseline?.basis === 'first_qualified_repair');
-const baselineRun = computed(() => (props.web ? props.assessment.performance_baseline?.run_id : undefined)
+const repairedBaseline = computed(() => props.assessment.performance_baseline?.basis === 'first_qualified_repair');
+const baselineRun = computed(() => (props.assessment.performance_baseline?.run_id)
   ?? props.assessment.baseline_run_id);
-const initialRun = computed(() => props.web ? props.assessment.initial_run_id
-  ?? props.assessment.performance_baseline?.initial_run_id : undefined);
-const ungradedMetrics = computed(() => props.web && !props.assessment.criteria.length
+const initialRun = computed(() => props.assessment.initial_run_id
+  ?? props.assessment.performance_baseline?.initial_run_id);
+const ungradedMetrics = computed(() => !props.assessment.criteria.length
   ? Object.entries(props.verifiedRun?.metrics ?? {}).filter(([, value]) => Number.isFinite(value)).slice(0, 3) : []);
 
 function shortSummary(text: string) {
@@ -48,15 +48,13 @@ function pairedChanges(values: number[]) {
 </script>
 
 <template>
-  <div class="assessment" :class="{ 'assessment-web': web }">
-    <p v-if="web" class="assessment-verdict">
+  <div class="assessment assessment-web">
+    <p class="assessment-verdict">
       <strong>{{ verifiedRun && assessment.status === 'unspecified' ? '已通过独立校验' : assessmentLabels[assessment.status] }}</strong>
       <small v-if="verifiedRun && assessment.status === 'unspecified'">未设验收条款</small>
       <small v-if="assessment.revision > 0">验收修订 {{ assessment.revision }}</small>
       <small v-if="assessment.continue_research">达标后继续研究</small>
     </p>
-    <p v-else><strong>{{ assessmentLabels[assessment.status] }}</strong> · 验收修订 {{ assessment.revision }}
-      <small v-if="assessment.continue_research"> · 达标后继续研究</small></p>
     <dl v-if="ungradedMetrics.length" class="assessment-observations" aria-label="实测指标">
       <div v-for="[name, value] in ungradedMetrics" :key="name">
         <dt>{{ name }}</dt><dd>{{ measurement(value, recordedUnit(verifiedRun, name, metricUnits)) }}</dd>
@@ -64,18 +62,17 @@ function pairedChanges(values: number[]) {
     </dl>
     <ul v-if="assessment.criteria.length" class="criteria">
       <li v-for="criterion in assessment.criteria" :key="criterion.id">
-        <p v-if="web" class="criterion-heading">
+        <p class="criterion-heading">
           <strong>{{ criterionText(criterion) }}</strong>
           <span v-if="assessment.criteria.length > 1 || criterion.state !== assessment.status">{{ assessmentLabels[criterion.state] }}</span>
         </p>
-        <p v-else><strong>{{ assessmentLabels[criterion.state] }}</strong> · {{ criterionText(criterion) }}</p>
         <p v-if="typeof criterion.actual === 'number' || typeof criterion.baseline === 'number'" class="measurements">
           <span v-if="typeof criterion.actual === 'number'">
             {{ criterion.op === 'improve_percent' ? (criterion.paired_improvements?.length ? '配对改善中位数' : '实际相对改善') : '实测' }}
             {{ measurement(criterion.actual, criterion.op === 'improve_percent' ? '%' : criterion.unit) }}
           </span>
           <span v-if="typeof criterion.baseline === 'number'">
-            {{ !web ? '起始基线' : criterion.paired_improvements?.length ? '配对对照中位数'
+            {{ criterion.paired_improvements?.length ? '配对对照中位数'
               : (criterion.baseline_basis ?? assessment.performance_baseline?.basis) === 'first_qualified_repair'
                 ? '首个合格修复' : '验收基线' }} {{ measurement(criterion.baseline, criterion.op === 'improve_percent'
               ? criterion.metric_unit ?? metricUnits?.[criterion.metric ?? ''] : criterion.unit) }}
@@ -98,7 +95,7 @@ function pairedChanges(values: number[]) {
       <button v-if="assessment.evidence_run_id" class="plain" type="button"
         @click="emit('run', assessment.evidence_run_id)">查看验收证据</button>
       <button v-if="baselineRun && baselineRun !== assessment.evidence_run_id" class="plain" type="button"
-        @click="emit('run', baselineRun)">{{ repairedBaseline ? '查看首个合格修复' : web ? (assessment.performance_baseline ? '查看验收基线' : '查看工单基线') : '查看起始基线' }}</button>
+        @click="emit('run', baselineRun)">{{ repairedBaseline ? '查看首个合格修复' : (assessment.performance_baseline ? '查看验收基线' : '查看工单基线') }}</button>
       <button v-if="initialRun && initialRun !== baselineRun && initialRun !== assessment.evidence_run_id" class="plain" type="button"
         @click="emit('run', initialRun)">查看原始版本校验</button>
       <button v-if="assessment.champion_run_id && assessment.champion_run_id !== assessment.evidence_run_id && assessment.champion_run_id !== baselineRun"
