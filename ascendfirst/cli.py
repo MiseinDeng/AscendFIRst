@@ -116,19 +116,19 @@ def launch_tray(binary, args, *, installed):
 
 def serve(args):
     state_dir = args.state_dir.expanduser().resolve()
-    if url := active_url(state_dir):
-        display(url, not args.no_browser)
-        return 0
-    try:
-        return _serve_locked(state_dir, args)
-    except WorkspaceBusy:
-        end = time.monotonic() + 3
-        while time.monotonic() < end:
-            if url := active_url(state_dir):
-                display(url, not args.no_browser)
-                return 0
+    deadline = time.monotonic() + 3
+    while True:
+        if url := active_url(state_dir):
+            display(url, not args.no_browser)
+            return 0
+        try:
+            return _serve_locked(state_dir, args)
+        except WorkspaceBusy:
+            # A lock holder may be starting up or shutting down. Retry both
+            # discovery and acquisition so a closing workspace can be reopened.
+            if time.monotonic() >= deadline:
+                raise
             time.sleep(0.05)
-        raise
 
 
 def _watch_tray(server, handle):

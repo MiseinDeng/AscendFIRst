@@ -132,15 +132,22 @@ internal static class Preview {
             env = dict(os.environ)
             env.setdefault("ASCENDFIRST_PYTHON", sys.executable)
             port_file = state / "workspace-port"
-            main = subprocess.Popen(command, cwd=scratch, env=env)
+            # Race cold openers, then try a warm relaunch against the sole owner.
+            openers = []
             session = None
             try:
+                for _ in range(3):
+                    openers.append(subprocess.Popen(command, cwd=scratch, env=env))
                 for _ in range(300):
-                    if port_file.exists():
+                    alive = [process for process in openers if process.poll() is None]
+                    if port_file.exists() and len(alive) == 1:
                         break
-                    self.assertIsNone(main.poll())
+                    self.assertTrue(alive, "All launchers exited")
                     time.sleep(.05)
                 self.assertTrue(port_file.exists(), "Launcher did not publish its port")
+                self.assertEqual(len(alive), 1, "More than one persistent launcher")
+                main = alive[0]
+                self.assertTrue(all(p.returncode == 0 for p in openers if p is not main))
                 port = int(port_file.read_text(encoding="utf-8"))
                 session = request(port, "/api/session")
                 self.assertEqual(Path(session["state_dir"]).resolve(), state.resolve())
@@ -158,12 +165,13 @@ internal static class Preview {
             finally:
                 if session and port_file.exists() and Path(session["state_dir"]).resolve() == state.resolve():
                     self.assertTrue(request(port, "/api/desktop/shutdown", session["token"])["shutting_down"])
-                try:
-                    main.wait(timeout=12)
-                except subprocess.TimeoutExpired:
-                    main.terminate()
-                    main.wait(timeout=5)
-                    raise
+                for process in openers:
+                    if process.poll() is None:
+                        try:
+                            process.wait(timeout=12 if session else 1)
+                        except subprocess.TimeoutExpired:
+                            process.terminate()
+                            process.wait(timeout=5)
             self.assertEqual(main.returncode, 0)
             self.assertFalse(port_file.exists())
 

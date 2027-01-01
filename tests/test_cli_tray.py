@@ -4,6 +4,7 @@ from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -87,3 +88,35 @@ class CliTrayTests(unittest.TestCase):
                 self.assertIn(message, stderr.getvalue())
         self.serve.assert_not_called()
         self.spawn.assert_not_called()
+
+
+class WorkspaceStartupTests(unittest.TestCase):
+    def test_retry_acquires_lock_after_old_server_stops(self):
+        # During shutdown the old listener rejects /session before its lock is released.
+        args = SimpleNamespace(state_dir=Path.cwd(), no_browser=True)
+        with patch.object(cli, "active_url", return_value=None), \
+                patch.object(cli, "_serve_locked", side_effect=[cli.WorkspaceBusy(), 0]) as start, \
+                patch.object(cli.time, "sleep") as pause:
+            self.assertEqual(cli.serve(args), 0)
+        self.assertEqual(start.call_count, 2)
+        pause.assert_called_once()
+
+    def test_retry_reuses_a_workspace_that_finishes_starting(self):
+        args = SimpleNamespace(state_dir=Path.cwd(), no_browser=False)
+        url = "http://127.0.0.1:8765"
+        with patch.object(cli, "active_url", side_effect=[None, url]), \
+                patch.object(cli, "_serve_locked", side_effect=cli.WorkspaceBusy) as start, \
+                patch.object(cli.time, "sleep"), patch.object(cli, "display") as display:
+            self.assertEqual(cli.serve(args), 0)
+        start.assert_called_once()
+        display.assert_called_once_with(url, True)
+
+    def test_busy_workspace_has_a_bounded_wait(self):
+        args = SimpleNamespace(state_dir=Path.cwd(), no_browser=True)
+        with patch.object(cli, "active_url", return_value=None), \
+                patch.object(cli, "_serve_locked", side_effect=cli.WorkspaceBusy), \
+                patch.object(cli.time, "monotonic", side_effect=[0, 1, 4]), \
+                patch.object(cli.time, "sleep") as pause:
+            with self.assertRaises(cli.WorkspaceBusy):
+                cli.serve(args)
+        pause.assert_called_once()

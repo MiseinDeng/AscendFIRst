@@ -100,7 +100,7 @@ internal sealed class TrayPanel : IDisposable
         activity.Text = message;
         note.Text = hint;
         Find<TextBlock>("TaskCount").Text = tasks > 0 ? tasks + " 个工单进行中" : "";
-        quit.IsEnabled = !stopping;
+        open.IsEnabled = copy.IsEnabled = quit.IsEnabled = !stopping;
         Find<TextBlock>("QuitLabel").Text = stopping ? "正在退出…" : "退出工作台";
     }
 

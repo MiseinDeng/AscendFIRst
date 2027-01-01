@@ -62,56 +62,58 @@ internal static class Launcher
             if (!File.Exists(script))
                 throw new LaunchError("缺少工作台运行文件。请先将安装包完整解压，再打开 AscendFIRst。");
         }
-        using (var tray = new WorkspaceTray())
+        string python = await Task.Run(() => FindPython(root, installed));
+        if (python == null)
+            throw new LaunchError(installed
+                ? "请将 ASCENDFIRST_PYTHON 设置为已安装 AscendFIRst 的 Python 3.10 或更高版本的绝对路径。"
+                : "未找到可用的 Python。请安装 Python 3.10 或更高版本，或将 ASCENDFIRST_PYTHON 设为解释器的完整路径。");
+        var command = new List<string> { "-B", "-X", "utf8" };
+        command.AddRange(installed ? new[] { "-m", "ascendfirst.cli", "web" } : new[] { script });
+        command.AddRange(options);
+        bool open = !options.Contains("--no-open") && !options.Contains("--no-browser");
+        if (open) command.Add("--no-browser");
+        using (var child = HiddenProcess(python, command, installed ? Path.GetDirectoryName(python) : root))
         {
-            string python = await Task.Run(() => FindPython(root, installed));
-            if (python == null)
-                throw new LaunchError(installed
-                    ? "请将 ASCENDFIRST_PYTHON 设置为已安装 AscendFIRst 的 Python 3.10 或更高版本的绝对路径。"
-                    : "未找到可用的 Python。请安装 Python 3.10 或更高版本，或将 ASCENDFIRST_PYTHON 设为解释器的完整路径。");
-            var command = new List<string> { "-B", "-X", "utf8" };
-            command.AddRange(installed ? new[] { "-m", "ascendfirst.cli", "web" } : new[] { script });
-            command.AddRange(options);
-            bool open = !options.Contains("--no-open") && !options.Contains("--no-browser");
-            if (open) command.Add("--no-browser");
-            using (var child = HiddenProcess(python, command, installed ? Path.GetDirectoryName(python) : root))
+            // The server observes this exact process, even behind a venv redirector.
+            using (var owner = Process.GetCurrentProcess())
+                child.StartInfo.EnvironmentVariables["ASCENDFIRST_TRAY_PID"] = owner.Id.ToString();
+            var firstLine = new TaskCompletionSource<string>();
+            string problem = null;
+            child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { firstLine.TrySetResult(e.Data); };
+            child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) {
+                // Classify common launch failures without saving or displaying raw service logs.
+                string line = e.Data ?? "";
+                if (line.Contains("10048") || line.Contains("10013")) problem = "本机端口已被占用或不可用。请检查其他工作台，或使用 --port 0 自动选择空闲端口。";
+                else if (line.Contains("PermissionError") || line.Contains("WinError 5")) problem = "工作区无法写入。请将工作台放在当前账户可以写入的目录。";
+                else if (line.Contains("FTS5") || line.Contains("trigram")) problem = "当前 Python 的 SQLite 不支持工作台需要的全文检索，请更换解释器。";
+            };
+            child.Start();
+            child.BeginOutputReadLine();
+            child.BeginErrorReadLine();
+            Uri address = ReadAddress(await firstLine.Task);
+            if (address == null)
             {
-                // The server observes this exact process, even behind a venv redirector.
-                using (var owner = Process.GetCurrentProcess())
-                    child.StartInfo.EnvironmentVariables["ASCENDFIRST_TRAY_PID"] = owner.Id.ToString();
-                var firstLine = new TaskCompletionSource<string>();
-                string problem = null;
-                child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { firstLine.TrySetResult(e.Data); };
-                child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) {
-                    // Classify common launch failures without saving or displaying raw service logs.
-                    string line = e.Data ?? "";
-                    if (line.Contains("10048") || line.Contains("10013")) problem = "本机端口已被占用或不可用。请检查其他工作台，或使用 --port 0 自动选择空闲端口。";
-                    else if (line.Contains("PermissionError") || line.Contains("WinError 5")) problem = "工作区无法写入。请将工作台放在当前账户可以写入的目录。";
-                    else if (line.Contains("FTS5") || line.Contains("trigram")) problem = "当前 Python 的 SQLite 不支持工作台需要的全文检索，请更换解释器。";
-                };
-                child.Start();
-                child.BeginOutputReadLine();
-                child.BeginErrorReadLine();
-                if (await Task.WhenAny(firstLine.Task, Task.Delay(10000)) != firstLine.Task)
-                    tray.StartingSlowly();
-                Uri address = ReadAddress(await firstLine.Task);
-                if (address == null)
-                {
-                    if (child.HasExited) child.WaitForExit();
-                    throw new LaunchError(problem ?? "未能启动本机服务。请检查 Python 安装、工作区位置和端口。");
-                }
-                var session = await Task.Run(() => WaitForSession(address, child));
-                if (session == null)
-                    throw new LaunchError("暂时无法连接工作台。服务未被强行终止。");
+                if (child.HasExited) child.WaitForExit();
+                throw new LaunchError(problem ?? "未能启动本机服务。请检查 Python 安装、工作区位置和端口。");
+            }
+            var session = await Task.Run(() => WaitForSession(address, child));
+            if (session == null)
+                throw new LaunchError("暂时无法连接工作台。服务未被强行终止。");
+            // Reopening an existing workspace never acquires its tray or shutdown rights.
+            // A venv launcher may have spawned the process that actually owns the port.
+            if (child.HasExited || (session.Pid != child.Id && session.ParentPid != child.Id))
+            {
                 if (open) OpenBrowser(address);
-                // A second opener must not adopt the original service. Watch the real
-                // listener rather than assuming the venv redirector is its lifetime.
-                if (child.HasExited || (session.Pid != child.Id && session.ParentPid != child.Id)) return;
-                using (var listener = Process.GetProcessById(session.Pid))
-                {
-                    if (child.HasExited || listener.HasExited) return;
-                    await tray.Serve(listener, address, session);
-                }
+                return;
+            }
+            Process listener;
+            try { listener = Process.GetProcessById(session.Pid); }
+            catch (ArgumentException) { return; } // The service exited after the handshake.
+            using (listener)
+            using (var tray = new WorkspaceTray())
+            {
+                if (!child.HasExited && !listener.HasExited)
+                    await tray.Serve(listener, address, session, open);
             }
         }
     }
@@ -433,38 +435,24 @@ internal sealed class WorkspaceTray : IDisposable
     private Process child;
     private Uri address;
     private LocalSession session;
-    private readonly NotifyIcon tray;
-    private readonly System.Windows.Threading.DispatcherTimer startup;
+    private readonly NotifyIcon tray = new NotifyIcon();
     private Icon icon;
     private bool lightTheme, stopping, checking, disposed;
     private int iconPixels;
-    private DateTime checkAppearanceAt, refreshAt;
+    private DateTime refreshAt;
     private TrayPanel panel;
 
-    internal WorkspaceTray()
+    internal async Task Serve(Process process, Uri url, LocalSession owner, bool open)
     {
-        tray = new NotifyIcon { Text = "AscendFIRst · 正在启动…" };
-        UpdateAppearance();
-        // A fast relaunch of an existing workspace should not flash a second icon.
-        startup = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
-        startup.Tick += delegate { startup.Stop(); tray.Visible = true; };
-        startup.Start();
-    }
-
-    internal void StartingSlowly()
-    {
-        tray.ShowBalloonTip(4000, "AscendFIRst", "正在准备工作区，完成后可从托盘打开。", ToolTipIcon.None);
-    }
-
-    internal async Task Serve(Process process, Uri url, LocalSession owner)
-    {
+        // Only a verified listener owns a visible icon. A simultaneous opener
+        // may spend seconds resolving Python or waiting on the workspace lock.
         child = process;
         address = url;
         session = owner;
-        startup.Stop();
+        UpdateAppearance();
         tray.Text = "AscendFIRst · " + address.Authority;
         tray.MouseDoubleClick += delegate(object sender, MouseEventArgs e) {
-            if (e.Button == MouseButtons.Left && !stopping) Launcher.OpenBrowser(address);
+            if (e.Button == MouseButtons.Left && !stopping && !disposed && !child.HasExited) Launcher.OpenBrowser(address);
         };
         tray.MouseUp += delegate(object sender, MouseEventArgs e) {
             if (e.Button != MouseButtons.Right || disposed || child.HasExited) return;
@@ -474,12 +462,29 @@ internal sealed class WorkspaceTray : IDisposable
             panel.Show();
             Refresh();
         };
-        tray.Visible = true;
-        while (!process.HasExited)
-        {
-            if (DateTime.UtcNow >= checkAppearanceAt) UpdateAppearance();
+        var exited = new TaskCompletionSource<bool>();
+        EventHandler onExit = delegate { exited.TrySetResult(true); };
+        var refresh = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        refresh.Tick += delegate {
+            UpdateAppearance();
             if (panel != null && panel.Visible && DateTime.UtcNow >= refreshAt) Refresh();
-            await Task.Delay(500);
+        };
+        process.Exited += onExit;
+        try
+        {
+            process.EnableRaisingEvents = true;
+            if (process.HasExited) return;
+            tray.Visible = true;
+            refresh.Start();
+            if (open) Launcher.OpenBrowser(address);
+            // Resume on the WPF dispatcher as soon as the real process exits.
+            await exited.Task;
+        }
+        finally
+        {
+            refresh.Stop();
+            process.Exited -= onExit;
+            tray.Visible = false;
         }
     }
 
@@ -492,14 +497,12 @@ internal sealed class WorkspaceTray : IDisposable
         try { status = await Task.Run(() => session.Activity(address, out tasks)); }
         catch (Exception) { status = "连接中…"; }
         checking = false;
-        refreshAt = DateTime.UtcNow.AddSeconds(2);
         if (disposed || stopping) return;
         panel.Status(status, "", false, tasks);
     }
 
     private void UpdateAppearance()
     {
-        checkAppearanceAt = DateTime.UtcNow.AddSeconds(2);
         bool light = SystemUsesLightTheme();
         int pixels = TrayIconPixels();
         if (pixels == iconPixels && light == lightTheme)
@@ -567,9 +570,15 @@ internal sealed class WorkspaceTray : IDisposable
         panel.Status("正在收尾", "", true);
         var result = await Task.Run(() => session.Stop(address, child));
         if (disposed || result == ShutdownResult.Ended) return;
+        if (result == ShutdownResult.Pending)
+        {
+            // Shutdown was accepted. Keep the icon until the listener actually exits.
+            panel.Status("正在收尾", "正在等待后台进程退出", true);
+            return;
+        }
         stopping = false;
         bool busy = result == ShutdownResult.Busy;
-        string note = busy ? "工作完成后可退出" : result == ShutdownResult.Pending ? "后台仍在退出，请稍后重试" : "暂时无法退出，请重试";
+        string note = busy ? "工作完成后可退出" : "暂时无法退出，请重试";
         panel.Status(busy ? "运行中" : "连接中…", note, false);
         refreshAt = DateTime.UtcNow.AddSeconds(4);
         if (!panel.Visible)
@@ -579,8 +588,6 @@ internal sealed class WorkspaceTray : IDisposable
     public void Dispose()
     {
         disposed = true;
-        startup.Stop();
-        tray.Visible = false;
         tray.Dispose();
         if (panel != null) panel.Dispose();
         if (icon != null) icon.Dispose();
