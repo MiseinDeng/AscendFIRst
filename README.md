@@ -7,7 +7,7 @@
 
 AscendFIRst（Focused Intelligent Research SuperAgent）用于 Ascend C 算子的开发、调试与持续调优。用户在主对话中指定工程、设备、验收条件和预算。后台工单组织多轮研发，把候选源码、实测结果和交付版本保存在本地。
 
-[下载 v1.1.0](https://github.com/MiseinDeng/AscendFIRst/releases/tag/v1.1.0) · [安装与升级](INSTALL.md) · [使用指南](docs/workbench.md) · [实测复盘](docs/batch-matmul-max-sum.md) · [参与开发](CONTRIBUTING.md)
+[下载 v1.2.0](https://github.com/MiseinDeng/AscendFIRst/releases/tag/v1.2.0) · [安装与升级](INSTALL.md) · [使用指南](docs/workbench.md) · [实测复盘](docs/batch-matmul-max-sum.md) · [参与开发](CONTRIBUTING.md)
 
 ## Ticket 持有任务，Session 承载思考过程
 
@@ -50,7 +50,7 @@ python -B -m examples.ticket_handoff
 
 ## 接入实际工程
 
-从源码启动工作台，或按照[安装说明](INSTALL.md)安装 wheel 后运行 `ascendfirst web`。从 1.0 升级前请先退出服务，备份完整工作区。
+从源码启动工作台，或按照[安装说明](INSTALL.md)安装 wheel 后运行 `ascendfirst web`。升级前请退出服务并备份完整工作区。1.1.0 的工作区可直接沿用。
 
 ```sh
 python cli.py web

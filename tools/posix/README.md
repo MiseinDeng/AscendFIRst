@@ -27,4 +27,4 @@
 
 macOS 默认使用 `~/Library/Application Support/AscendFIRst`。Linux 默认使用 `~/.local/state/ascendfirst`，设置了绝对路径 `XDG_STATE_HOME` 时改用其下的 `ascendfirst` 目录。若解压目录里已有 `.state` 目录，脚本会优先复用它。也可通过 `ASCENDFIRST_STATE_DIR` 或优先级更高的 `--state-dir` 指定其他目录。
 
-升级前请停止旧进程并备份整个数据目录。将 1.1.0 解压到新目录并沿用原状态目录。首次打开原数据时会升级数据库，回退到 1.0.0 需要使用升级前的备份。请勿把该目录和凭据随软件转发。`SHA256SUMS` 可用于核对解压后的文件，macOS 使用 `shasum -a 256 -c SHA256SUMS`，Linux 使用 `sha256sum -c SHA256SUMS`。
+升级前请停止旧进程并备份整个数据目录。将 1.2.0 解压到新目录并沿用原数据目录。若原数据位于旧解压目录的 `.state`，请用 `--state-dir` 指向它的绝对路径。1.1.0 的数据可直接沿用。从 1.0.0 直接升级会迁移数据库，退回 1.0.0 需要使用升级前的备份。请勿把该目录和凭据随软件转发。`SHA256SUMS` 可用于核对解压后的文件，macOS 使用 `shasum -a 256 -c SHA256SUMS`，Linux 使用 `sha256sum -c SHA256SUMS`。

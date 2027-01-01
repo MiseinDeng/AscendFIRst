@@ -22,6 +22,6 @@
 
 ## 工作区数据
 
-解压版默认把数据保存在 `AscendFIRst.exe` 同目录的 `.state`。升级前请退出旧服务并备份整个数据目录。将 1.1.0 解压到新目录，用 `--state-dir` 指向原数据目录的绝对路径，或在首次启动前复制 `.state` 到新目录。首次打开原数据时会升级数据库，回退到 1.0.0 需要使用升级前的备份。安装版用 `ascendfirst web --tray` 启动，默认数据目录为 `%LOCALAPPDATA%\AscendFIRst\state`。
+解压版默认把数据保存在 `AscendFIRst.exe` 同目录的 `.state`。升级前请退出旧服务并备份整个数据目录。将 1.2.0 解压到新目录，用 `--state-dir` 指向原数据目录的绝对路径，或在首次启动前复制 `.state` 到新目录。1.1.0 的数据可直接沿用。从 1.0.0 直接升级会迁移数据库，退回 1.0.0 需要使用升级前的备份。安装版用 `ascendfirst web --tray` 启动，默认数据目录为 `%LOCALAPPDATA%\AscendFIRst\state`。
 
 `resources/SHA256SUMS` 中的文件路径相对于解压根目录。请勿将 `.state` 或其中的凭据随软件转发。

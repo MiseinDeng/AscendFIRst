@@ -7,7 +7,7 @@ Windows、macOS 和 Linux 使用同一个 Python wheel，内含本机服务、�
 先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，在下载目录执行以下命令。直接使用本地文件名即可，无需解压。
 
 ```sh
-uv tool install ./ascendfirst-1.1.0-py3-none-any.whl
+uv tool install ./ascendfirst-1.2.0-py3-none-any.whl
 ascendfirst web
 ```
 
@@ -16,7 +16,7 @@ ascendfirst web
 ## 只试一次
 
 ```sh
-uvx --from ./ascendfirst-1.1.0-py3-none-any.whl ascendfirst web
+uvx --from ./ascendfirst-1.2.0-py3-none-any.whl ascendfirst web
 ```
 
 临时运行和已安装命令默认使用相同的用户工作区。想从空白工作区试用，可在命令后加 `--state-dir` 和一个新的目录路径。
@@ -29,7 +29,7 @@ uvx --from ./ascendfirst-1.1.0-py3-none-any.whl ascendfirst web
 - 首次在「配置模型」按 API Key 添加提供商，可在同一提供商下配置多个模型。测试连接后保存并选择默认模型。工作台可以运行工程代码，请仅接入可信工程。
 - 不选工程也能开始工作。默认工作区的文件保存在下表所列数据目录的 `workspaces/default` 中，关闭和重启后保留。「工程内自动」允许主对话和编排器在默认工作区运行本机命令，命令具有当前系统账户的访问权限。需要逐次确认可在设置中选择「逐项确认」。
 - 关掉网页后，只要服务仍在运行，工单就能继续执行。同一工作区重复启动会复用现有服务。前台模式在终端按 Ctrl+C 停止。Windows 托盘模式在右键菜单选择「退出工作台」，任务或请求仍在运行时会阻止退出。
-- 已有 Python 虚拟环境也可用 `python -m pip install ./ascendfirst-1.1.0-py3-none-any.whl`，激活该环境后运行 `ascendfirst web`。
+- 已有 Python 虚拟环境也可用 `python -m pip install ./ascendfirst-1.2.0-py3-none-any.whl`，激活该环境后运行 `ascendfirst web`。
 
 ### 可选接入 Codex CLI
 
@@ -45,7 +45,11 @@ uvx --from ./ascendfirst-1.1.0-py3-none-any.whl ascendfirst web
 
 ## 数据和升级
 
-**升级到 1.1.0 前，请先退出旧工作台并备份完整数据目录。** 首次打开原工作区时，数据库结构会自动升级到版本 4，文件名仍为 `workspace-v2.sqlite3`。原有工单继续按创建时的协议执行，新工单使用新版委托。旧程序无法打开升级后的数据库。若需回退，请退出新版，保留当前数据，再用升级前的备份和对应旧版运行。
+**升级到 1.2.0 前，请先退出旧工作台并备份完整数据目录。** 不要让新旧服务同时使用一份数据。
+
+- 从 1.1.0 升级可沿用原工作区。两版的数据库结构均为版本 4，文件名仍为 `workspace-v2.sqlite3`。
+- 从 1.0.0 直接升级时，首次打开会自动迁移数据库。原有工单继续按创建时的协议执行。退回 1.0.0 时，请退出新版，保留当前数据，用升级前的备份启动旧版。
+- 从旧版源码启动的用户请改用 Web 工作台。Windows 双击 `AscendFIRst.exe`，macOS 和 Linux 在源码根目录运行 `sh ./tools/posix/start.sh`。如原来的数据目录与新入口的默认位置不同，请通过 `--state-dir` 指向原目录。
 
 | 系统 | 默认数据目录 |
 | --- | --- |
@@ -55,4 +59,4 @@ uvx --from ./ascendfirst-1.1.0-py3-none-any.whl ascendfirst web
 
 命令行 `--state-dir` 优先于 `ASCENDFIRST_STATE_DIR` 和默认目录。Windows 源码和解压版默认沿用同目录的 `.state`。如果改用安装版，可先停止旧进程，再用 `--state-dir` 指定原目录的绝对路径。安装器不会自动复制历史、密钥或工程。
 
-备份完成后，下载新版 wheel，在下载目录运行 `uv tool install --reinstall ./ascendfirst-1.1.0-py3-none-any.whl`，用 `ascendfirst --version` 核对安装版本，再运行 `ascendfirst web`。卸载请运行 `uv tool uninstall ascendfirst`，工作区数据会保留。
+备份完成后，下载新版 wheel，在下载目录运行 `uv tool install --reinstall ./ascendfirst-1.2.0-py3-none-any.whl`，用 `ascendfirst --version` 核对安装版本，再运行 `ascendfirst web`。卸载请运行 `uv tool uninstall ascendfirst`，工作区数据会保留。

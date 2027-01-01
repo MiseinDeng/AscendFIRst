@@ -6,9 +6,9 @@ AscendFIRst 是用于昇腾算子研发的本地工作台。在主对话交代�
 
 ## 开始使用
 
-[下载 1.1.0](https://github.com/MiseinDeng/AscendFIRst/releases/tag/v1.1.0) · [安装和升级](../INSTALL.md) · [GitCode 镜像](https://gitcode.com/misein/AscendFIRst)
+[下载 1.2.0](https://github.com/MiseinDeng/AscendFIRst/releases/tag/v1.2.0) · [安装和升级](../INSTALL.md) · [GitCode 镜像](https://gitcode.com/misein/AscendFIRst)
 
-**从 1.0 升级前，请退出旧工作台并备份完整工作区数据目录。** 新版本首次打开会升级数据库。如需退回 1.0，请使用升级前的备份。
+**升级前请先退出旧服务，备份完整工作区数据目录。** 从 1.1.0 升级可沿用原目录。从 1.0.0 直接升级会迁移数据库，退回 1.0.0 时需要用升级前的备份。
 
 **使用安装包**　Windows、macOS 和 Linux 都可用 uv 安装[同一份 wheel](../INSTALL.md)。安装后从任意目录执行 `ascendfirst web`，Windows 可加 `--tray` 改在托盘运行。
 
